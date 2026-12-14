@@ -33,26 +33,23 @@ event is one line:
 
 ## What a viewer can send back
 
-A client may write JSON lines back to the server. sleuthre drains them and interprets them as
-either proposals or direct synchronization commands:
-
-- `rename`, `comment`, and `set_local_type` become **peer proposals**, appear in **File → Review
-  changes…** with the author, and wait for analyst approval.
-- Bookmark, tag, and struct-candidate events are applied directly through the undo system.
-- `patch` events are published but not applied from inbound clients; there is no remote memory
-  patching path in the GUI.
+The GUI queues inbound renames, comments, local types, bookmarks, tags and struct-candidate
+edits in **File → Review changes…**. Each proposal displays the peer's stated name. Approving
+an edit records the local value for undo and avoids sending the proposal back to the peer.
+The GUI ignores inbound `patch` events.
 
 The connection has no authentication and no encryption. Treat it as a same-machine collaboration
 channel. Do not expose the port through a proxy or bind it to a public interface.
 
 ## Reconnect behavior
 
-The broadcaster accepts any number of viewers and fans out events to all connected clients. A
-viewer that connects after an edit does not receive a replay of earlier events; start the server
-before the session, or send a snapshot through your own tooling.
+The broadcaster accepts up to 16 local viewers. Frames are limited to 64 KiB including
+the newline, with 256 queued events per direction. The GUI processes up to 32 inbound
+events per frame. A client exceeding the inbound limits is disconnected.
 
-Conflict resolution between simultaneous editors is last-writer-wins. For asynchronous work, use
-the merge workflow instead: [Merge project edits](merge-project-edits.md).
+Opening another project closes the session. Start sharing again for the new project.
+Viewers receive live changes only. For asynchronous work, use
+[Merge project edits](merge-project-edits.md).
 
 ## Related
 

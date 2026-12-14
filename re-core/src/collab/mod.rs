@@ -1,29 +1,20 @@
 //! Live collaboration broadcaster.
 //!
-//! Opens a TCP listener and accepts any number of viewer clients. The wire
-//! format is intentionally tiny (line-delimited JSON, no framing, no auth) so
-//! clients can be a tail of `nc`, an egui viewer, or a CRDT bridge without a
-//! binding library.
-//!
-//! Direction:
-//! - **Outbound:** every project mutation the host publishes via
-//!   [`CollabBroadcaster::publish`] is fanned out to all connected clients.
-//! - **Inbound:** any JSON line a client writes back is parsed as a
-//!   [`CollabEvent`] and queued for the host to drain via
-//!   [`CollabBroadcaster::drain_inbound`]. The host is responsible for
-//!   applying inbound mutations (typically by translating to `UndoCommand`
-//!   and calling `Project::execute`).
-//!
-//! Conflict resolution is currently last-writer-wins. A full CRDT layer
-//! (Yjs / Automerge) is a localized upgrade — the transport and event
-//! envelope are stable.
+//! Loopback-only, line-delimited JSON. All peer edits go through the host's
+//! review queue. Disconnect clients that exceed the input or queue budget.
+//! This is a live session with no replay or authentication.
 
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+const MAX_CLIENTS: usize = 16;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const QUEUE_SIZE: usize = 256;
+const EVENTS_PER_FRAME: usize = 32;
 
 /// One published event. The shape is open-ended so callers can stream renames,
 /// comments, type edits, or anything else without server-side schema changes.
@@ -42,7 +33,8 @@ pub struct CollabEvent {
 /// Handle to a running broadcaster. Drop the handle to ask the worker to exit
 /// at the next event boundary; the underlying TCP listener will close.
 pub struct CollabBroadcaster {
-    tx: Sender<CollabEvent>,
+    tx: SyncSender<Vec<u8>>,
+    next_seq: Mutex<u64>,
     inbound_rx: Mutex<Receiver<CollabEvent>>,
     bound: std::net::SocketAddr,
     shutdown: Arc<Mutex<bool>>,
@@ -52,14 +44,18 @@ pub struct CollabBroadcaster {
 impl CollabBroadcaster {
     /// Bind a listener and spawn the accept/broadcast worker.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(addr)?;
+        let local = addr
+            .to_socket_addrs()?
+            .find(|a| a.ip().is_loopback())
+            .ok_or_else(|| std::io::Error::other("Collaboration requires a loopback address"))?;
+        let listener = TcpListener::bind(local)?;
         let bound = listener.local_addr()?;
         // Non-blocking accept lets the worker poll for shutdown between
         // connections without holding a thread hostage on `accept`.
         listener.set_nonblocking(true)?;
 
-        let (tx, rx) = channel::<CollabEvent>();
-        let (inbound_tx, inbound_rx) = channel::<CollabEvent>();
+        let (tx, rx) = sync_channel(QUEUE_SIZE);
+        let (inbound_tx, inbound_rx) = sync_channel::<CollabEvent>(QUEUE_SIZE);
         let shutdown = Arc::new(Mutex::new(false));
         let shutdown_clone = shutdown.clone();
         let worker = std::thread::spawn(move || {
@@ -68,6 +64,7 @@ impl CollabBroadcaster {
 
         Ok(Self {
             tx,
+            next_seq: Mutex::new(1),
             inbound_rx: Mutex::new(inbound_rx),
             bound,
             shutdown,
@@ -81,11 +78,29 @@ impl CollabBroadcaster {
         self.bound
     }
 
-    /// Publish an event. Returns `Err` only if the worker has already exited.
-    pub fn publish(&self, event: CollabEvent) -> crate::Result<()> {
-        self.tx.send(event).map_err(|_| {
-            crate::error::Error::Internal("collab broadcast worker exited".to_string())
-        })
+    /// Publish without blocking the GUI when the worker is busy.
+    pub fn publish(&self, mut event: CollabEvent) -> crate::Result<()> {
+        use crate::Error;
+        let mut next = self
+            .next_seq
+            .lock()
+            .map_err(|_| Error::Internal("Collaboration sequence unavailable".into()))?;
+        event.seq = *next;
+        // Bound both the encoded message and the queued allocation, including
+        // JSON string escaping and the newline delimiter.
+        let mut bytes = [0; MAX_LINE_BYTES];
+        let mut writer = &mut bytes[..];
+        serde_json::to_writer(&mut writer, &event)
+            .map_err(|_| Error::Analysis("Collaboration event exceeds 64 KiB".into()))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|_| Error::Analysis("Collaboration event exceeds 64 KiB".into()))?;
+        let used = MAX_LINE_BYTES - writer.len();
+        self.tx
+            .try_send(bytes[..used].to_vec())
+            .map_err(|_| Error::Internal("Collaboration queue full or worker stopped".into()))?;
+        *next += 1;
+        Ok(())
     }
 
     /// Drain any events sent *back* by viewers (bidirectional collab). Each
@@ -96,7 +111,7 @@ impl CollabBroadcaster {
         let Ok(rx) = self.inbound_rx.lock() else {
             return out;
         };
-        while let Ok(e) = rx.try_recv() {
+        for e in rx.try_iter().take(EVENTS_PER_FRAME) {
             out.push(e);
         }
         out
@@ -108,13 +123,8 @@ impl Drop for CollabBroadcaster {
         if let Ok(mut s) = self.shutdown.lock() {
             *s = true;
         }
-        // Channel close also wakes the worker.
-        let _ = self.tx.send(CollabEvent {
-            kind: "shutdown".into(),
-            author: "broadcaster".into(),
-            seq: 0,
-            payload: serde_json::Value::Null,
-        });
+        // Wake a waiting worker without blocking on a full outbound queue.
+        let _ = self.tx.try_send(Vec::new());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -128,23 +138,45 @@ struct Client {
     rx_buf: Vec<u8>,
 }
 
+fn receive_chunk(buf: &mut Vec<u8>, bytes: &[u8], tx: &SyncSender<CollabEvent>) -> bool {
+    for chunk in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if chunk.len() > MAX_LINE_BYTES - buf.len() {
+            return false;
+        }
+        buf.extend_from_slice(chunk);
+        if chunk.ends_with(b"\n") {
+            if let Ok(event) = serde_json::from_slice::<CollabEvent>(buf)
+                && tx.try_send(event).is_err()
+            {
+                return false;
+            }
+            buf.clear();
+        }
+    }
+    true
+}
+
 fn run_worker(
     listener: TcpListener,
-    rx: Receiver<CollabEvent>,
-    inbound_tx: Sender<CollabEvent>,
+    rx: Receiver<Vec<u8>>,
+    inbound_tx: SyncSender<CollabEvent>,
     shutdown: Arc<Mutex<bool>>,
 ) {
     let mut clients: Vec<Client> = Vec::new();
-    let mut next_seq: u64 = 1;
     let mut read_buf = [0u8; 4096];
 
     loop {
-        // Drain accept queue.
-        loop {
+        if shutdown.lock().map(|s| *s).unwrap_or(true) {
+            return;
+        }
+        // Bound accepts per tick, including when all slots are occupied.
+        for _ in 0..MAX_CLIENTS {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
-                    let _ = stream.set_nonblocking(true);
+                    if clients.len() >= MAX_CLIENTS || stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
                     clients.push(Client {
                         stream,
                         rx_buf: Vec::new(),
@@ -157,77 +189,54 @@ fn run_worker(
 
         // Drain inbound bytes from each client; complete lines become events.
         clients.retain_mut(|client| {
-            loop {
-                match client.stream.read(&mut read_buf) {
-                    Ok(0) => return false, // connection closed
-                    Ok(n) => {
-                        client.rx_buf.extend_from_slice(&read_buf[..n]);
-                        // Extract complete `\n`-terminated lines.
-                        while let Some(pos) = client.rx_buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = client.rx_buf.drain(..=pos).collect();
-                            let trimmed =
-                                String::from_utf8_lossy(&line[..line.len().saturating_sub(1)])
-                                    .trim()
-                                    .to_string();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Ok(event) = serde_json::from_str::<CollabEvent>(&trimmed) {
-                                let _ = inbound_tx.send(event);
-                            }
-                        }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => return false,
-                }
+            // One chunk per client per tick keeps shutdown and peers responsive.
+            match client.stream.read(&mut read_buf) {
+                Ok(0) => false,
+                Ok(n) => receive_chunk(&mut client.rx_buf, &read_buf[..n], &inbound_tx),
+                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
             }
-            true
         });
 
-        // Pump outbound events for up to 50ms then re-check accept + inbound.
-        let event = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(e) => e,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if shutdown.lock().map(|s| *s).unwrap_or(false) {
-                    return;
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        // Poll sockets even when there are no outbound edits.
+        let line = match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+            Ok(line) if !line.is_empty() => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            _ => return,
         };
-
-        if event.kind == "shutdown" {
-            return;
-        }
-
-        let mut event = event;
-        event.seq = next_seq;
-        next_seq += 1;
-        let line = match serde_json::to_string(&event) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        // Send to each client; drop any that error.
-        clients.retain_mut(|client| {
-            client.stream.write_all(line.as_bytes()).is_ok()
-                && client.stream.write_all(b"\n").is_ok()
-        });
+        clients.retain_mut(|client| client.stream.write_all(&line).is_ok());
     }
 }
 
 /// Read a single JSON line from a connected client stream. Useful for tests
 /// and lightweight viewer clients.
 pub fn read_event(stream: &mut TcpStream) -> std::io::Result<CollabEvent> {
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(MAX_LINE_BYTES as u64 + 1);
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    if line.len() > MAX_LINE_BYTES || !line.ends_with('\n') {
+        return Err(std::io::Error::other("Invalid collaboration frame"));
+    }
     serde_json::from_str(line.trim()).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_frames_and_backpressure() {
+        let (tx, rx) = sync_channel(1);
+        let mut buf = Vec::new();
+        let event = b"{\"kind\":\"comment\",\"author\":\"a\",\"seq\":0,\"payload\":null}\n";
+        assert!(receive_chunk(&mut buf, &event[..3], &tx));
+        assert!(receive_chunk(&mut buf, &event[3..], &tx));
+        assert!(!receive_chunk(&mut buf, event, &tx));
+        assert_eq!(rx.try_recv().unwrap().author, "a");
+        buf.clear();
+        assert!(receive_chunk(&mut buf, &vec![b'a'; MAX_LINE_BYTES], &tx));
+        assert!(!receive_chunk(&mut buf, b"b", &tx));
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+    }
 
     #[test]
     fn inbound_event_from_client_is_drained() {
@@ -265,6 +274,19 @@ mod tests {
         assert_eq!(received.len(), 1, "expected one inbound event");
         assert_eq!(received[0].kind, "rename");
         assert_eq!(received[0].author, "viewer");
+    }
+
+    #[test]
+    fn oversized_outbound_events_and_non_loopback_bind_are_rejected() {
+        assert!(CollabBroadcaster::bind("0.0.0.0:0").is_err());
+        let bcast = CollabBroadcaster::bind("127.0.0.1:0").unwrap();
+        let event = CollabEvent {
+            kind: "comment".into(),
+            author: "local".into(),
+            seq: 0,
+            payload: serde_json::json!({"text":"\n".repeat(MAX_LINE_BYTES/2)}),
+        };
+        assert!(bcast.publish(event).is_err());
     }
 
     #[test]

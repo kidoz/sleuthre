@@ -215,6 +215,8 @@ impl SleuthreApp {
                                     crate::app::ToastKind::Success,
                                     format!("Collab server listening on {}", b.local_addr()),
                                 );
+                                self.last_published_undo_idx =
+                                    self.project.as_ref().map_or(0, |p| p.undo_stack.len());
                                 self.collab_broadcaster = Some(b);
                             }
                             Err(e) => self.add_toast(

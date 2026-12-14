@@ -2357,22 +2357,21 @@ impl SleuthreApp {
         }
         for cmd in &project.undo_stack[self.last_published_undo_idx..stack_len] {
             let event = undo_command_to_event(cmd);
-            let _ = bcast.publish(event);
+            if let Err(e) = bcast.publish(event) {
+                self.output
+                    .push_str(&format!("{e}. Some edits were not published.\n"));
+                break;
+            }
         }
         self.last_published_undo_idx = stack_len;
     }
 }
 
-enum IncomingEdit {
-    Proposal(re_core::project::ActionKind),
-    Sync(re_core::project::UndoCommand),
-}
-
 fn incoming_edit(
     event: &re_core::collab::CollabEvent,
     project: &re_core::project::Project,
-) -> Option<IncomingEdit> {
-    use re_core::project::{ActionKind, UndoCommand};
+) -> Option<re_core::project::ActionKind> {
+    use re_core::project::ActionKind;
     let payload = &event.payload;
     let parse_addr = |key: &str| -> Option<u64> {
         let value = payload.get(key)?;
