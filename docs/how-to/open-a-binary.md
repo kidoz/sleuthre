@@ -57,10 +57,11 @@ Start the server:
 cargo run -p re-mcp
 ```
 
-Then send a JSON-RPC request on stdin:
+The server accepts files up to 1 GiB inside its launch directory or the directory set by
+`SLEUTHRE_WORKSPACE`. From the repository root, send this request on stdin.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"/absolute/path/to/binary"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"re-core/tests/fixtures/triage.pe"}}}
 ```
 
 `open_binary` runs normal analysis and keeps the project in memory. To map a raw image instead,

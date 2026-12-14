@@ -31,63 +31,43 @@ predictably.
 
 ## MCP boundaries
 
-The MCP server has no network listener. It exchanges one JSON object per line on stdin/stdout, so
-its reach is limited to the process that launched it and the files that process can read.
-
-Mutation tools are deliberately uneven:
+The MCP server exchanges one JSON object per line on stdin/stdout. At launch it resolves
+`SLEUTHRE_WORKSPACE` or the current directory as its workspace. Binary and explicit PDB
+inputs must be regular files inside that root. Keep the workspace private to trusted users.
+Path checks do not isolate the application from concurrent changes by other local processes.
 
 | Tool | Effect |
 |---|---|
-| `submit_rename`, `add_comment`, `rewrite_il` | Queue a proposal; requires GUI approval |
-| `save_project` | Writes a `.slre` inside the opened binary's directory |
-| `add_bookmark` | Changes the in-memory project directly |
-| `detect_patterns`, `load_pdb` | Apply names/types directly in memory |
-
-The proposal tools cover the edits most likely to be wrong or misleading. Bookmark and pattern
-operations are lower-risk or reversible through normal project handling.
+| `submit_rename`, `add_comment`, `rewrite_il`, `add_bookmark` | Queue a proposal for GUI approval |
+| `detect_patterns` | Lists possible library matches |
+| `save_project` | Writes a revision-checked project or creates a new file |
+| `load_pdb` | Applies debug metadata when the host sets `SLEUTHRE_ALLOW_PDB_IMPORT=1` |
+| `diff_against_source` | Runs the host C compiler and leaves an object file in the workspace |
 
 ### Save path confinement
 
-`save_project` is the only MCP tool that writes a file. It enforces two rules:
+Project saves require a `.slre` filename. Relative paths resolve against the opened image's
+directory. The canonical parent directory must be inside both the workspace and the image's
+directory. A final symlink is rejected. Saving to a different destination requires a new file.
 
-1. The target extension must be `.slre`.
-2. The resolved parent directory must be inside the directory of the opened binary.
+### Limits
 
-Relative paths resolve against the binary directory. The parent is canonicalized before the
-containment check, which closes `..` and symlink escapes. An absolute path outside the workspace is
-rejected. A misbehaving client can therefore write project files next to the sample, but not
-overwrite arbitrary files the server process can reach.
-
-### Output limits
-
-| Limit | Value | Why |
-|---|---|---|
-| Triage report | 8 MiB | Prevents a tool response from exhausting client memory |
-| Disassembly count | 1000 instructions | Bounds a single response |
-| Memory search results | 1000 matches | Bounds a single response |
-| Pending proposals | 1024 | Bounds review state growth |
-
-Limits apply to the MCP boundary. The CLI can export a larger triage report directly to a file.
-
-### Direct mutations
-
-`detect_patterns` renames matching functions and `load_pdb` installs signatures and types. These
-are MCP tools rather than proposals because they mirror analysis-stage behavior: they apply a
-credible external source and are visible in the project immediately. If a session needs a
-reviewable record of every change, save before calling them and compare the resulting project.
+Each request line can contain up to 1 MiB including the newline. Tool and resource text is
+limited to 8 MiB. Use [pagination](../reference/mcp-server.md#pagination) for large lists.
+Disassembly and memory searches each return at most 1000 entries per request. The project
+review queue holds up to 1024 proposals across all origins.
 
 ### PDB path handling
 
-Automatic sibling-PDB discovery only accepts a plain file name. It refuses paths, links,
-directories, and device names, then reads the candidate as a regular file. Explicit `load_pdb`
-accepts a path from the client, so an MCP client can point at any PDB the server can read; the
-parsed content still has to match the image's architecture and load base to be useful.
+Automatic sibling-PDB discovery accepts only a portable leaf name and opens a regular file
+without following links. Explicit PDB import is disabled by default because it can change
+names and types directly. Enable it only for clients trusted to import metadata.
 
 ## Live collaboration exposure
 
 The live server binds to `127.0.0.1`. It has no authentication, encryption, or authorization, and
-any local process that can reach the port can connect and send events. Peer edits arrive as
-proposals, but bookmark/tag events apply directly. Treat the port as a same-machine convenience,
+any local process that can reach the port can connect and send events. Supported peer edits require approval in the GUI.
+Switching projects closes the session. Treat the port as a same-machine convenience,
 do not proxy it, and stop the server when the session ends.
 
 ## Script exposure
@@ -99,7 +79,7 @@ are intended for analyst-authored code. Only run scripts you trust.
 ## Operational guidance
 
 - Open untrusted samples in the GUI or CLI, not in a privileged environment.
-- Keep the MCP server scoped to the sample directory; its save confinement assumes that workspace.
+- Set the MCP workspace to a dedicated sample directory.
 - Use proposals for AI-generated edits and review them before saving.
 - Do not expose the collaboration port beyond loopback.
 - Prefer the plugin runner for scripts that only need the project snapshot; prefer the console only

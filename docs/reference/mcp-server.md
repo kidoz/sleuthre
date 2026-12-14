@@ -10,6 +10,22 @@ cargo run -p re-mcp
 The server does not open a network port. Configure your MCP client to launch the command and
 exchange line-delimited messages on its standard streams.
 
+## Workspace
+
+The server fixes its workspace at startup. By default it uses the launch directory. Set
+`SLEUTHRE_WORKSPACE` to an existing directory to select another root. Binary and PDB paths
+resolve relative to this root. Absolute paths must resolve inside it. Each input must be a
+regular file of at most 1 GiB. Opening a different image keeps the same root.
+
+For example, from the repository root, run the following command and use `triage.pe` as the path.
+
+```sh
+SLEUTHRE_WORKSPACE="$PWD/re-core/tests/fixtures" cargo run -p re-mcp
+```
+
+Set `SLEUTHRE_ALLOW_PDB_IMPORT=1` at launch only for clients trusted to import debug
+metadata directly. Automatic sibling PDB discovery during PE analysis is unchanged.
+
 ## Protocol
 
 | Method | Behavior |
@@ -23,12 +39,12 @@ exchange line-delimited messages on its standard streams.
 
 Unknown methods return JSON-RPC error `-32601`. Malformed JSON returns `-32700`.
 
-A minimal exchange:
+A minimal exchange with the fixture workspace follows.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"/absolute/path/to/sample.exe"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"triage.pe"}}}
 ```
 
 ## Tools
@@ -85,22 +101,25 @@ by its start address and return `-32004` when no function starts there.
 | `get_imports` | `filter` (substring) | Imported functions |
 | `get_exports` | `filter` (substring) | Exported functions |
 | `search_memory` | `pattern` (hex bytes with `??` wildcards), `limit` (default 50, max 1000) | Array of matching addresses |
-| `detect_patterns` | none | Runs built-in x86-64 signatures and applies matching names |
+| `detect_patterns` | none | Lists built-in matches for the current architecture. Use `submit_rename` to propose a name. |
 | `run_analysis_passes` | none | Runs the built-in suspicious-name pass and returns findings |
 | `get_bookmarks` | none | Array of `{address,note}` |
-| `add_bookmark` | `address`, `note` (optional) | Adds or replaces a bookmark in memory |
 | `get_function_signature` | `address` | Typed signature when debug info or a type library provides one |
 | `get_source_line` | `address` | Source file and line when line info is loaded |
 
-`detect_patterns` and `load_pdb` modify the in-memory project directly; they are not reviewable
-proposals. `add_bookmark` is also direct. Everything else in the mutation group below is queued
-for review.
+### Pagination
+
+`get_xrefs`, `get_strings`, `get_imports`, `get_exports` and `get_bookmarks` accept a
+zero-based integer `offset` and an integer `limit` from 0 to 1000. Filtering happens before
+pagination. Omitting the limit preserves the previous defaults of 100 strings or the full
+result for other lists, subject to the 8 MiB text limit. For resources, append a query such
+as `?offset=100&limit=50` to the URI. Keep the same project open and unchanged between pages.
 
 ### Symbol and debug information
 
 | Tool | Parameters | Behavior |
 |---|---|---|
-| `load_pdb` | `path` | Loads a PDB, adds its types, signatures, globals, and locals, and renames functions that still have `sub_` names |
+| `load_pdb` | `path` | With host permission, loads a PDB, adds its types, signatures, globals, and locals, and renames functions that still have `sub_` names |
 | `get_source_line` | `address` | Returns source file/line information if present |
 | `get_function_signature` | `address` | Returns the typed signature if present |
 
@@ -113,6 +132,7 @@ nothing rather than failing.
 |---|---|---|
 | `submit_rename` | `address`, `name`, `rationale` (default `AI Suggestion`) | Rename a function |
 | `add_comment` | `address`, `text` | Add or replace a comment; empty text removes it |
+| `add_bookmark` | `address`, `note` (optional) | Add or replace a bookmark |
 | `rewrite_il` | `function`, `variable`, `type` | Set a local variable's type |
 
 Each successful call queues a pending action and returns a message telling the caller to save the
@@ -125,8 +145,7 @@ project and review it in the GUI. The queue holds up to 1024 pending actions.
 | `diff_against_source` | `address` | Recompiles the decompiled C with the system C compiler and returns original/recompiled instruction-category histograms, per-category deltas, `l1_norm`, `divergence_ratio`, the artifact path, and compiler stderr |
 | `merge_jsonl_3way` | `base`, `left`, `right` (JSONL strings) | `{"merged","conflicts","left_adds","right_adds","shared_changes"}` |
 
-`diff_against_source` requires a C compiler on `PATH` (it looks for `cc`). It measures instruction
-mix, not semantic equivalence.
+`diff_against_source` requires a C compiler on `PATH` (it looks for `cc`). It writes the compiler inputs and output in the workspace, removes the temporary C file and returns the object path. The comparison measures instruction mix.
 
 `merge_jsonl_3way` does not resolve conflicts. The merged text contains `kind:"conflict"` records
 for divergent edits. See [Merge project edits](../how-to/merge-project-edits.md).
@@ -149,6 +168,7 @@ Resources return `application/json` text. Missing or unopened projects return er
 
 | Condition | Error code |
 |---|---|
+| Request above 1 MiB including the newline | `-32600` |
 | Parse failure | `-32700` |
 | Unknown method, tool, or resource | `-32601` |
 | Invalid or missing parameter | `-32602` |
@@ -157,11 +177,13 @@ Resources return `application/json` text. Missing or unopened projects return er
 | Internal analysis or disassembly failure | `-32002` |
 | Save or proposal-queue failure | `-32003` |
 | No function at the requested address | `-32004` |
-| PDB load failure | `-32005` |
+| PDB import disabled or failed | `-32005` |
 | Analysis pass failure | `-32006` |
 
-Additional limits: `get_disasm` count at most 1000, `search_memory` limit at most 1000,
-`get_triage_report` output at most 8 MiB, and 1024 pending proposals.
+Tool and resource text is capped at 8 MiB. The encoded response is capped at 17 MiB
+including the JSON envelope and escaping. Oversized responses return an error without
+partial data. Disassembly and memory searches return at most 1000 entries per request.
+The project accepts up to 1024 pending proposals.
 
 ## Related
 

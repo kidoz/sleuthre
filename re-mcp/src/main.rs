@@ -1,3 +1,5 @@
+mod transport;
+
 use anyhow::{Context, Result};
 use re_core::analysis::cfg::ControlFlowGraph;
 use re_core::analysis::pipeline::{AnalysisMode, analyze_file_with_triage};
@@ -10,15 +12,17 @@ use re_core::project::{ActionKind, PendingAction, Project};
 use re_core::signatures::SignatureDatabase;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, BufRead};
+use std::io;
 use std::path::PathBuf;
+use transport::MAX_TEXT_BYTES;
 use uuid::Uuid;
 
 const MAX_SEARCH_RESULTS: u64 = 1000;
 const MAX_DISASM_COUNT: usize = 1_000;
-const MAX_TRIAGE_BYTES: usize = 8 * 1024 * 1024;
 
 struct McpServer {
+    workspace: PathBuf,
+    allow_pdb_import: bool,
     project: Option<Project>,
     disasm: Option<Disassembler>,
 }
@@ -92,40 +96,66 @@ impl RawMapping {
     }
 }
 
-/// Bound the serialized tool text while writing, including JSON escaping.
-struct ReportBuffer(Vec<u8>);
+const MAX_PAGE: usize = 1000;
 
-impl io::Write for ReportBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_TRIAGE_BYTES - self.0.len() {
-            return Err(io::Error::other(
-                "Report exceeds 8 MiB. Export it with re-cli triage.",
-            ));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
+#[derive(Clone, Copy, Default, Deserialize)]
+struct Page {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl Page {
+    fn parse(args: &Value) -> Option<Self> {
+        let page = Self::deserialize(args).ok()?;
+        (!args.get("limit").is_some_and(Value::is_null) && page.limit.is_none_or(|n| n <= MAX_PAGE))
+            .then_some(page)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn rows<I: Iterator + Clone>(self, rows: I) -> Rows<impl Iterator<Item = I::Item> + Clone> {
+        Rows(
+            rows.skip(self.offset)
+                .take(self.limit.unwrap_or(usize::MAX)),
+        )
+    }
+}
+
+/// Stream lists through the capped writer without collecting the entire project.
+struct Rows<I>(I);
+impl<I: Iterator + Clone> serde::Serialize for Rows<I>
+where
+    I::Item: serde::Serialize,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
     }
 }
 
 fn propose(project: &mut Project, kind: ActionKind, rationale: String, id: &Value) -> Value {
-    if project.pending_actions.len() >= Project::MAX_PENDING_ACTIONS {
-        return json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32003,"message":"Proposal queue is full"}});
-    }
-    project.pending_actions.push(PendingAction {
+    if let Err(e) = project.enqueue_proposal(PendingAction {
         id: Uuid::new_v4(),
         kind,
         rationale,
         confidence: Some(0.9),
         origin: re_core::project::ProposalOrigin::Mcp,
-    });
+    }) {
+        return json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32003,"message":e.to_string()}});
+    }
     tool_text_result(
         id,
         "Change queued. Save the project and open the saved file in the GUI to review it.",
     )
+}
+
+fn invalid_page(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Expected nonnegative integer offset and integer limit from 0 to 1000"}})
+}
+
+fn invalid_path(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Expected a regular file inside the MCP workspace"}})
 }
 
 /// Return a JSON-RPC invalid-params error if a required argument is missing.
@@ -139,6 +169,9 @@ fn missing_param_error(id: &Value, name: &str) -> Value {
 
 /// Build a JSON-RPC tool result wrapping a plain text string.
 fn tool_text_result(id: &Value, text: &str) -> Value {
+    if text.len() > MAX_TEXT_BYTES {
+        return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"Tool text exceeds 8 MiB"}});
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -149,7 +182,7 @@ fn tool_text_result(id: &Value, text: &str) -> Value {
 /// Build a JSON-RPC tool result by serializing `data` to JSON text.
 /// Returns a JSON-RPC error response if serialization fails.
 fn tool_result(id: &Value, data: &impl serde::Serialize) -> Value {
-    match serde_json::to_string(data) {
+    match transport::json_text(data) {
         Ok(text) => tool_text_result(id, &text),
         Err(e) => json!({
             "jsonrpc": "2.0",
@@ -162,7 +195,7 @@ fn tool_result(id: &Value, data: &impl serde::Serialize) -> Value {
 /// Build a JSON-RPC resource result by serializing `data` to JSON text.
 /// Returns a JSON-RPC error response if serialization fails.
 fn resource_result(id: &Value, uri: &str, data: &impl serde::Serialize) -> Value {
-    match serde_json::to_string(data) {
+    match transport::json_text(data) {
         Ok(text) => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -331,11 +364,22 @@ fn collect_ssa_vars(func: &re_core::il::mlil::MlilFunction) -> Vec<serde_json::V
 }
 
 impl McpServer {
-    fn new() -> Self {
-        Self {
+    fn new(workspace: &std::path::Path) -> Result<Self> {
+        let workspace = workspace
+            .canonicalize()
+            .context("Cannot resolve MCP workspace")?;
+        anyhow::ensure!(workspace.is_dir(), "MCP workspace must be a directory");
+        Ok(Self {
+            workspace,
+            allow_pdb_import: false,
             project: None,
             disasm: None,
-        }
+        })
+    }
+
+    fn input_path(&self, path: &str) -> Option<PathBuf> {
+        let resolved = self.workspace.join(path).canonicalize().ok()?;
+        (resolved.starts_with(&self.workspace) && resolved.is_file()).then_some(resolved)
     }
 
     fn handle_request(&mut self, request: Value) -> Value {
@@ -389,7 +433,7 @@ impl McpServer {
                                 "type": "object",
                                 "properties": {
                                     "address": { "type": "number" },
-                                    "count": { "type": "number" }
+                                    "count": { "type": "integer", "minimum": 0, "maximum": MAX_DISASM_COUNT }
                                 },
                                 "required": ["address"]
                             }
@@ -413,6 +457,8 @@ impl McpServer {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
+                                    "offset": {"type":"integer","minimum":0},
+                                    "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
                                     "address": { "type": "number" },
                                     "direction": { "type": "string", "enum": ["to", "from", "both"] }
                                 },
@@ -437,8 +483,9 @@ impl McpServer {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
-                                    "filter": { "type": "string" },
-                                    "limit": { "type": "number" }
+                                    "offset": {"type":"integer","minimum":0},
+                                    "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
+                                    "filter": { "type": "string" }
                                 }
                             }
                         },
@@ -493,6 +540,8 @@ impl McpServer {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
+                                    "offset": {"type":"integer","minimum":0},
+                                    "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
                                     "filter": { "type": "string" }
                                 }
                             }
@@ -503,13 +552,15 @@ impl McpServer {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
+                                    "offset": {"type":"integer","minimum":0},
+                                    "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
                                     "filter": { "type": "string" }
                                 }
                             }
                         },
                         {
                             "name": "detect_patterns",
-                            "description": "Run signature matching on the binary using built-in x86_64 signatures",
+                            "description": "List built-in signature matches. Use submit_rename to propose a name.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {}
@@ -528,12 +579,14 @@ impl McpServer {
                             "description": "List all bookmarks as address-note pairs",
                             "inputSchema": {
                                 "type": "object",
-                                "properties": {}
+                                "properties": {
+                                    "offset": {"type":"integer","minimum":0},
+                                    "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE}}
                             }
                         },
                         {
                             "name": "add_bookmark",
-                            "description": "Add a bookmark at an address with an optional note",
+                            "description": "Propose a bookmark with an optional note for GUI approval",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -556,7 +609,7 @@ impl McpServer {
                         },
                         {
                             "name": "load_pdb",
-                            "description": "Load a PDB (Program Database) file to extract debug symbols for the current binary",
+                            "description": "Import debug symbols from a workspace PDB. Requires host opt-in via SLEUTHRE_ALLOW_PDB_IMPORT=1.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -689,17 +742,30 @@ impl McpServer {
     }
 
     fn call_tool(&mut self, name: &str, args: Value, id: Value) -> Value {
+        let page = if matches!(
+            name,
+            "get_xrefs" | "get_imports" | "get_exports" | "get_bookmarks" | "get_strings"
+        ) {
+            let Some(page) = Page::parse(&args) else {
+                return invalid_page(&id);
+            };
+            page
+        } else {
+            Page::default()
+        };
         match name {
             "open_binary" => {
                 let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
                     return missing_param_error(&id, "path");
                 };
-                let path = PathBuf::from(path);
                 let raw = match args.get("raw").map(RawMapping::parse).transpose() {
                     Ok(mapping) => mapping,
                     Err(e) => {
                         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":format!("Invalid raw mapping: {e}")}});
                     }
+                };
+                let Some(path) = self.input_path(path) else {
+                    return invalid_path(&id);
                 };
                 let analysis = analyze_file_with_triage(
                     &path,
@@ -758,7 +824,7 @@ impl McpServer {
                 else {
                     return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Open a binary to get its triage report"}});
                 };
-                let mut buffer = ReportBuffer(Vec::new());
+                let mut buffer = transport::Buffer::<MAX_TEXT_BYTES>(Vec::new());
                 match report.write(format, &mut buffer) {
                     Ok(()) => tool_text_result(
                         &id,
@@ -773,7 +839,13 @@ impl McpServer {
                 let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
                     return missing_param_error(&id, "address");
                 };
-                let count = args.get("count").and_then(|c| c.as_u64()).unwrap_or(10) as usize;
+                let count = match args.get("count") {
+                    None => 10,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(usize::MAX),
+                };
                 if count > MAX_DISASM_COUNT {
                     return json!({
                         "jsonrpc": "2.0",
@@ -851,32 +923,26 @@ impl McpServer {
                     .and_then(|d| d.as_str())
                     .unwrap_or("both");
                 if let Some(project) = &self.project {
-                    let mut result = Vec::new();
-                    if (direction == "to" || direction == "both")
-                        && let Some(xrefs) = project.xrefs.to_address_xrefs.get(&addr)
-                    {
-                        for xref in xrefs {
-                            result.push(json!({
-                                "from": format!("0x{:x}", xref.from_address),
-                                "to": format!("0x{:x}", xref.to_address),
-                                "type": format!("{:?}", xref.xref_type),
-                                "direction": "to"
-                            }));
-                        }
-                    }
-                    if (direction == "from" || direction == "both")
-                        && let Some(xrefs) = project.xrefs.from_address_xrefs.get(&addr)
-                    {
-                        for xref in xrefs {
-                            result.push(json!({
-                                "from": format!("0x{:x}", xref.from_address),
-                                "to": format!("0x{:x}", xref.to_address),
-                                "type": format!("{:?}", xref.xref_type),
-                                "direction": "from"
-                            }));
-                        }
-                    }
-                    tool_result(&id, &result)
+                    let to = project
+                        .xrefs
+                        .to_address_xrefs
+                        .get(&addr)
+                        .filter(|_| matches!(direction, "to" | "both"))
+                        .into_iter()
+                        .flatten()
+                        .map(|x| (x, "to"));
+                    let from = project
+                        .xrefs
+                        .from_address_xrefs
+                        .get(&addr)
+                        .filter(|_| matches!(direction, "from" | "both"))
+                        .into_iter()
+                        .flatten()
+                        .map(|x| (x, "from"));
+                    tool_result(&id, &page.rows(to.chain(from).map(|(xref, direction)| json!({
+                        "from": format!("{:#x}", xref.from_address), "to":format!("{:#x}", xref.to_address),
+                        "type":format!("{:?}",xref.xref_type), "direction": direction
+                    }))))
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
@@ -908,16 +974,17 @@ impl McpServer {
             }
             "get_strings" => {
                 let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
-                let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(100) as usize;
+                let page = Page {
+                    limit: Some(page.limit.unwrap_or(100)),
+                    ..page
+                };
                 if let Some(project) = &self.project {
-                    let strings: Vec<_> = project
+                    let rows = project
                         .strings
                         .strings
                         .iter()
-                        .filter(|s| filter.is_empty() || s.value.contains(filter))
-                        .take(limit)
-                        .collect();
-                    tool_result(&id, &strings)
+                        .filter(|s| filter.is_empty() || s.value.contains(filter));
+                    tool_result(&id, &page.rows(rows))
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
@@ -964,16 +1031,13 @@ impl McpServer {
                         std::path::Path::new(path),
                         &project.path,
                     ) {
-                        Ok(p) => p,
+                        Ok(p) if p.starts_with(&self.workspace) => p,
+                        Ok(_) => return invalid_path(&id),
                         Err(msg) => {
                             return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": msg } });
                         }
                     };
-                    let saved = if project.db.as_ref().is_some_and(|db| db.path() == resolved) {
-                        project.save(&resolved)
-                    } else {
-                        project.save_new(&resolved)
-                    };
+                    let saved = project.save(&resolved);
                     match saved {
                         Ok(()) => tool_text_result(
                             &id,
@@ -1049,12 +1113,11 @@ impl McpServer {
             "get_imports" => {
                 let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
                 if let Some(project) = &self.project {
-                    let imports: Vec<_> = project
+                    let rows = project
                         .imports
                         .iter()
-                        .filter(|imp| filter.is_empty() || imp.name.contains(filter))
-                        .collect();
-                    tool_result(&id, &imports)
+                        .filter(|imp| filter.is_empty() || imp.name.contains(filter));
+                    tool_result(&id, &page.rows(rows))
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
@@ -1062,35 +1125,24 @@ impl McpServer {
             "get_exports" => {
                 let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
                 if let Some(project) = &self.project {
-                    let exports: Vec<_> = project
+                    let rows = project
                         .exports
                         .iter()
-                        .filter(|exp| filter.is_empty() || exp.name.contains(filter))
-                        .collect();
-                    tool_result(&id, &exports)
+                        .filter(|exp| filter.is_empty() || exp.name.contains(filter));
+                    tool_result(&id, &page.rows(rows))
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
             }
             "detect_patterns" => {
-                if let Some(project) = &mut self.project {
-                    let sig_db = SignatureDatabase::builtin_x86_64();
-                    let matches =
-                        sig_db.scan_and_apply(&project.memory_map, &mut project.functions);
-                    let result: Vec<_> = matches
-                        .iter()
-                        .map(|m| {
-                            json!({
-                                "address": format!("0x{:x}", m.address),
-                                "name": m.signature_name,
-                                "library": m.library
-                            })
-                        })
-                        .collect();
-                    tool_result(&id, &result)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
+                let Some(project) = &self.project else {
+                    return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"No project loaded"}});
+                };
+                let db = SignatureDatabase::builtin(project.arch);
+                let matches = db.scan(&project.memory_map);
+                tool_result(&id, &Rows(matches.iter().map(|m| json!({
+                    "address":format!("{:#x}",m.address), "name":m.signature_name, "library":m.library
+                }))))
             }
             "run_analysis_passes" => {
                 if let Some(project) = &mut self.project {
@@ -1129,14 +1181,7 @@ impl McpServer {
             }
             "get_bookmarks" => {
                 if let Some(project) = &self.project {
-                    let bookmarks: Vec<_> = project
-                        .bookmarks
-                        .iter()
-                        .map(|(addr, note)| {
-                            json!({ "address": format!("0x{:x}", addr), "note": note })
-                        })
-                        .collect();
-                    tool_result(&id, &bookmarks)
+                    tool_result(&id, &page.rows(bookmarks(project)))
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
@@ -1151,8 +1196,15 @@ impl McpServer {
                     .unwrap_or("")
                     .to_string();
                 if let Some(project) = &mut self.project {
-                    project.bookmarks.insert(addr, note);
-                    tool_text_result(&id, &format!("Bookmark added at 0x{:x}", addr))
+                    propose(
+                        project,
+                        ActionKind::Bookmark {
+                            address: addr,
+                            note: Some(note),
+                        },
+                        "MCP bookmark proposal".into(),
+                        &id,
+                    )
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
@@ -1175,31 +1227,20 @@ impl McpServer {
                 let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
                     return missing_param_error(&id, "path");
                 };
+                let Some(pdb_path) = self.input_path(path) else {
+                    return invalid_path(&id);
+                };
+                if !self.allow_pdb_import {
+                    return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32005,"message":"Explicit PDB import requires SLEUTHRE_ALLOW_PDB_IMPORT=1 at server startup"}});
+                }
                 if let Some(project) = &mut self.project {
-                    let pdb_path = std::path::Path::new(path);
-                    match debuginfo::extract_pdb_info(pdb_path, project.arch, project.image_base) {
+                    match loader::read_binary(pdb_path).and_then(|bytes| {
+                        debuginfo::extract_pdb_from_bytes(&bytes, project.arch, project.image_base)
+                    }) {
                         Ok(debug_info) => {
-                            let mut sig_count = 0usize;
-                            let mut type_count = 0usize;
-                            for ty in &debug_info.types {
-                                project.types.add_type(ty.clone());
-                                type_count += 1;
-                            }
-                            for (&addr, sig) in &debug_info.function_signatures {
-                                project.types.function_signatures.insert(addr, sig.clone());
-                                sig_count += 1;
-                                if let Some(func) = project.functions.functions.get_mut(&addr)
-                                    && func.name.starts_with("sub_")
-                                {
-                                    func.name.clone_from(&sig.name);
-                                }
-                            }
-                            for (&addr, var) in &debug_info.global_variables {
-                                project.types.global_variables.insert(addr, var.clone());
-                            }
-                            for (&addr, vars) in &debug_info.local_variables {
-                                project.types.local_variables.insert(addr, vars.clone());
-                            }
+                            let sig_count = debug_info.function_signatures.len();
+                            let type_count = debug_info.types.len();
+                            project.apply_debug_info(&debug_info);
                             tool_text_result(
                                 &id,
                                 &format!(
@@ -1418,11 +1459,13 @@ impl McpServer {
                     }
                 };
                 let pseudocode = project.decompile_instructions(addr, &original);
-                match re_core::analysis::recompile_diff::recompile_and_diff(
+                match re_core::analysis::recompile_diff::recompile_and_diff_in(
                     &func.name,
                     &pseudocode.text,
                     &original,
                     disasm.arch,
+                    project.endianness,
+                    &self.workspace,
                 ) {
                     Ok(result) => tool_result(&id, &result),
                     Err(e) => {
@@ -1463,110 +1506,155 @@ impl McpServer {
     }
 
     fn read_resource(&self, uri: &str, id: Value) -> Value {
-        match uri {
-            "sleuthre://project/functions" => {
-                if let Some(project) = &self.project {
-                    let funcs: Vec<_> = project.functions.functions.values().collect();
-                    resource_result(&id, uri, &funcs)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
+        let Some(project) = &self.project else {
+            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"No project loaded"}});
+        };
+        let (resource, page) = if let Some((resource, query)) = uri.split_once('?') {
+            let mut args = json!({});
+            for pair in query.split('&') {
+                let Some((key, value)) = pair.split_once('=') else {
+                    return invalid_page(&id);
+                };
+                let Ok(n) = value.parse::<usize>() else {
+                    return invalid_page(&id);
+                };
+                if !matches!(key, "offset" | "limit") || args.get(key).is_some() {
+                    return invalid_page(&id);
                 }
+                args[key] = json!(n);
+            }
+            let Some(page) = Page::parse(&args) else {
+                return invalid_page(&id);
+            };
+            (resource, page)
+        } else {
+            (uri, Page::default())
+        };
+        match resource {
+            "sleuthre://project/functions" => {
+                resource_result(&id, uri, &page.rows(project.functions.functions.values()))
             }
             "sleuthre://project/strings" => {
-                if let Some(project) = &self.project {
-                    resource_result(&id, uri, &project.strings.strings)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
+                resource_result(&id, uri, &page.rows(project.strings.strings.iter()))
             }
-            "sleuthre://project/xrefs" => {
-                if let Some(project) = &self.project {
-                    let all_xrefs: Vec<_> =
-                        project.xrefs.to_address_xrefs.values().flatten().collect();
-                    resource_result(&id, uri, &all_xrefs)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
-            }
-            "sleuthre://project/comments" => {
-                if let Some(project) = &self.project {
-                    resource_result(&id, uri, &project.comments)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
-            }
+            "sleuthre://project/xrefs" => resource_result(
+                &id,
+                uri,
+                &page.rows(project.xrefs.to_address_xrefs.values().flatten()),
+            ),
             "sleuthre://project/imports" => {
-                if let Some(project) = &self.project {
-                    resource_result(&id, uri, &project.imports)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
+                resource_result(&id, uri, &page.rows(project.imports.iter()))
             }
             "sleuthre://project/exports" => {
-                if let Some(project) = &self.project {
-                    resource_result(&id, uri, &project.exports)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
-                }
+                resource_result(&id, uri, &page.rows(project.exports.iter()))
             }
             "sleuthre://project/bookmarks" => {
-                if let Some(project) = &self.project {
-                    let bookmarks: Vec<_> = project
-                        .bookmarks
-                        .iter()
-                        .map(|(addr, note)| {
-                            json!({ "address": format!("0x{:x}", addr), "note": note })
-                        })
-                        .collect();
-                    resource_result(&id, uri, &bookmarks)
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
+                resource_result(&id, uri, &page.rows(bookmarks(project)))
+            }
+            "sleuthre://project/comments" => {
+                // Preserve the address-keyed JSON object used by existing clients.
+                struct Comments<'a>(&'a Project, Page);
+                impl serde::Serialize for Comments<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        serializer.collect_map(self.1.rows(self.0.comments.iter()).0)
+                    }
                 }
+                resource_result(&id, uri, &Comments(project, page))
             }
             _ => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Resource not found" } })
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Resource not found"}})
             }
         }
     }
 }
 
+fn bookmarks(project: &Project) -> impl Iterator<Item = Value> + Clone + '_ {
+    project
+        .bookmarks
+        .iter()
+        .map(|(addr, note)| json!({"address": format!("{addr:#x}"),"note":note}))
+}
+
 fn main() -> Result<()> {
-    let mut server = McpServer::new();
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line.context("failed to read request line from stdin")?;
-        match serde_json::from_str::<Value>(&line) {
-            Ok(request) => {
-                let response = server.handle_request(request);
-                if response != Value::Null {
-                    let text =
-                        serde_json::to_string(&response).context("failed to serialize response")?;
-                    println!("{}", text);
-                }
-            }
-            Err(e) => {
-                let error_response = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
-                });
-                let text = serde_json::to_string(&error_response)
-                    .context("failed to serialize error response")?;
-                println!("{}", text);
-            }
-        }
-    }
-    Ok(())
+    let workspace = std::env::var_os("SLEUTHRE_WORKSPACE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ".".into());
+    let mut server = McpServer::new(&workspace)?;
+    server.allow_pdb_import =
+        std::env::var_os("SLEUTHRE_ALLOW_PDB_IMPORT").is_some_and(|v| v == "1");
+    transport::serve(io::stdin().lock(), io::stdout().lock(), |request| {
+        server.handle_request(request)
+    })
+    .context("MCP transport failed")
 }
 
 #[cfg(test)]
 mod tests {
+    fn test_server() -> McpServer {
+        McpServer::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures"))
+            .unwrap()
+    }
     use super::*;
     use re_core::analysis::triage::TriageReport;
 
     #[test]
+    fn workspace_covers_binary_and_pdb_reads_and_preserves_previous_project() {
+        let mut server = test_server();
+        let ok = server.call_tool("open_binary", json!({"path":"triage.pe"}), json!(1));
+        assert!(ok["result"].is_object(), "{ok}");
+        let before = server.project.as_ref().unwrap().path.clone();
+        let denied = server.call_tool("load_pdb", json!({"path":"triage.pe"}), json!(2));
+        assert_eq!(denied["error"]["code"], -32005);
+        server.allow_pdb_import = true;
+        let outside = server.workspace.join("../raw_project.rs");
+        assert!(outside.is_file());
+        for tool in ["open_binary", "load_pdb"] {
+            let response = server.call_tool(tool, json!({"path":outside}), json!(2));
+            assert_eq!(response["error"]["code"], -32602);
+            assert_eq!(server.project.as_ref().unwrap().path, before);
+        }
+    }
+
+    #[test]
+    fn bookmark_proposals_and_pages_preserve_tool_and_resource_shapes() {
+        let mut server = test_server();
+        let mut p = Project::new("sample".into(), "sample".into());
+        p.bookmarks.insert(16, "first".into());
+        p.bookmarks.insert(32, "second".into());
+        server.project = Some(p);
+        let reply = server.call_tool("add_bookmark", json!({"address":16,"note":"new"}), json!(1));
+        assert!(reply["result"].is_object());
+        let p = server.project.as_ref().unwrap();
+        assert_eq!(p.pending_actions().len(), 1);
+        assert_eq!(p.bookmarks[&16], "first");
+        let page = server.call_tool("get_bookmarks", json!({"limit":1,"offset":1}), json!(2));
+        let resource =
+            server.read_resource("sleuthre://project/bookmarks?offset=1&limit=1", json!(3));
+        assert_eq!(
+            page["result"]["content"][0]["text"],
+            resource["result"]["contents"][0]["text"]
+        );
+        let items: Value =
+            serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(items, json!([{"address":"0x20","note":"second"}]));
+        for args in [
+            json!({"limit":1001}),
+            json!({"offset":-1}),
+            json!({"limit":null}),
+        ] {
+            assert_eq!(
+                server.call_tool("get_strings", args, json!(4))["error"]["code"],
+                -32602
+            );
+        }
+    }
+
+    #[test]
     fn initialize_returns_protocol_version() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"});
         let resp = server.handle_request(req);
         let version = resp["result"]["protocolVersion"].as_str().unwrap();
@@ -1576,7 +1664,7 @@ mod tests {
 
     #[test]
     fn tools_list_returns_tools() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let resp = server.handle_request(req);
         let tools = resp["result"]["tools"].as_array().unwrap();
@@ -1590,7 +1678,7 @@ mod tests {
 
     #[test]
     fn triage_tool_exports_the_open_sample_and_rejects_invalid_requests() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let mut call = |name, args| {
             server.handle_request(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1631,7 +1719,7 @@ mod tests {
     fn raw_open_matches_the_shared_report_and_preserves_it_on_overlap() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../re-core/tests/fixtures/two-regions.raw");
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let mut call = |name, args| {
             server.handle_request(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1680,7 +1768,7 @@ mod tests {
     fn raw_open_uses_architecture_and_first_region_defaults() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../re-core/tests/fixtures/mips-addiu.raw");
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let opened = server.call_tool(
             "open_binary",
             json!({
@@ -1705,7 +1793,7 @@ mod tests {
 
     #[test]
     fn malformed_raw_options_fail_before_file_io() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let region = json!({"name":"low","file_offset":0,"length":4,"start":4096});
         for raw in [
             Value::Null,
@@ -1728,11 +1816,11 @@ mod tests {
 
     #[test]
     fn oversized_triage_tool_result_returns_an_error_without_partial_content() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let mut report =
             TriageReport::from_bytes(include_bytes!("../../re-core/tests/fixtures/triage.pe"))
                 .unwrap();
-        report.imports[0].name = "a".repeat(MAX_TRIAGE_BYTES);
+        report.imports[0].name = "a".repeat(MAX_TEXT_BYTES);
         let mut project = Project::new("fixture".into(), PathBuf::new());
         project.triage_report = Some(report.into());
         server.project = Some(project);
@@ -1753,7 +1841,7 @@ mod tests {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         {
-            let mut server = McpServer::new();
+            let mut server = McpServer::new(&dir).unwrap();
             let mut project = Project::new("sample".into(), dir.join("sample.exe"));
             project.functions.add_function(Function {
                 start_address: 16,
@@ -1782,15 +1870,15 @@ mod tests {
             assert_eq!(reviewer.functions.functions[&16].name, "entry");
             assert!(reviewer.comments.is_empty());
             assert!(reviewer.types.local_variables.is_empty());
-            assert_eq!(reviewer.pending_actions.len(), 4);
+            assert_eq!(reviewer.pending_actions().len(), 4);
             for _ in 0..3 {
                 reviewer
-                    .approve_action(reviewer.pending_actions[0].id)
+                    .approve_action(reviewer.pending_actions()[0].id)
                     .unwrap();
             }
             reviewer
                 .review_action(
-                    reviewer.pending_actions[0].id,
+                    reviewer.pending_actions()[0].id,
                     re_core::project::ReviewDecision::Rejected,
                 )
                 .unwrap();
@@ -1803,7 +1891,7 @@ mod tests {
             reviewer.autosave().unwrap();
             assert!(server.call_tool("save_project", save, json!(2))["error"].is_object());
             let saved = Project::load(&path).unwrap();
-            assert!(saved.pending_actions.is_empty());
+            assert!(saved.pending_actions().is_empty());
             assert_eq!(saved.review_history.len(), 4);
             assert_eq!(
                 saved.review_history[2].applied_value.as_deref(),
@@ -1823,7 +1911,7 @@ mod tests {
 
     #[test]
     fn search_rejects_limits_outside_the_advertised_range() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         for limit in [json!(1001), json!(-1), json!(0.5)] {
             let response = server.call_tool(
                 "search_memory",
@@ -1836,7 +1924,7 @@ mod tests {
 
     #[test]
     fn unknown_method_returns_error() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "nonexistent"});
         let resp = server.handle_request(req);
         assert!(resp["error"].is_object());
@@ -1845,7 +1933,7 @@ mod tests {
 
     #[test]
     fn tool_call_without_project_returns_error() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let req = json!({
             "jsonrpc": "2.0", "id": 1,
             "method": "tools/call",
@@ -1863,7 +1951,7 @@ mod tests {
 
     #[test]
     fn get_disasm_rejects_excessive_count() {
-        let mut server = McpServer::new();
+        let mut server = test_server();
         let req = json!({
             "jsonrpc": "2.0", "id": 1,
             "method": "tools/call",

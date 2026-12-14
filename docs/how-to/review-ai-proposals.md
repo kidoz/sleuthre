@@ -1,7 +1,7 @@
 # Review AI proposals
 
-MCP clients can suggest renames, comments, and local variable types, but they cannot apply them.
-Every mutation tool queues a pending proposal. An analyst approves or rejects it in the GUI, and
+MCP clients can suggest renames, comments, bookmarks, and local variable types.
+The tools below queue a pending proposal. An analyst approves or rejects it in the GUI, and
 the decision is retained in the project.
 
 ## What can be proposed
@@ -10,11 +10,10 @@ the decision is retained in the project.
 |---|---|
 | `submit_rename` | Rename a function at an address |
 | `add_comment` | Add or replace a comment; an empty `text` proposes removal |
+| `add_bookmark` | Add or replace a bookmark |
 | `rewrite_il` | Set the type of a named local variable in a function |
 
-Most tools are read-only. `add_bookmark`, `detect_patterns`, and `load_pdb` change the in-memory
-project directly; `add_bookmark` reaches a file only when the project is saved. The three tools
-below always enqueue proposals instead.
+The optional `load_pdb` tool imports analysis metadata directly when enabled by the host.
 
 ## Walkthrough
 
@@ -26,10 +25,11 @@ Start the server and keep its stdin and stdout connected to your MCP client:
 cargo run -p re-mcp
 ```
 
-Send an `open_binary` request. Use an absolute path:
+Use a sample inside the server's launch directory or set `SLEUTHRE_WORKSPACE` at startup
+to the directory containing the sample. This example assumes a file named `sample.exe`.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"/absolute/path/to/sample.exe"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"sample.exe"}}}
 ```
 
 ### 2. Submit proposals

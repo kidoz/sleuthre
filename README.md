@@ -127,7 +127,9 @@ The desktop UI provides:
 
 ## MCP Server
 
-The MCP server exposes tools for AI agents to interact with a loaded binary:
+The MCP server resolves binary and PDB paths inside its launch directory. Set
+`SLEUTHRE_WORKSPACE` to select a different directory before starting the server.
+See [MCP configuration and limits](docs/reference/mcp-server.md) for import permissions and pagination.
 
 | Tool | Description |
 |------|-------------|
@@ -140,6 +142,7 @@ The MCP server exposes tools for AI agents to interact with a loaded binary:
 | `submit_rename` | Propose a function rename (requires approval) |
 | `add_comment` | Propose adding or removing a comment |
 | `rewrite_il` | Propose a local variable type |
+| `add_bookmark` | Propose a bookmark |
 | `save_project` | Save the analysis and pending proposals to a project file |
 
 For a raw image, pass `open_binary` arguments like the following. Offsets and lengths are in bytes. Omitting `byte_order` uses the architecture’s default. Omitting `entry_point` uses the first supplied region’s virtual start.

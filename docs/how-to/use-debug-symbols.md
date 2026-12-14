@@ -44,10 +44,13 @@ that does not match an existing function is added to the project's symbol list i
 
 ## Load a PDB explicitly
 
-The MCP tool `load_pdb` reads a PDB even when it is not next to the executable:
+Start the server with `SLEUTHRE_ALLOW_PDB_IMPORT=1` to allow explicit imports. The MCP
+tool `load_pdb` applies debug metadata directly. Both the executable and PDB must resolve
+inside the configured [MCP workspace](../reference/mcp-server.md#workspace). This example
+uses a PDB named `symbols.pdb` in the workspace root.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"load_pdb","arguments":{"path":"/absolute/path/to/symbols.pdb"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"load_pdb","arguments":{"path":"symbols.pdb"}}}
 ```
 
 It reports how many signatures and types were loaded and renames functions that still have
