@@ -632,11 +632,7 @@ fn analyze_loaded_with_bytes(
         pm.register_analysis_pass(Box::new(HeuristicNamePass));
         pm.register_analysis_pass(Box::new(ImportThunkNamePass::new(&project.imports)));
 
-        let sig_db = match loaded.arch {
-            Architecture::X86_64 => SignatureDatabase::builtin_x86_64(),
-            Architecture::Arm64 => SignatureDatabase::builtin_arm64(),
-            _ => SignatureDatabase::new(),
-        };
+        let sig_db = SignatureDatabase::builtin(loaded.arch);
         pm.register_analysis_pass(Box::new(SignaturePass::new(sig_db)));
 
         findings = pm
@@ -877,11 +873,7 @@ pub fn reanalyze_with_cancellation(
         pm.register_analysis_pass(Box::new(HeuristicNamePass));
         pm.register_analysis_pass(Box::new(ImportThunkNamePass::new(&project.imports)));
 
-        let sig_db = match project.arch {
-            Architecture::X86_64 => SignatureDatabase::builtin_x86_64(),
-            Architecture::Arm64 => SignatureDatabase::builtin_arm64(),
-            _ => SignatureDatabase::new(),
-        };
+        let sig_db = SignatureDatabase::builtin(project.arch);
         pm.register_analysis_pass(Box::new(SignaturePass::new(sig_db)));
 
         findings = pm

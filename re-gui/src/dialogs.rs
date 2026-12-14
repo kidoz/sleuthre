@@ -17,6 +17,33 @@ fn show_proposal(
     accepted: Option<&re_core::project::ReviewedAction>,
 ) {
     let (target, proposed) = match &action.kind {
+        ActionKind::Bookmark { address, note } => {
+            (format!("Bookmark at {address:#x}"), note.as_deref())
+        }
+        ActionKind::Tag {
+            address,
+            tag,
+            present,
+        } => (
+            format!("Tag {tag} at {address:#x}"),
+            present.then_some(tag.as_str()),
+        ),
+        ActionKind::AcceptCandidate {
+            function,
+            base,
+            type_name,
+        } => (
+            format!("Accept struct {base} at {function:#x}"),
+            Some(type_name.as_str()),
+        ),
+        ActionKind::CandidateStatus {
+            function,
+            base,
+            status,
+        } => (
+            format!("Struct {base} at {function:#x}"),
+            Some(crate::layout::evidence_status_str(*status)),
+        ),
         ActionKind::Rename {
             address, new_name, ..
         } => (
@@ -640,10 +667,10 @@ impl SleuthreApp {
                 let mut choice = None;
                 if let Some(project) = &self.project {
                     ui.heading("Pending changes");
-                    if project.pending_actions.is_empty() {
+                    if project.pending_actions().is_empty() {
                         ui.label("No pending changes.");
                     }
-                    for action in &project.pending_actions {
+                    for action in project.pending_actions() {
                         ui.push_id(action.id, |ui| {
                             ui.group(|ui| {
                                 show_proposal(

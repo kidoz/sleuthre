@@ -25,7 +25,7 @@ the model allows it.
 ## Proposals
 
 Not every producer is allowed to change analyst state directly. MCP tools that rename functions,
-change comments, or set local variable types enqueue a `PendingAction` instead:
+change comments or bookmarks, or set local variable types enqueue a `PendingAction` instead:
 
 ```text
 id, kind, rationale, confidence, origin
@@ -77,9 +77,9 @@ The live server broadcasts project mutations as line-delimited JSON over a loopb
 
 - Outbound events describe undoable commands.
 - Inbound rename, comment, and type events become peer proposals.
-- Inbound bookmark, tag, and candidate events are applied directly.
+- Inbound bookmark, tag, and candidate events also require approval.
 - There is no replay for late joiners.
-- Conflict resolution is last-writer-wins.
+- Peer suggestions use the current local value at approval. Switching projects stops sharing.
 
 Live collaboration is a session channel, not a synchronization protocol. For work that must
 survive disconnects or be reviewed asynchronously, use JSONL exports and the three-way merge.

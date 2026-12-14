@@ -117,8 +117,8 @@ fn legacy_project_preserves_annotation_and_originless_pending_proposal() {
     for pass in 0..2 {
         let mut project = Project::load(&path).unwrap();
         assert_eq!(project.comments[&0x1001], "legacy annotation");
-        assert_eq!(project.pending_actions.len(), 1);
-        let proposal = &project.pending_actions[0];
+        assert_eq!(project.pending_actions().len(), 1);
+        let proposal = &project.pending_actions()[0];
         assert_eq!(proposal.id, id);
         assert_eq!(proposal.origin, re_core::project::ProposalOrigin::Unknown);
         assert_eq!(proposal.confidence, Some(0.9));

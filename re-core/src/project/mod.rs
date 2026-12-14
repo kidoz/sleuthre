@@ -1,5 +1,6 @@
 mod decompile;
 mod merge;
+mod review;
 pub use merge::{MergeConflict, MergeResult, MergeReview, MergeSide, merge_jsonl_3way};
 
 use crate::Result;
@@ -25,6 +26,25 @@ const DECOMPILER_CACHE_VERSION: &str = "3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
+    Bookmark {
+        address: u64,
+        note: Option<String>,
+    },
+    Tag {
+        address: u64,
+        tag: String,
+        present: bool,
+    },
+    AcceptCandidate {
+        function: u64,
+        base: String,
+        type_name: String,
+    },
+    CandidateStatus {
+        function: u64,
+        base: String,
+        status: EvidenceStatus,
+    },
     Rename {
         address: u64,
         new_name: String,
@@ -79,6 +99,11 @@ pub struct ReviewedAction {
 /// A reversible command for the undo/redo system.
 #[derive(Debug, Clone)]
 pub enum UndoCommand {
+    SetBookmark {
+        address: u64,
+        before: Option<String>,
+        after: Option<String>,
+    },
     Rename {
         address: u64,
         old_name: String,
@@ -418,122 +443,6 @@ impl Project {
         }
     }
 
-    pub const MAX_PENDING_ACTIONS: usize = 1024;
-
-    /// Read the current local value targeted by a proposal.
-    pub fn proposal_current_value(&self, kind: &ActionKind) -> Option<String> {
-        match kind {
-            ActionKind::Rename { address, .. } => self
-                .functions
-                .get_function(*address)
-                .map(|f| f.name.clone()),
-            ActionKind::Comment { address, .. } => self.comments.get(address).cloned(),
-            ActionKind::SetLocalType {
-                function, variable, ..
-            } => self
-                .types
-                .local_variables
-                .get(function)?
-                .iter()
-                .find(|v| v.name == *variable)
-                .map(|v| v.type_ref.display_name()),
-        }
-    }
-
-    pub fn approve_action(&mut self, id: uuid::Uuid) -> Result<String> {
-        self.review_action(id, ReviewDecision::Accepted)
-    }
-
-    /// Resolve a pending proposal exactly once. A failed approval leaves it pending.
-    pub fn review_action(&mut self, id: uuid::Uuid, decision: ReviewDecision) -> Result<String> {
-        let index = self
-            .pending_actions
-            .iter()
-            .position(|action| action.id == id)
-            .ok_or_else(|| Error::Analysis("Unknown proposal".into()))?;
-        let kind = &self.pending_actions[index].kind;
-        let before = self.proposal_current_value(kind);
-        let (message, applied_value) = match decision {
-            ReviewDecision::Accepted => {
-                let command = self.proposal_command(kind)?;
-                let message = self.execute(command);
-                (
-                    message,
-                    self.proposal_current_value(&self.pending_actions[index].kind),
-                )
-            }
-            ReviewDecision::Rejected => ("Proposal rejected".into(), None),
-        };
-        let proposal = self.pending_actions.remove(index);
-        self.review_history.push(ReviewedAction {
-            proposal,
-            decision,
-            before,
-            applied_value,
-        });
-        Ok(message)
-    }
-
-    fn proposal_command(&self, kind: &ActionKind) -> Result<UndoCommand> {
-        Ok(match kind {
-            ActionKind::Rename {
-                address, new_name, ..
-            } => {
-                let func = self
-                    .functions
-                    .get_function(*address)
-                    .ok_or_else(|| Error::Analysis("Unknown function".into()))?;
-                UndoCommand::Rename {
-                    address: *address,
-                    old_name: func.name.clone(),
-                    new_name: new_name.clone(),
-                }
-            }
-            ActionKind::Comment {
-                address,
-                new_comment,
-            } => UndoCommand::Comment {
-                address: *address,
-                old_comment: self.comments.get(address).cloned(),
-                new_comment: (!new_comment.is_empty()).then(|| new_comment.clone()),
-            },
-            ActionKind::SetLocalType {
-                function,
-                variable,
-                type_name,
-            } => {
-                if self.functions.get_function(*function).is_none()
-                    || type_name.len() > 256
-                    || variable.is_empty()
-                    || type_name.trim().is_empty()
-                {
-                    return Err(Error::Analysis("Invalid local type proposal".into()));
-                }
-                let old = self
-                    .types
-                    .local_variables
-                    .get(function)
-                    .and_then(|locals| locals.iter().find(|v| v.name == *variable))
-                    .cloned();
-                let location = old
-                    .as_ref()
-                    .map(|v| v.location.clone())
-                    .unwrap_or_else(|| crate::types::VariableLocation::Register(variable.clone()));
-                let new = crate::types::VariableInfo {
-                    name: variable.clone(),
-                    type_ref: crate::types::parse_type_str(type_name),
-                    location,
-                };
-                UndoCommand::SetLocalType {
-                    function: *function,
-                    variable: variable.clone(),
-                    old,
-                    new,
-                }
-            }
-        })
-    }
-
     /// Execute a command and push it onto the undo stack, clearing redo.
     /// Returns a description for the output log.
     pub fn execute(&mut self, cmd: UndoCommand) -> String {
@@ -650,6 +559,18 @@ impl Project {
                 self.decompilation_cache.remove(function);
                 self.cache_deps.forget(*function);
                 format!("Updated type of {variable} at {function:#x}")
+            }
+            UndoCommand::SetBookmark {
+                address,
+                before,
+                after,
+            } => {
+                if let Some(value) = if undo { before } else { after } {
+                    self.bookmarks.insert(*address, value.clone());
+                } else {
+                    self.bookmarks.remove(address);
+                }
+                format!("Updated bookmark at {address:#x}")
             }
             UndoCommand::AddBookmark { address, note } => {
                 if undo {
@@ -1431,13 +1352,12 @@ impl Project {
         }
 
         project.saved_revision = db.get_metadata("revision")?;
-        if let Some(actions) = db.get_metadata("pending_actions")? {
-            project.pending_actions = serde_json::from_str(&actions)
-                .map_err(|e| Error::Database(format!("Invalid pending actions: {e}")))?;
-        }
         if let Some(history) = db.get_metadata("review_history")? {
             project.review_history = serde_json::from_str(&history)
                 .map_err(|e| Error::Database(format!("Invalid review history: {e}")))?;
+        }
+        if let Some(actions) = db.get_metadata("pending_actions")? {
+            project.restore_proposals(&actions)?;
         }
         db.commit_transaction()?;
         project.db = Some(db);
@@ -1669,6 +1589,50 @@ mod tests {
             stack_frame_size: 0,
         });
         p
+    }
+
+    #[test]
+    fn proposal_capacity_and_identity_are_shared_across_origins() {
+        let mut p = test_project();
+        let mut proposal = PendingAction {
+            id: uuid::Uuid::new_v4(),
+            kind: ActionKind::Comment {
+                address: 16,
+                new_comment: "test".into(),
+            },
+            rationale: String::new(),
+            confidence: None,
+            origin: ProposalOrigin::Analysis,
+        };
+        p.enqueue_proposal(proposal.clone()).unwrap();
+        assert!(p.enqueue_proposal(proposal.clone()).is_err());
+        p.approve_action(proposal.id).unwrap();
+        assert!(p.enqueue_proposal(proposal.clone()).is_err());
+        for _ in 0..Project::MAX_PENDING_ACTIONS {
+            proposal.id = uuid::Uuid::new_v4();
+            p.enqueue_proposal(proposal.clone()).unwrap();
+        }
+        for origin in [
+            ProposalOrigin::Mcp,
+            ProposalOrigin::Analysis,
+            ProposalOrigin::Peer("test".into()),
+        ] {
+            proposal.id = uuid::Uuid::new_v4();
+            proposal.origin = origin;
+            assert!(p.enqueue_proposal(proposal.clone()).is_err());
+        }
+        assert_eq!(p.pending_actions().len(), Project::MAX_PENDING_ACTIONS);
+        let mut saved = p.pending_actions().to_vec();
+        saved.push(proposal);
+        let mut restored = test_project();
+        let err = restored
+            .restore_proposals(&serde_json::to_string(&saved).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("queue is full"));
+        assert_eq!(
+            restored.pending_actions().len(),
+            Project::MAX_PENDING_ACTIONS
+        );
     }
 
     #[test]

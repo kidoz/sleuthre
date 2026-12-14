@@ -269,6 +269,14 @@ impl SignatureDatabase {
         matches
     }
 
+    pub fn builtin(arch: crate::arch::Architecture) -> Self {
+        match arch {
+            crate::arch::Architecture::X86_64 => Self::builtin_x86_64(),
+            crate::arch::Architecture::Arm64 => Self::builtin_arm64(),
+            _ => Self::new(),
+        }
+    }
+
     /// Create the built-in x86-64 signature database.
     ///
     /// Only patterns that *identify* a specific routine belong here. Generic

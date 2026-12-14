@@ -2304,7 +2304,7 @@ impl SleuthreApp {
         }
     }
 
-    /// Stage peer edits for review and apply the other supported sync events.
+    /// Stage peer edits for explicit review.
     pub(crate) fn apply_inbound_collab_events(&mut self) {
         // Reanalysis temporarily owns the current project. Leave its events in the channel.
         if self.reanalysis_receiver.is_some() {
@@ -2319,37 +2319,22 @@ impl SleuthreApp {
     }
 
     fn receive_collab_event(&mut self, event: &re_core::collab::CollabEvent) {
-        use re_core::project::{PendingAction, Project, ProposalOrigin};
+        use re_core::project::{PendingAction, ProposalOrigin};
         let Some(project) = &mut self.project else {
             return;
         };
-        match incoming_edit(event, project) {
-            Some(IncomingEdit::Proposal(kind)) => {
-                if project.pending_actions.len() >= Project::MAX_PENDING_ACTIONS {
-                    self.add_toast(
-                        crate::app::ToastKind::Warning,
-                        "Peer proposal queue is full.".into(),
-                    );
-                    return;
-                }
-                project.pending_actions.push(PendingAction {
-                    id: uuid::Uuid::new_v4(),
-                    kind,
-                    origin: ProposalOrigin::Peer(event.author.clone()),
-                    rationale: String::new(),
-                    confidence: None,
-                });
-                self.approval_queue_open = true;
-            }
-            Some(IncomingEdit::Sync(command)) => {
-                project.execute(command);
-                self.output.push_str(&format!(
-                    "[collab:{}] applied {}\n",
-                    event.author, event.kind
-                ));
-                self.last_published_undo_idx = project.undo_stack.len();
-            }
-            None => {}
+        let Some(kind) = incoming_edit(event, project) else {
+            return;
+        };
+        match project.enqueue_proposal(PendingAction {
+            id: uuid::Uuid::new_v4(),
+            kind,
+            origin: ProposalOrigin::Peer(event.author.clone()),
+            rationale: String::new(),
+            confidence: None,
+        }) {
+            Ok(()) => self.approval_queue_open = true,
+            Err(e) => self.add_toast(crate::app::ToastKind::Warning, e.to_string()),
         }
     }
 
@@ -2401,16 +2386,16 @@ fn incoming_edit(
             s.parse().ok()
         }
     };
-    let command = match event.kind.as_str() {
+    Some(match event.kind.as_str() {
         "rename" => {
             let address = parse_addr("address")?;
             let new_name = payload.get("new_name")?.as_str()?.to_owned();
             let old_name = project.functions.get_function(address)?.name.clone();
-            return Some(IncomingEdit::Proposal(ActionKind::Rename {
+            ActionKind::Rename {
                 address,
                 old_name,
                 new_name,
-            }));
+            }
         }
         "comment" => {
             let address = parse_addr("address")?;
@@ -2418,61 +2403,49 @@ fn incoming_edit(
                 serde_json::Value::Null => String::new(),
                 text => text.as_str()?.to_owned(),
             };
-            return Some(IncomingEdit::Proposal(ActionKind::Comment {
+            ActionKind::Comment {
                 address,
                 new_comment,
-            }));
+            }
         }
         "set_local_type" => {
             let function = parse_addr("function")?;
             let variable = payload.get("variable")?.as_str()?.to_owned();
             let type_name = payload.get("type")?.as_str()?.to_owned();
-            return Some(IncomingEdit::Proposal(ActionKind::SetLocalType {
+            ActionKind::SetLocalType {
                 function,
                 variable,
                 type_name,
-            }));
+            }
         }
-        "add_bookmark" => {
-            let address = parse_addr("address")?;
-            let note = payload.get("note").and_then(|v| v.as_str())?.to_string();
-            UndoCommand::AddBookmark { address, note }
-        }
-        "remove_bookmark" => {
-            let address = parse_addr("address")?;
-            let note = payload.get("note").and_then(|v| v.as_str())?.to_string();
-            UndoCommand::RemoveBookmark { address, note }
-        }
-        "add_tag" => {
-            let address = parse_addr("address")?;
-            let tag = payload.get("tag").and_then(|v| v.as_str())?.to_string();
-            UndoCommand::AddTag { address, tag }
-        }
-        "remove_tag" => {
-            let address = parse_addr("address")?;
-            let tag = payload.get("tag").and_then(|v| v.as_str())?.to_string();
-            UndoCommand::RemoveTag { address, tag }
-        }
-        "accept_struct_candidate" => {
-            let function = parse_addr("function")?;
-            let base = payload.get("base").and_then(|v| v.as_str())?;
-            let type_name = payload.get("type_name").and_then(|v| v.as_str())?;
-            // Rebuilt from this peer's own candidate evidence so both sides
-            // materialize the same state.
-            project.build_accept_struct_candidate(function, base, type_name)?
-        }
-        "set_candidate_status" => {
-            let function = parse_addr("function")?;
-            let base = payload.get("base").and_then(|v| v.as_str())?;
-            let status = evidence_status_from_str(payload.get("status").and_then(|v| v.as_str())?)?;
-            project.build_set_candidate_status(function, base, status)?
-        }
+        "add_bookmark" | "remove_bookmark" => ActionKind::Bookmark {
+            address: parse_addr("address")?,
+            note: if event.kind == "add_bookmark" {
+                Some(payload["note"].as_str()?.into())
+            } else {
+                None
+            },
+        },
+        "add_tag" | "remove_tag" => ActionKind::Tag {
+            address: parse_addr("address")?,
+            tag: payload["tag"].as_str()?.into(),
+            present: event.kind == "add_tag",
+        },
+        "accept_struct_candidate" => ActionKind::AcceptCandidate {
+            function: parse_addr("function")?,
+            base: payload["base"].as_str()?.into(),
+            type_name: payload["type_name"].as_str()?.into(),
+        },
+        "set_candidate_status" => ActionKind::CandidateStatus {
+            function: parse_addr("function")?,
+            base: payload["base"].as_str()?.into(),
+            status: evidence_status_from_str(payload["status"].as_str()?)?,
+        },
         _ => return None,
-    };
-    Some(IncomingEdit::Sync(command))
+    })
 }
 
-fn evidence_status_str(
+pub(crate) fn evidence_status_str(
     status: re_core::analysis::struct_inference::EvidenceStatus,
 ) -> &'static str {
     use re_core::analysis::struct_inference::EvidenceStatus;
@@ -2529,6 +2502,18 @@ fn undo_command_to_event(cmd: &re_core::project::UndoCommand) -> re_core::collab
         } => (
             "set_local_type",
             serde_json::json!({"function": function, "variable": variable, "type": new.type_ref.display_name()}),
+        ),
+        UndoCommand::SetBookmark {
+            address,
+            before,
+            after,
+        } => (
+            if after.is_some() {
+                "add_bookmark"
+            } else {
+                "remove_bookmark"
+            },
+            serde_json::json!({"address": format!("0x{address:x}"), "note": after.as_ref().or(before.as_ref())}),
         ),
         UndoCommand::AddBookmark { address, note } => (
             "add_bookmark",
@@ -2698,6 +2683,30 @@ mod review_tests {
     }
 
     #[test]
+    fn peer_bookmarks_and_tags_are_reviewed_and_undo_uses_local_state() {
+        let mut app = SleuthreApp::default();
+        let mut p = Project::new("sample".into(), "sample.bin".into());
+        p.bookmarks.insert(16, "original".into());
+        app.project = Some(p);
+        for kind in ["add_bookmark", "add_tag"] {
+            app.receive_collab_event(&CollabEvent {
+                kind: kind.into(),
+                author: "peer".into(),
+                seq: 0,
+                payload: serde_json::json!({"address":16,"note":"new","tag":"suspect"}),
+            });
+        }
+        let p = app.project.as_mut().unwrap();
+        assert_eq!(p.bookmarks[&16], "original");
+        assert!(p.tags.is_empty());
+        assert_eq!(p.pending_actions().len(), 2);
+        p.approve_action(p.pending_actions()[0].id).unwrap();
+        assert_eq!(p.bookmarks[&16], "new");
+        p.undo().unwrap();
+        assert_eq!(p.bookmarks[&16], "original");
+    }
+
+    #[test]
     fn peer_renames_are_reviewed_and_both_decisions_reopen_in_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("review.slre");
@@ -2722,7 +2731,7 @@ mod review_tests {
             });
         }
         let project = app.project.as_ref().unwrap();
-        assert_eq!(project.pending_actions.len(), 2);
+        assert_eq!(project.pending_actions().len(), 2);
         assert!(project.review_history.is_empty());
         assert_eq!(project.functions.functions[&16].name, "first");
         let ctx = egui::Context::default();
@@ -2730,14 +2739,14 @@ mod review_tests {
         click_review_button(&mut app, &ctx, "Reject");
         let project = app.project.as_mut().unwrap();
         assert_eq!(project.undo_stack.len(), 1);
-        assert!(project.pending_actions.is_empty());
+        assert!(project.pending_actions().is_empty());
         project.save_new(&path).unwrap();
         drop(app);
 
         let mut app = SleuthreApp::default();
         app.load_project_from_path(&path);
         let project = app.project.as_ref().unwrap();
-        assert!(project.pending_actions.is_empty());
+        assert!(project.pending_actions().is_empty());
         assert_eq!(project.functions.functions[&16].name, "parse");
         assert_eq!(project.functions.functions[&32].name, "second");
         let history = &project.review_history;

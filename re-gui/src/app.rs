@@ -1107,7 +1107,7 @@ impl SleuthreApp {
                 self.output
                     .push_str(&format!("Project loaded from '{}'.\n", path.display()));
                 self.disasm = project.disassembler().ok();
-                self.approval_queue_open = !project.pending_actions.is_empty();
+                self.approval_queue_open = !project.pending_actions().is_empty();
                 self.current_address = project_start_address(&project).unwrap_or_default();
                 self.set_project(project);
             }
@@ -1219,50 +1219,65 @@ impl SleuthreApp {
     }
 
     pub(crate) fn run_ai_naming_heuristics(&mut self) {
-        let arch = self.project.as_ref().map(|p| p.arch);
         let current_addr = self.current_address;
-
         let mut toast = None;
         if let Some(ref mut project) = self.project {
-            // 1. Run Signature-based matching
-            let sig_db = match arch.unwrap_or(re_core::arch::Architecture::X86_64) {
-                re_core::arch::Architecture::X86_64 => {
-                    re_core::signatures::SignatureDatabase::builtin_x86_64()
+            let sig_db = re_core::signatures::SignatureDatabase::builtin(project.arch);
+            let mut queued = 0;
+            for hit in sig_db.scan(&project.memory_map) {
+                let Some(func) = project.functions.get_function(hit.address) else {
+                    continue;
+                };
+                if !func.name.starts_with("sub_") && !func.name.starts_with("fcn_") {
+                    continue;
                 }
-                re_core::arch::Architecture::Arm64 => {
-                    re_core::signatures::SignatureDatabase::builtin_arm64()
+                let proposal = PendingAction {
+                    id: Uuid::new_v4(),
+                    kind: ActionKind::Rename {
+                        address: hit.address,
+                        old_name: func.name.clone(),
+                        new_name: hit.signature_name,
+                    },
+                    rationale: format!("Signature match in {}", hit.library),
+                    confidence: None,
+                    origin: re_core::project::ProposalOrigin::Analysis,
+                };
+                if let Err(e) = project.enqueue_proposal(proposal) {
+                    self.add_toast(ToastKind::Warning, e.to_string());
+                    return;
                 }
-                _ => re_core::signatures::SignatureDatabase::new(),
-            };
-
-            let matches = sig_db.scan_and_apply(&project.memory_map, &mut project.functions);
-            if !matches.is_empty() {
+                self.approval_queue_open = true;
+                queued += 1;
+            }
+            if queued > 0 {
                 toast = Some((
                     ToastKind::Success,
-                    format!(
-                        "Identified {} library functions via signatures.",
-                        matches.len()
-                    ),
+                    format!("Proposed {queued} library names."),
                 ));
             }
 
-            // 2. Original hardcoded heuristic (refined)
-            if let Some(s) = project
-                .strings
-                .strings
-                .iter()
-                .find(|s| s.value.contains("Bink") || s.value.contains("Smack"))
+            // Only suggest a name for a real function referencing the string.
+            if let Some(func) = project.functions.get_function(current_addr)
+                && let Some(s) = project.strings.strings.iter().find(|s| {
+                    (s.value.contains("Bink") || s.value.contains("Smack"))
+                        && project
+                            .xrefs
+                            .to_address_xrefs
+                            .get(&s.address)
+                            .is_some_and(|refs| {
+                                refs.iter().any(|r| {
+                                    r.from_address >= current_addr
+                                        && func.end_address.is_some_and(|end| r.from_address < end)
+                                })
+                            })
+                })
             {
-                project.pending_actions.push(PendingAction {
+                if let Err(e) = project.enqueue_proposal(PendingAction {
                     id: Uuid::new_v4(),
                     kind: ActionKind::Rename {
                         address: current_addr,
                         new_name: "decode_bink_frame".to_string(),
-                        old_name: project
-                            .functions
-                            .get_function(current_addr)
-                            .map(|f| f.name.clone())
-                            .unwrap_or_default(),
+                        old_name: func.name.clone(),
                     },
                     rationale: format!(
                         "Function at {:X} references string '{}'",
@@ -1270,7 +1285,10 @@ impl SleuthreApp {
                     ),
                     confidence: Some(0.9),
                     origin: re_core::project::ProposalOrigin::Analysis,
-                });
+                }) {
+                    self.add_toast(ToastKind::Warning, e.to_string());
+                    return;
+                }
                 self.approval_queue_open = true;
             }
         }
