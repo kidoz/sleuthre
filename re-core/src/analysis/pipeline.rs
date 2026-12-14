@@ -745,6 +745,9 @@ pub fn reanalyze_with_cancellation(
     mut on_progress: impl FnMut(AnalysisStage),
 ) -> Result<Vec<AnalysisFinding>> {
     check_cancelled(cancellation)?;
+    // Even a cancelled run can complete some passes before it returns.
+    project.decompilation_cache.clear();
+    project.cache_deps = Default::default();
     let disasm = project.disassembler().ok();
 
     if config.discover_functions {
@@ -879,8 +882,7 @@ pub fn reanalyze_with_cancellation(
         project.struct_candidates = candidates;
     }
 
-    // Clear decompilation cache since analysis may have changed things
-    project.decompilation_cache.clear();
+    check_cancelled(cancellation)?;
     on_progress(AnalysisStage::Done);
     Ok(findings)
 }
@@ -956,6 +958,23 @@ mod tests {
         assert!(!cancellation.is_cancelled());
         cancellation.cancel();
         assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn reanalysis_cancelled_during_pass_preserves_edits_and_invalidates_cache() {
+        let cancel = AnalysisCancellation::new();
+        let mut project = Project::new("test".into(), "test.bin".into());
+        project.comments.insert(16, "keep".into());
+        project.decompilation_cache.insert(16, Default::default());
+        let result = reanalyze_with_cancellation(
+            &mut project,
+            &AnalysisConfig::default(),
+            Some(&cancel),
+            |_| cancel.cancel(),
+        );
+        assert!(result.is_err());
+        assert_eq!(project.comments[&16], "keep");
+        assert!(project.decompilation_cache.is_empty());
     }
 
     #[test]
