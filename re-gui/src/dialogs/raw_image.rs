@@ -190,7 +190,7 @@ impl SleuthreApp {
         let Some(dialog) = &mut self.raw_dialog else {
             return;
         };
-        let response = egui::Modal::new("open_raw_image".into()).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("open_raw_image")).show(ctx, |ui| {
             dialog.fields(ui);
             ui.horizontal(|ui| {
                 let open = ui.button("Open").clicked();

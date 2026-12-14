@@ -188,7 +188,8 @@ impl SleuthreApp {
                                             );
                                         }
                                     });
-                                new_scroll_y = scroll_out.state.offset.y.max(new_scroll_y);
+                                new_scroll_y =
+                                    scroll_out.state.clamped_offset().y.max(new_scroll_y);
                             });
 
                             ui.separator();
@@ -213,7 +214,8 @@ impl SleuthreApp {
                                             ui.label("No source file matched.");
                                         }
                                     });
-                                new_scroll_y = scroll_out.state.offset.y.max(new_scroll_y);
+                                new_scroll_y =
+                                    scroll_out.state.clamped_offset().y.max(new_scroll_y);
                             });
                         });
                         self.source_compare_scroll_y = new_scroll_y;

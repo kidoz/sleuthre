@@ -165,7 +165,7 @@ impl SleuthreApp {
         };
         dialog.poll();
         let mut applied = None;
-        let response = egui::Modal::new("jsonl_merge".into()).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("jsonl_merge")).show(ctx, |ui| {
             ui.set_max_width(650.0);
             ui.heading("Review JSONL merge");
             ui.label(format!("Current branch · {}", project.name));

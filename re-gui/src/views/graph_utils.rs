@@ -471,7 +471,8 @@ impl GenericGraph {
                 painter.rect_stroke(rect, 4.0, border, egui::StrokeKind::Outside);
 
                 // Check for click to navigate
-                let node_resp = ui.interact(rect, ui.id().with(node_idx), egui::Sense::click());
+                let node_resp =
+                    ui.interact(rect, ui.scope_id().with(node_idx), egui::Sense::click());
                 if node_resp.clicked() {
                     jump_to = Some(node.address);
                 }

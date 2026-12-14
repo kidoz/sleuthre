@@ -30,7 +30,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
     type Tab = Tab;
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
-        egui::Id::new(*tab)
+        egui::Id::unique(*tab)
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
@@ -250,7 +250,7 @@ impl SleuthreApp {
         }
 
         // Render toasts in the top right corner
-        egui::Area::new(egui::Id::new("toast_area"))
+        egui::Area::new(egui::Id::unique("toast_area"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 40.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
@@ -284,7 +284,7 @@ impl SleuthreApp {
             return;
         };
         // Semi-transparent backdrop
-        egui::Area::new(egui::Id::new("loading_backdrop"))
+        egui::Area::new(egui::Id::unique("loading_backdrop"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::LEFT_TOP, [0.0, 0.0])
             .show(ctx, |ui| {
@@ -296,7 +296,7 @@ impl SleuthreApp {
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
                 );
             });
-        egui::Area::new(egui::Id::new("loading_overlay"))
+        egui::Area::new(egui::Id::unique("loading_overlay"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
@@ -498,7 +498,7 @@ impl SleuthreApp {
         if !input.is_empty() {
             self.update_command_bar_results();
         }
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("command_bar")));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("command_bar")));
     }
 
     fn open_bookmark(&mut self) {
@@ -518,7 +518,7 @@ impl SleuthreApp {
         let placeholder = format!("{:08X}", self.current_address);
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.command_bar_input)
-                .id(egui::Id::new("command_bar"))
+                .id(egui::Id::unique("command_bar"))
                 .hint_text(placeholder)
                 .desired_width(300.0)
                 .font(egui::TextStyle::Monospace),
@@ -721,7 +721,7 @@ impl SleuthreApp {
             return;
         }
 
-        egui::Area::new(egui::Id::new("command_bar_dropdown"))
+        egui::Area::new(egui::Id::unique("command_bar_dropdown"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(400.0, 80.0))
             .show(ctx, |ui| {
@@ -1351,7 +1351,7 @@ impl SleuthreApp {
                     egui::Tooltip::always_open(
                         ui.ctx().clone(),
                         ui.layer_id(),
-                        ui.id(),
+                        ui.scope_id(),
                         egui::PopupAnchor::Pointer,
                     )
                     .show(|ui| {
