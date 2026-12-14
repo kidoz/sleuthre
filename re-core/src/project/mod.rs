@@ -220,9 +220,9 @@ pub struct Project {
     pub strings: StringsManager,
     pub constants: ConstantScanner,
     pub comments: HashMap<u64, String>,
-    pub pending_actions: Vec<PendingAction>,
+    pending_actions: Vec<PendingAction>,
     pub review_history: Vec<ReviewedAction>,
-    pub db: Option<Database>,
+    db: Option<Database>,
     saved_revision: Option<String>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
@@ -251,7 +251,7 @@ pub struct Project {
     /// Preferred address when reopening the project in the UI.
     pub view_address: Option<u64>,
     pub struct_overlays: Vec<StructOverlay>,
-    pub debug_profiles: Vec<DebugProfile>,
+    debug_profiles: Vec<DebugProfile>,
     /// Struct-pointer inference evidence, reviewable in the UI. Statuses
     /// survive re-analysis (merged by function + base register) and saves.
     pub struct_candidates: Vec<StructCandidate>,
@@ -998,15 +998,41 @@ impl Project {
 
     /// Create a new project snapshot without replacing an existing file.
     pub fn save_new(&mut self, path: &std::path::Path) -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        self.save_snapshot(path, true)
+    }
+
+    pub fn database_path(&self) -> Option<&std::path::Path> {
+        self.db.as_ref().map(Database::path)
+    }
+
+    pub fn debug_profiles(&self) -> &[DebugProfile] {
+        &self.debug_profiles
+    }
+
+    pub fn save_debug_profile(&mut self, profile: DebugProfile) -> Result<()> {
+        if let Some(db) = &self.db {
+            self.saved_revision =
+                Some(db.write_revision(self.saved_revision.as_deref(), || {
+                    db.save_debug_profile(&profile)
+                })?);
         }
-        options.open(path)?;
-        self.save(path)
+        self.debug_profiles.retain(|p| p.name != profile.name);
+        self.debug_profiles.push(profile);
+        Ok(())
+    }
+
+    pub fn delete_debug_profile(&mut self, name: &str) -> Result<bool> {
+        if !self.debug_profiles.iter().any(|p| p.name == name) {
+            return Ok(false);
+        }
+        if let Some(db) = &self.db {
+            self.saved_revision =
+                Some(db.write_revision(self.saved_revision.as_deref(), || {
+                    db.delete_debug_profile(name)
+                })?);
+        }
+        self.debug_profiles.retain(|p| p.name != name);
+        Ok(true)
     }
 
     fn validate_triage_report(&self) -> Result<()> {
@@ -1030,33 +1056,44 @@ impl Project {
         Ok(())
     }
 
+    /// Only overwrite the destination whose revision we own.
     pub fn save(&mut self, db_path: &std::path::Path) -> Result<()> {
+        if self.database_path() == Some(db_path) {
+            self.save_snapshot(db_path, false)
+        } else {
+            self.save_new(db_path)
+        }
+    }
+
+    fn save_snapshot(&mut self, db_path: &std::path::Path, create: bool) -> Result<()> {
         if let Some(mapping) = &self.raw_mapping {
             mapping.validate(self)?;
         }
         self.validate_triage_report()?;
-        let existing = self.db.as_ref().filter(|db| db.path() == db_path);
-        let new_db = if existing.is_none() {
+        let new_db = if create {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(db_path)?;
             Some(Database::open(db_path)?)
         } else {
             None
         };
-        let db = existing
-            .or(new_db.as_ref())
-            .expect("destination database is open");
-        let revision = uuid::Uuid::new_v4().to_string();
-        // Wrap the entire clear + reinsert in a transaction so a mid-save
-        // error leaves the previous data intact instead of an empty database.
-        db.begin_transaction()?;
-
-        let result = (|| -> Result<()> {
-            if existing.is_some() && db.get_metadata("revision")? != self.saved_revision {
-                return Err(Error::Database(
-                    "Project changed on disk; reopen it or save a separate copy".into(),
-                ));
-            }
+        let db = new_db
+            .as_ref()
+            .or(self.db.as_ref())
+            .ok_or_else(|| Error::Database("No open project database".into()))?;
+        let expected = if create {
+            None
+        } else {
+            self.saved_revision.as_deref()
+        };
+        let revision = db.write_revision(expected, || {
             db.clear_all()?;
-            db.set_metadata("revision", &revision)?;
             db.set_metadata(
                 "pending_actions",
                 &serde_json::to_string(&self.pending_actions)
@@ -1210,12 +1247,7 @@ impl Project {
             db.set_metadata("schema_version", &Database::SCHEMA_VERSION.to_string())?;
 
             Ok(())
-        })();
-
-        if let Err(error) = result.and_then(|()| db.commit_transaction()) {
-            let _ = db.rollback_transaction();
-            return Err(error);
-        }
+        })?;
         if let Some(db) = new_db {
             self.db = Some(db);
         }
@@ -1224,21 +1256,8 @@ impl Project {
     }
 
     pub fn load(db_path: &std::path::Path) -> Result<Self> {
-        let db = Database::open(db_path)?;
+        let db = Database::open_existing(db_path)?;
         db.begin_read_transaction()?;
-
-        // Reject project files written by a newer, incompatible schema rather
-        // than silently misreading them. Absent (legacy) version = compatible.
-        if let Some(v) = db.get_metadata("schema_version")?
-            && let Ok(version) = v.parse::<u32>()
-            && version > Database::SCHEMA_VERSION
-        {
-            return Err(crate::error::Error::Database(format!(
-                "project schema version {} is newer than supported version {}",
-                version,
-                Database::SCHEMA_VERSION
-            )));
-        }
 
         let mut project = Project::new(
             db_path
@@ -1619,6 +1638,56 @@ mod tests {
             stack_frame_size: 0,
         });
         p
+    }
+
+    #[test]
+    fn profile_writes_advance_revision_and_reject_stale_changes() {
+        let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+        {
+            let mut first = test_project();
+            first.save_new(&path).unwrap();
+            let mut stale = Project::load(&path).unwrap();
+            let profile = DebugProfile {
+                name: "local".into(),
+                transport: DebugTransport::GdbRemote,
+                address: String::new(),
+                exe_path: String::new(),
+                args: vec![],
+                arch_override: None,
+                save_args: false,
+            };
+            first.save_debug_profile(profile.clone()).unwrap();
+            assert!(stale.autosave().is_err());
+            assert!(stale.save_debug_profile(profile).is_err());
+            assert!(stale.debug_profiles().is_empty());
+            let mut second = Project::load(&path).unwrap();
+            assert_eq!(second.debug_profiles()[0].name, "local");
+            assert!(first.delete_debug_profile("local").unwrap());
+            assert!(second.delete_debug_profile("local").is_err());
+            assert_eq!(second.debug_profiles().len(), 1);
+            assert!(second.autosave().is_err());
+            first.autosave().unwrap();
+            assert!(Project::load(&path).unwrap().debug_profiles().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn opening_missing_or_future_project_never_initializes_tables() {
+        let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+        assert!(Project::load(&path).is_err());
+        assert!(!path.exists());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO metadata VALUES('schema_version','9999');",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(Project::load(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

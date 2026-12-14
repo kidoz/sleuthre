@@ -40,15 +40,93 @@ impl Database {
     /// rejected rather than silently misread.
     pub const SCHEMA_VERSION: u32 = 1;
 
+    /// Initialize a database or migrate a compatible legacy schema.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn =
-            Connection::open(path).map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
+        Self::connect(path, true)
+    }
+
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        Self::connect(path, false)
+    }
+
+    fn connect(path: &Path, create: bool) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if create {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        // Resolve directory aliases such as macOS /var before SQLite applies
+        // NOFOLLOW. Never resolve a link at the project filename itself.
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let filename = path
+            .file_name()
+            .ok_or_else(|| Error::Database("Missing project name".into()))?;
+        let resolved = parent.canonicalize()?.join(filename);
+        let conn = Connection::open_with_flags(resolved, flags)
+            .map_err(|e| Error::Database(e.to_string()))?;
         let db = Self {
             conn,
-            db_path: path.to_path_buf(),
+            db_path: path.to_owned(),
         };
+        // Hold the writer reservation across the compatibility check and the
+        // entire migration. Dropping this connection rolls back on any error.
+        db.begin_transaction()?;
+        let has_table = |name: &str| -> Result<bool> {
+            db.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .map_err(|e| Error::Database(e.to_string()))
+        };
+        if has_table("metadata")?
+            && let Some(v) = db.get_metadata("schema_version")?
+        {
+            let version = v
+                .parse::<u32>()
+                .map_err(|_| Error::Database("Invalid project schema version".into()))?;
+            if version > Self::SCHEMA_VERSION {
+                return Err(Error::Database(format!(
+                    "project schema version {version} is newer than supported version {}",
+                    Self::SCHEMA_VERSION
+                )));
+            }
+        }
+        if !create && !has_table("segments")? && !has_table("functions")? {
+            return Err(Error::Database("Missing project tables".into()));
+        }
         db.init_schema()?;
+        db.commit_transaction()?;
         Ok(db)
+    }
+
+    /// Check and advance a project's revision in the same transaction as the write.
+    pub(crate) fn write_revision(
+        &self,
+        expected: Option<&str>,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        let revision = uuid::Uuid::new_v4().to_string();
+        self.begin_transaction()?;
+        let result = (|| {
+            if self.get_metadata("revision")?.as_deref() != expected {
+                return Err(Error::Database(
+                    "Project changed on disk; reopen it or save a separate copy".into(),
+                ));
+            }
+            write()?;
+            self.set_metadata("revision", &revision)?;
+            self.commit_transaction()
+        })();
+        if let Err(e) = result {
+            let _ = self.rollback_transaction();
+            return Err(e);
+        }
+        Ok(revision)
     }
 
     /// Return the filesystem path this database was opened from.
@@ -59,8 +137,7 @@ impl Database {
     fn init_schema(&self) -> Result<()> {
         self.conn
             .execute_batch(
-                "BEGIN;
-            CREATE TABLE IF NOT EXISTS metadata (
+                "CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
@@ -190,8 +267,7 @@ impl Database {
                 args TEXT NOT NULL,
                 arch_override TEXT,
                 save_args INTEGER NOT NULL
-            );
-            COMMIT;",
+            );",
             )
             .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
 
@@ -264,6 +340,31 @@ impl Database {
     }
 
     pub fn load_segments(&self) -> Result<Vec<MemorySegment>> {
+        self.load_segments_with_budget(crate::loader::MAX_TOTAL_SEGMENT_SIZE)
+    }
+
+    fn load_segments_with_budget(&self, mut remaining: u64) -> Result<Vec<MemorySegment>> {
+        // Check the lengths in SQLite before copying any BLOB into Rust.
+        // Project::load holds a read transaction across both queries.
+        let mut lengths = self
+            .conn
+            .prepare("SELECT size, length(data) FROM segments")
+            .map_err(|e| Error::Database(e.to_string()))?;
+        let rows = lengths
+            .query_map([], |row| Ok((col_u64(row, 0)?, col_u64(row, 1)?)))
+            .map_err(|e| Error::Database(e.to_string()))?;
+        for row in rows {
+            let (declared, actual) = row.map_err(|e| Error::Database(e.to_string()))?;
+            if declared != actual {
+                return Err(Error::Database(format!(
+                    "Segment declared size {declared} differs from data length {actual}"
+                )));
+            }
+            remaining = remaining.checked_sub(actual).ok_or_else(|| {
+                Error::Database("Project segment data exceeds allocation limit".into())
+            })?;
+        }
+
         let mut stmt = self
             .conn
             .prepare("SELECT name, start, size, data, permissions FROM segments ORDER BY start")
@@ -1300,6 +1401,25 @@ mod tests {
         assert_eq!(loaded[0].fields[0].accesses[0].address, 0x401004);
         assert_eq!(loaded[0].fields[0].accesses[0].kind, AccessKind::Write);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn segment_budget_is_cumulative() {
+        let (db, path) = temp_db();
+        for start in [0, 4] {
+            db.save_segment(&MemorySegment {
+                start,
+                name: "sample".into(),
+                size: 4,
+                data: vec![0; 4],
+                permissions: Permissions::READ,
+            })
+            .unwrap();
+        }
+        assert!(db.load_segments_with_budget(7).is_err());
+        assert_eq!(db.load_segments_with_budget(8).unwrap().len(), 2);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

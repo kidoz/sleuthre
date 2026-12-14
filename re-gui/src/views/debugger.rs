@@ -670,7 +670,7 @@ impl SleuthreApp {
         let names: Vec<String> = self
             .project
             .as_ref()
-            .map(|p| p.debug_profiles.iter().map(|x| x.name.clone()).collect())
+            .map(|p| p.debug_profiles().iter().map(|x| x.name.clone()).collect())
             .unwrap_or_default();
         let mut load_name: Option<String> = None;
         let mut do_save = false;
@@ -734,14 +734,7 @@ impl SleuthreApp {
             save_args: self.debugger_profile_save_args,
         };
         if let Some(project) = self.project.as_mut() {
-            project.debug_profiles.retain(|p| p.name != name);
-            project.debug_profiles.push(profile.clone());
-            // Write through to the live DB immediately so a saved profile
-            // survives a crash / close-without-save, matching delete's
-            // durability.
-            if let Some(db) = project.db.as_ref()
-                && let Err(e) = db.save_debug_profile(&profile)
-            {
+            if let Err(e) = project.save_debug_profile(profile) {
                 self.add_toast(
                     ToastKind::Error,
                     format!("Profile save to DB failed: {}", e),
@@ -758,11 +751,12 @@ impl SleuthreApp {
     }
 
     fn debugger_load_profile(&mut self, name: &str) {
-        let Some(p) = self
-            .project
-            .as_ref()
-            .and_then(|proj| proj.debug_profiles.iter().find(|x| x.name == name).cloned())
-        else {
+        let Some(p) = self.project.as_ref().and_then(|proj| {
+            proj.debug_profiles()
+                .iter()
+                .find(|x| x.name == name)
+                .cloned()
+        }) else {
             return;
         };
         self.debugger_transport = p.transport;
@@ -780,20 +774,12 @@ impl SleuthreApp {
         if name.is_empty() {
             return;
         }
-        let removed = if let Some(project) = self.project.as_mut() {
-            let before = project.debug_profiles.len();
-            project.debug_profiles.retain(|p| p.name != name);
-            // Also drop it from the live DB so it doesn't reappear if the user
-            // closes without a full save.
-            if let Some(db) = project.db.as_ref() {
-                let _ = db.delete_debug_profile(&name);
+        if let Some(project) = self.project.as_mut() {
+            match project.delete_debug_profile(&name) {
+                Ok(true) => self.add_toast(ToastKind::Success, format!("Deleted profile '{name}'")),
+                Ok(false) => {}
+                Err(e) => self.add_toast(ToastKind::Error, format!("Profile delete failed: {e}")),
             }
-            before != project.debug_profiles.len()
-        } else {
-            false
-        };
-        if removed {
-            self.add_toast(ToastKind::Success, format!("Deleted profile '{}'", name));
         }
     }
 

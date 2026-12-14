@@ -15,7 +15,7 @@ reopening a project does not require the original executable.
 
 | Table | Contents |
 |---|---|
-| `metadata` | Schema version, revision guard, pending proposals, review history, decompiler cache version, last viewed address |
+| `metadata` | Schema version, image byte order, revision guard, pending proposals, review history, decompiler cache version, last viewed address |
 | `segments` | Segment names, starts, sizes, permissions, and bytes |
 | `functions` | Start address, name, end address, calling convention, stack-frame size |
 | `comments`, `bookmarks`, `tags` | Analyst annotations |
@@ -28,16 +28,19 @@ reopening a project does not require the original executable.
 | `decompilation_cache` | Cached pseudocode and its dependency metadata |
 | `debug_profiles` | Saved debugger connection profiles |
 
-The current database schema version is 1. A project written by a newer schema is rejected instead
-of being partially read.
+The current database schema version is 1. Loading requires an existing project. The reader
+checks the version before migrating tables and checks the 1 GiB total segment budget before
+copying data. Older projects use their raw mapping's byte order when available and otherwise
+retain the historical little-endian decoder. Reanalyze an older big-endian container from the
+original file to capture its byte order.
 
 ### Saving
 
 - **Save Project…** writes the project through a single transaction: the existing data is cleared
   and reinserted, and a mid-save error leaves the previous content intact.
-- A save that must not overwrite an existing file (`save_new`, used by MCP saves and autosave
-  recovery files) uses `create_new` and, on Unix, mode `0600`.
-- Each save writes a new revision UUID. Before overwriting an existing database, sleuthre compares
+- Saving to a different destination requires a new filename. New files use `create_new`
+  and, on Unix, mode `0600`.
+- Each save, including a debugger profile update or deletion, writes a new revision UUID. Before overwriting an existing database, sleuthre compares
   the on-disk revision with the one it loaded. If another process changed the file, the save fails
   with a message asking you to reopen the project or save a separate copy.
 - When a project has no database yet, autosave creates a recovery sidecar named
