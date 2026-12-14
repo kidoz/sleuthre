@@ -229,7 +229,10 @@ impl eframe::App for SleuthreApp {
         self.apply_inbound_collab_events();
         self.poll_debugger_op();
         // Worker channels can receive peer suggestions or a debugger reply while the UI is idle.
-        if self.debugger_pending.is_some() || self.collab_broadcaster.is_some() {
+        if self.debugger_pending.is_some()
+            || self.collab_broadcaster.is_some()
+            || !self.plugin_jobs.is_empty()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -2183,7 +2186,8 @@ impl SleuthreApp {
     pub(crate) fn submit_plugin_script(&mut self, name: &str, source: &str) {
         let snapshot = self.snapshot_for_plugins();
         match self.plugin_runner.submit(source.to_string(), snapshot) {
-            Ok(_id) => {
+            Ok(id) => {
+                self.plugin_jobs.insert(id);
                 self.add_toast(
                     crate::app::ToastKind::Info,
                     format!("Plugin '{}' running in background...", name),
@@ -2238,11 +2242,17 @@ impl SleuthreApp {
     /// Drain finished plugin results and apply their actions on the main
     /// thread. Called once per UI frame.
     pub(crate) fn poll_plugin_results(&mut self) {
+        if self.reanalysis_receiver.is_some() {
+            return;
+        }
         let results = self.plugin_runner.poll();
         if results.is_empty() {
             return;
         }
         for msg in results {
+            if !self.plugin_jobs.remove(&msg.id) {
+                continue;
+            }
             if let Some(err) = msg.error {
                 self.add_toast(
                     crate::app::ToastKind::Error,

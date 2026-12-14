@@ -264,6 +264,8 @@ pub(crate) struct SleuthreApp {
 
     // Plugin registry (Rhai scripts hot-reloaded from a user directory).
     pub(crate) plugins: re_core::scripting::PluginRegistry,
+    /// Jobs belonging to the current project. Job IDs are unique for the app lifetime.
+    pub(crate) plugin_jobs: std::collections::HashSet<u64>,
     pub(crate) plugin_runner: re_core::scripting::AsyncPluginRunner,
 
     // Live collaboration broadcaster.
@@ -736,6 +738,7 @@ impl Default for SleuthreApp {
                 }
                 reg
             },
+            plugin_jobs: Default::default(),
             plugin_runner: re_core::scripting::AsyncPluginRunner::new(),
             collab_broadcaster: None,
             collab_status: None,
@@ -1123,6 +1126,11 @@ impl SleuthreApp {
             project.navigate_to(self.current_address);
         }
         self.triage.clone_from(&project.triage_report);
+        self.plugin_jobs.clear();
+        self.collab_broadcaster = None;
+        self.collab_status = None;
+        self.collab_dialog_active = false;
+        self.last_published_undo_idx = 0;
         self.project = Some(project);
         self.merge_dialog = None;
         self.raw_dialog = None;
@@ -1355,6 +1363,29 @@ fn project_start_address(project: &Project) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_project_discards_old_plugin_results_and_closes_collaboration() {
+        let mut app = SleuthreApp::default();
+        app.set_project(Project::new("a".into(), "a".into()));
+        app.collab_broadcaster =
+            Some(re_core::collab::CollabBroadcaster::bind("127.0.0.1:0").unwrap());
+        app.submit_plugin_script("first", r#"set_comment(1, "old");"#);
+        app.set_project(Project::new("b".into(), "b".into()));
+        assert!(app.collab_broadcaster.is_none());
+        app.submit_plugin_script("second", r#"set_comment(2, "current");"#);
+        // The worker is FIFO. Receiving the second result proves the first was drained.
+        for _ in 0..200 {
+            app.poll_plugin_results();
+            if app.plugin_jobs.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.comments[&2], "current");
+        assert!(!project.comments.contains_key(&1));
+    }
 
     #[test]
     fn reference_history_returns_to_the_selected_instruction() {
