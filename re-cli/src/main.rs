@@ -251,17 +251,19 @@ fn cmd_plugins(path: &Path, json: bool) -> Result<()> {
 
     let mut pm = re_core::plugin::PluginManager::default();
     pm.register_analysis_pass(Box::new(re_core::analysis::passes::SuspiciousNamePass));
-    pm.register_analysis_pass(Box::new(
-        re_core::analysis::struct_inference::StructInferencePass::new(result.project.arch),
-    ));
-
-    let findings = pm.run_all_analysis_passes(
+    let mut findings = pm.run_all_analysis_passes(
         &result.project.memory_map,
         &mut result.project.functions,
         &result.project.xrefs,
         &result.project.strings,
     )?;
 
+    // Reuse the pipeline's inference pass with the image's recorded byte order.
+    findings.extend(
+        re_core::analysis::struct_inference::findings_from_candidates(
+            &result.project.struct_candidates,
+        ),
+    );
     let entries: Vec<PluginFindingEntry> = findings
         .into_iter()
         .map(|f| PluginFindingEntry {
@@ -359,7 +361,7 @@ fn cmd_disasm(path: &Path, address: u64, count: usize, json: bool) -> Result<()>
     let binary = loader::load_binary(path)
         .with_context(|| format!("Failed to load binary: {}", path.display()))?;
 
-    let disasm = Disassembler::new(binary.arch)
+    let disasm = Disassembler::with_endianness(binary.arch, binary.endianness)
         .with_context(|| format!("Failed to create disassembler for {}", binary.arch))?;
 
     print_disassembly(&disasm, &binary.memory_map, address, count, json)
@@ -414,7 +416,7 @@ fn print_disassembly(
 fn cmd_decompile(path: &Path, address: u64) -> Result<()> {
     let mut project = run_analysis(path)?.project;
     if project.functions.get_function(address).is_some() {
-        let disasm = Disassembler::new(project.arch)?;
+        let disasm = project.disassembler()?;
         println!("{}", project.decompile_at(&disasm, address)?.text);
     } else {
         println!("No function found at address 0x{:x}", address);

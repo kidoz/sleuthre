@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::analysis::exception_tables::{ExceptionTableStats, RuntimeFunction};
-use crate::arch::Architecture;
+use crate::arch::{Architecture, Endianness};
 use crate::disasm::Disassembler;
 use crate::loader::{BinaryFormat, Symbol, SymbolKind};
 use crate::memory::{MemoryMap, Permissions};
@@ -197,7 +197,7 @@ impl FunctionManager {
             while offset < data.len() {
                 let addr = segment.start + offset as u64;
 
-                self.check_prologue(&data[offset..], addr, arch);
+                self.check_prologue(&data[offset..], addr, arch, disasm.endianness);
 
                 // Advance one instruction so prologues are only matched at
                 // instruction starts; fall back to one byte on undecodable
@@ -211,13 +211,21 @@ impl FunctionManager {
 
     /// Check for architecture-specific function prologues and add function if found.
     /// Returns true if a prologue was detected.
-    fn check_prologue(&mut self, data: &[u8], addr: u64, arch: Architecture) -> bool {
+    fn check_prologue(
+        &mut self,
+        data: &[u8],
+        addr: u64,
+        arch: Architecture,
+        order: Endianness,
+    ) -> bool {
         match arch {
             Architecture::X86_64 => self.check_x86_64_prologue(data, addr),
             Architecture::X86 => self.check_x86_prologue(data, addr),
-            Architecture::Arm => self.check_arm_prologue(data, addr),
-            Architecture::Arm64 => self.check_arm64_prologue(data, addr),
-            Architecture::Mips | Architecture::Mips64 => self.check_mips_prologue(data, addr),
+            Architecture::Arm => self.check_arm_prologue(data, addr, order),
+            Architecture::Arm64 => self.check_arm64_prologue(data, addr, order),
+            Architecture::Mips | Architecture::Mips64 => {
+                self.check_mips_prologue(data, addr, order)
+            }
             Architecture::RiscV32 | Architecture::RiscV64 => self.check_riscv_prologue(data, addr),
         }
     }
@@ -266,14 +274,14 @@ impl FunctionManager {
         false
     }
 
-    fn check_arm_prologue(&mut self, data: &[u8], addr: u64) -> bool {
+    fn check_arm_prologue(&mut self, data: &[u8], addr: u64, order: Endianness) -> bool {
         if data.len() < 4 {
             return false;
         }
         // ARM mode: push {r11, lr} or push {fp, lr} or STMDB SP!, {..., LR}
         // Encoding: e92d4800 = push {r11, lr}
         // More general: e92dXXXX where bit 14 (LR) is set
-        let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let word = order.read_u32(data);
         // STMDB SP! (push) with LR: 0xe92d???? where register list includes LR (bit 14)
         if (word & 0xFFFF0000) == 0xe92d0000 && (word & (1 << 14)) != 0 {
             self.add_discovered(addr);
@@ -281,7 +289,7 @@ impl FunctionManager {
         }
         // Thumb PUSH {... LR}: b5XX
         if data.len() >= 2 {
-            let hw = u16::from_le_bytes([data[0], data[1]]);
+            let hw = order.read_u16(data);
             // PUSH with LR: 0xb5xx (bit 8 = LR)
             if (hw & 0xFF00) == 0xb500 {
                 self.add_discovered(addr);
@@ -291,11 +299,11 @@ impl FunctionManager {
         false
     }
 
-    fn check_arm64_prologue(&mut self, data: &[u8], addr: u64) -> bool {
+    fn check_arm64_prologue(&mut self, data: &[u8], addr: u64, order: Endianness) -> bool {
         if data.len() < 4 {
             return false;
         }
-        let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let word = order.read_u32(data);
         // STP X29, X30, [SP, #imm]! (pre-indexed, writeback)
         // Bits 31:22 = 1010100110, imm7 at 21:15, Rt2=x30(14:10), Rn=sp(9:5), Rt=x29(4:0)
         // Mask out imm7 (bits 21:15): mask = 0xFFC0_7FFF
@@ -312,41 +320,15 @@ impl FunctionManager {
         false
     }
 
-    fn check_mips_prologue(&mut self, data: &[u8], addr: u64) -> bool {
+    fn check_mips_prologue(&mut self, data: &[u8], addr: u64, order: Endianness) -> bool {
         if data.len() < 8 {
             return false;
         }
-        // MIPS: addiu sp, sp, -N followed by sw ra, N(sp)
-        // addiu sp, sp, imm: 27bdXXXX (big-endian) or XXXX bd27 (little-endian)
-        // Try little-endian first (most common MIPS Linux)
-        let word0 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        let word1 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-
-        // addiu $sp, $sp, -N: opcode=001001, rs=sp(29), rt=sp(29)
-        // Encoding: 0x27BD???? (big-endian) = bits 31:16 = 0x27BD
-        // In little-endian: upper 16 bits of word = 0x27BD
-        let is_addiu_sp_le = (word0 >> 16) == 0x27BD;
-        // sw $ra, N($sp): opcode=101011, base=sp(29), rt=ra(31)
-        // Encoding: 0xAFBF???? (big-endian)
-        let is_sw_ra_le = (word1 >> 16) == 0xAFBF;
-
-        if is_addiu_sp_le && is_sw_ra_le {
+        // addiu sp, sp, -N followed by sw ra, N(sp).
+        if order.read_u32(data) >> 16 == 0x27bd && order.read_u32(&data[4..]) >> 16 == 0xafbf {
             self.add_discovered(addr);
             return true;
         }
-
-        // Try big-endian
-        let word0_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        let word1_be = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-
-        let is_addiu_sp_be = (word0_be >> 16) == 0x27BD;
-        let is_sw_ra_be = (word1_be >> 16) == 0xAFBF;
-
-        if is_addiu_sp_be && is_sw_ra_be {
-            self.add_discovered(addr);
-            return true;
-        }
-
         false
     }
 
@@ -736,6 +718,21 @@ fn is_padding(mnemonic: &str, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prologue_matching_respects_image_order() {
+        let mut functions = FunctionManager::default();
+        for (arch, bytes) in [
+            (
+                Architecture::Mips,
+                [0x27, 0xbd, 0xff, 0xe0, 0xaf, 0xbf, 0x00, 0x1c],
+            ),
+            (Architecture::Arm, [0xe9, 0x2d, 0x48, 0, 0, 0, 0, 0]),
+        ] {
+            assert!(!functions.check_prologue(&bytes, 16, arch, Endianness::Little));
+            assert!(functions.check_prologue(&bytes, 16, arch, Endianness::Big));
+        }
+    }
 
     #[test]
     fn test_calling_convention_display() {

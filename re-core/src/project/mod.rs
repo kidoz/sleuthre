@@ -152,6 +152,7 @@ impl RawImageMapping {
     fn validate(&self, project: &Project) -> Result<()> {
         let segments = &project.memory_map.segments;
         if project.binary_format != BinaryFormat::Raw
+            || self.endianness != project.endianness
             || segments.is_empty()
             || self.source.file_offsets.len() != segments.len()
         {
@@ -214,6 +215,7 @@ pub struct Project {
     pub redo_stack: Vec<UndoCommand>,
     pub type_libs: TypeLibraryManager,
     pub arch: Architecture,
+    pub endianness: Endianness,
     pub binary_format: BinaryFormat,
     pub raw_mapping: Option<RawImageMapping>,
     /// Immutable evidence captured from the original file, including unmapped bytes.
@@ -369,13 +371,9 @@ pub struct DebugProfile {
 }
 
 impl Project {
-    /// Create an instruction decoder using the byte order recorded for a raw image.
+    /// Use the image byte order for both container and raw inputs.
     pub fn disassembler(&self) -> Result<crate::disasm::Disassembler> {
-        let order = self
-            .raw_mapping
-            .as_ref()
-            .map_or(Endianness::Little, |m| m.endianness);
-        crate::disasm::Disassembler::with_endianness(self.arch, order)
+        crate::disasm::Disassembler::with_endianness(self.arch, self.endianness)
     }
 
     pub fn new(name: String, path: PathBuf) -> Self {
@@ -407,6 +405,7 @@ impl Project {
             redo_stack: Vec::new(),
             type_libs: TypeLibraryManager::default(),
             arch: Architecture::X86_64,
+            endianness: Endianness::Little,
             binary_format: BinaryFormat::Raw,
             raw_mapping: None,
             triage_report: None,
@@ -1241,6 +1240,11 @@ impl Project {
                 &serde_json::to_string(&self.binary_format)
                     .map_err(|e| Error::Database(e.to_string()))?,
             )?;
+            db.set_metadata(
+                "endianness",
+                &serde_json::to_string(&self.endianness)
+                    .map_err(|e| Error::Database(e.to_string()))?,
+            )?;
             db.set_metadata("image_base", &self.image_base.to_string())?;
             db.set_metadata(
                 "raw_mapping",
@@ -1392,9 +1396,20 @@ impl Project {
             let mapping: Option<RawImageMapping> = serde_json::from_str(&value)
                 .map_err(|e| Error::Database(format!("Invalid raw mapping: {e}")))?;
             if let Some(mapping) = mapping {
-                mapping.validate(&project)?;
                 project.raw_mapping = Some(mapping);
             }
+        }
+        // Older projects only recorded byte order for raw mappings.
+        project.endianness = match db.get_metadata("endianness")? {
+            Some(value) => serde_json::from_str(&value)
+                .map_err(|e| Error::Database(format!("Invalid byte order: {e}")))?,
+            None => project
+                .raw_mapping
+                .as_ref()
+                .map_or(Endianness::Little, |m| m.endianness),
+        };
+        if let Some(mapping) = &project.raw_mapping {
+            mapping.validate(&project)?;
         }
         if let Some(value) = db.get_metadata("triage_report")? {
             let report: Option<TriageReport> = serde_json::from_str(&value)

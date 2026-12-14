@@ -369,6 +369,7 @@ fn analyze_loaded_with_bytes(
     project.symbols.clone_from(&loaded.symbols);
     project.libraries = loaded.libraries;
     project.arch = loaded.arch;
+    project.endianness = loaded.endianness;
     project.binary_format = loaded.format;
     project.raw_mapping = loaded.raw_source.map(|source| RawImageMapping {
         source,
@@ -468,7 +469,11 @@ fn analyze_loaded_with_bytes(
     //     manual class-editor input.
     if config.scan_vtables {
         check_cancelled(cancellation)?;
-        let vt_result = crate::analysis::vtable::analyze_vtables(&project.memory_map, loaded.arch);
+        let vt_result = crate::analysis::vtable::analyze_with_order(
+            &project.memory_map,
+            project.arch,
+            project.endianness,
+        );
         crate::analysis::vtable::auto_link_vtables_to_classes(&vt_result, &mut project.types);
     }
 
@@ -828,7 +833,11 @@ pub fn reanalyze_with_cancellation(
 
     if config.scan_vtables {
         check_cancelled(cancellation)?;
-        let vt_result = crate::analysis::vtable::analyze_vtables(&project.memory_map, project.arch);
+        let vt_result = crate::analysis::vtable::analyze_with_order(
+            &project.memory_map,
+            project.arch,
+            project.endianness,
+        );
         crate::analysis::vtable::auto_link_vtables_to_classes(&vt_result, &mut project.types);
     }
 

@@ -177,31 +177,51 @@ pub fn recompile_and_diff(
     original_insns: &[Instruction],
     arch: crate::arch::Architecture,
 ) -> Result<RecompileDiffResult> {
+    recompile_and_diff_in(
+        function_name,
+        c_source,
+        original_insns,
+        arch,
+        arch.default_endianness(),
+        &std::env::temp_dir(),
+    )
+}
+
+/// Compare an image using its actual byte order and a host-selected artifact directory.
+pub fn recompile_and_diff_in(
+    function_name: &str,
+    c_source: &str,
+    original_insns: &[Instruction],
+    arch: crate::arch::Architecture,
+    order: crate::arch::Endianness,
+    tmp: &Path,
+) -> Result<RecompileDiffResult> {
     let original_histogram = CategoryHistogram::from_instructions(original_insns);
 
     let cc = find_c_compiler().ok_or_else(|| Error::Analysis("no C compiler on PATH".into()))?;
 
-    let tmp = std::env::temp_dir();
     let stem = format!("sleuthre_rediff_{}", uuid::Uuid::new_v4());
     let src_path = tmp.join(format!("{}.c", stem));
     let obj_path = tmp.join(format!("{}.o", stem));
 
     {
-        let mut f = std::fs::File::create(&src_path)
+        let mut f = std::fs::File::create_new(&src_path)
             .map_err(|e| Error::Analysis(format!("create tmp src: {}", e)))?;
         f.write_all(c_source.as_bytes())
             .map_err(|e| Error::Analysis(format!("write tmp src: {}", e)))?;
     }
 
     let output = Command::new(&cc)
+        .env("TMPDIR", tmp)
+        .env("TMP", tmp)
+        .env("TEMP", tmp)
         .args(["-c", "-O1", "-fno-stack-protector", "-o"])
         .arg(&obj_path)
         .arg(&src_path)
-        .output()
-        .map_err(|e| Error::Analysis(format!("spawn cc: {}", e)))?;
-
-    let compiler_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        .output();
     let _ = std::fs::remove_file(&src_path);
+    let output = output.map_err(|e| Error::Analysis(format!("spawn cc: {}", e)))?;
+    let compiler_stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
     if !output.status.success() {
         let _ = std::fs::remove_file(&obj_path);
@@ -210,7 +230,7 @@ pub fn recompile_and_diff(
         )));
     }
 
-    let recompiled_insns = disassemble_object(&obj_path, arch).inspect_err(|_| {
+    let recompiled_insns = disassemble_object(&obj_path, arch, order).inspect_err(|_| {
         let _ = std::fs::remove_file(&obj_path);
     })?;
     let recompiled_histogram = CategoryHistogram::from_instructions(&recompiled_insns);
@@ -236,10 +256,14 @@ pub fn recompile_and_diff(
 
 /// The compiler emits its configured target. Verify its object header before
 /// interpreting any instructions or reporting a comparison.
-fn disassemble_object(path: &Path, arch: crate::arch::Architecture) -> Result<Vec<Instruction>> {
+fn disassemble_object(
+    path: &Path,
+    arch: crate::arch::Architecture,
+    order: crate::arch::Endianness,
+) -> Result<Vec<Instruction>> {
     use crate::arch::{Architecture, Endianness};
     use object::{Object, ObjectSection};
-    let data = std::fs::read(path)?;
+    let data = crate::loader::read_binary(path)?;
     let file = object::File::parse(data.as_slice())
         .map_err(|e| Error::Analysis(format!("Invalid compiler output: {e}")))?;
     let expected = match arch {
@@ -252,17 +276,15 @@ fn disassemble_object(path: &Path, arch: crate::arch::Architecture) -> Result<Ve
         Architecture::RiscV32 => object::Architecture::Riscv32,
         Architecture::RiscV64 => object::Architecture::Riscv64,
     };
-    if file.architecture() != expected
-        || file.is_little_endian() != (arch.default_endianness() == Endianness::Little)
-    {
+    if file.architecture() != expected || file.is_little_endian() != (order == Endianness::Little) {
         return Err(Error::Analysis(format!(
             "Unsupported comparison: compiler produced {:?} ({:?}), target is {arch} ({:?})",
             file.architecture(),
             file.endianness(),
-            arch.default_endianness()
+            order
         )));
     }
-    let disasm = Disassembler::new(arch)?;
+    let disasm = Disassembler::with_endianness(arch, order)?;
     let mut instructions = Vec::new();
     for section in file
         .sections()
@@ -405,13 +427,14 @@ mod tests {
             result.compiler_stderr
         );
         if let Some(p) = result.artifact_path {
+            assert!(disassemble_object(&p, arch, crate::arch::Endianness::Big).is_err());
             let other_arch = if arch == crate::arch::Architecture::Arm64 {
                 crate::arch::Architecture::X86_64
             } else {
                 crate::arch::Architecture::Arm64
             };
             assert!(
-                disassemble_object(&p, other_arch)
+                disassemble_object(&p, other_arch, other_arch.default_endianness())
                     .unwrap_err()
                     .to_string()
                     .contains("Unsupported comparison")

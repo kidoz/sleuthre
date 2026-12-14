@@ -146,3 +146,59 @@ fn mips_defaults_preserve_legacy_decoding_and_the_region_loader_default() {
         assert_eq!(decoded[0]["operands"], "$t0, $zero, 1");
     }
 }
+
+#[test]
+fn big_endian_elf_uses_the_same_decoder_before_and_after_save() {
+    use re_core::analysis::pipeline::analyze_loaded;
+    use re_core::loader::load_binary;
+    use re_core::project::Project;
+    // ELF32 MSB, one executable PT_LOAD with addiu $sp, $sp, -32.
+    let mut image = vec![0u8; 256];
+    image[..7].copy_from_slice(b"\x7fELF\x01\x02\x01");
+    for (offset, value) in [(16, 2u16), (18, 8), (40, 52), (42, 32), (44, 1), (46, 40)] {
+        image[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    for (offset, value) in [
+        (20, 1u32),
+        (24, 0x1000),
+        (28, 52),
+        (52, 1),
+        (56, 256),
+        (60, 0x1000),
+        (64, 0x1000),
+        (68, 8),
+        (72, 8),
+        (76, 5),
+        (80, 256),
+    ] {
+        image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    image.extend_from_slice(&[0x27, 0xbd, 0xff, 0xe0, 0, 0, 0, 0]);
+    let path = std::env::temp_dir().join(format!("sleuthre-mips-{}.elf", std::process::id()));
+    let db = path.with_extension("slre");
+    std::fs::write(&path, image).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_re-cli"))
+        .arg("disasm")
+        .arg(&path)
+        .args(["--address", "0x1000", "--count", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(instructions(output)[0]["mnemonic"], "addiu");
+    let check = |p: &Project| {
+        let insn = p
+            .disassembler()
+            .unwrap()
+            .disassemble_one(&p.memory_map, 0x1000)
+            .unwrap();
+        assert_eq!(insn.mnemonic, "addiu");
+    };
+    let mut p = analyze_loaded(&path, load_binary(&path).unwrap(), |_| {})
+        .unwrap()
+        .project;
+    check(&p);
+    p.save_new(&db).unwrap();
+    drop(p);
+    std::fs::remove_file(path).unwrap();
+    check(&Project::load(&db).unwrap());
+    std::fs::remove_file(db).unwrap();
+}

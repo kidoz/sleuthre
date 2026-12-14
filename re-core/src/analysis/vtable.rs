@@ -255,7 +255,10 @@ pub fn known_com_interfaces() -> Vec<KnownInterface> {
 
 /// Scan memory for potential vtables — arrays of code pointers in read-only data.
 pub fn scan_for_vtables(memory: &MemoryMap, arch: Architecture) -> Vec<VTable> {
-    let endian = arch.default_endianness();
+    scan_with_order(memory, arch, arch.default_endianness())
+}
+
+fn scan_with_order(memory: &MemoryMap, arch: Architecture, endian: Endianness) -> Vec<VTable> {
     let ptr_size: u64 = match arch {
         Architecture::X86_64
         | Architecture::Arm64
@@ -406,7 +409,15 @@ pub fn resolve_indirect_call(
 
 /// Run the full vtable analysis pass.
 pub fn analyze_vtables(memory: &MemoryMap, arch: Architecture) -> VTableAnalysisResult {
-    let mut vtables = scan_for_vtables(memory, arch);
+    analyze_with_order(memory, arch, arch.default_endianness())
+}
+
+pub(super) fn analyze_with_order(
+    memory: &MemoryMap,
+    arch: Architecture,
+    order: Endianness,
+) -> VTableAnalysisResult {
+    let mut vtables = scan_with_order(memory, arch, order);
     let known = known_com_interfaces();
     match_interfaces(&mut vtables, &known);
 
@@ -499,6 +510,17 @@ mod tests {
         assert!(!vtables.is_empty());
         assert_eq!(vtables[0].entries.len(), 5);
         assert_eq!(vtables[0].address, 0x402000);
+        assert!(
+            analyze_with_order(&memory, Architecture::Mips, Endianness::Big)
+                .vtables
+                .is_empty()
+        );
+        assert_eq!(
+            analyze_with_order(&memory, Architecture::Mips, Endianness::Little).vtables[0]
+                .entries
+                .len(),
+            5
+        );
     }
 
     #[test]
