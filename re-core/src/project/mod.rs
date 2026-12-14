@@ -443,6 +443,36 @@ impl Project {
         }
     }
 
+    /// Apply trusted analysis metadata and invalidate decompilations that may
+    /// contain old names or types.
+    pub fn apply_debug_info(&mut self, di: &crate::debuginfo::DebugInfo) {
+        self.decompilation_cache.clear();
+        self.cache_deps = Default::default();
+        for ty in &di.types {
+            self.types.add_type(ty.clone());
+        }
+        for (&addr, sig) in &di.function_signatures {
+            self.types.function_signatures.insert(addr, sig.clone());
+            if let Some(func) = self.functions.functions.get_mut(&addr)
+                && func.name.starts_with("sub_")
+            {
+                func.name.clone_from(&sig.name);
+            }
+        }
+        for (&addr, var) in &di.global_variables {
+            self.types.global_variables.insert(addr, var.clone());
+        }
+        for (&addr, vars) in &di.local_variables {
+            self.types.local_variables.insert(addr, vars.clone());
+        }
+        for (&addr, line_info) in &di.source_lines {
+            self.types.source_lines.insert(addr, line_info.clone());
+        }
+        for (name, class_info) in &di.classes {
+            self.types.classes.insert(name.clone(), class_info.clone());
+        }
+    }
+
     /// Execute a command and push it onto the undo stack, clearing redo.
     /// Returns a description for the output log.
     pub fn execute(&mut self, cmd: UndoCommand) -> String {

@@ -498,34 +498,9 @@ fn analyze_loaded_with_bytes(
     }
 
     for di in [&debug_info, &pdb_debug] {
-        for ty in &di.types {
-            project.types.add_type(ty.clone());
-            debug_type_count += 1;
-        }
-        for (&addr, sig) in &di.function_signatures {
-            project.types.function_signatures.insert(addr, sig.clone());
-            debug_sig_count += 1;
-            if let Some(func) = project.functions.functions.get_mut(&addr)
-                && func.name.starts_with("sub_")
-            {
-                func.name.clone_from(&sig.name);
-            }
-        }
-        for (&addr, var) in &di.global_variables {
-            project.types.global_variables.insert(addr, var.clone());
-        }
-        for (&addr, vars) in &di.local_variables {
-            project.types.local_variables.insert(addr, vars.clone());
-        }
-        for (&addr, line_info) in &di.source_lines {
-            project.types.source_lines.insert(addr, line_info.clone());
-        }
-        for (name, class_info) in &di.classes {
-            project
-                .types
-                .classes
-                .insert(name.clone(), class_info.clone());
-        }
+        debug_sig_count += di.function_signatures.len();
+        debug_type_count += di.types.len();
+        project.apply_debug_info(di);
     }
 
     // --- Type libraries ---
