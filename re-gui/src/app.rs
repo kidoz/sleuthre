@@ -911,7 +911,7 @@ impl SleuthreApp {
                     self.debugger_unwinder = None;
                     if let Some(ref project) = self.project
                         && project.raw_mapping.is_none()
-                        && let Ok(bytes) = std::fs::read(&project.path)
+                        && let Ok(bytes) = re_core::loader::read_binary(&project.path)
                     {
                         self.debugger_unwinder =
                             re_core::debuginfo::unwind::StackUnwinder::from_bytes(&bytes);

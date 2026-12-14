@@ -65,8 +65,32 @@ pub struct LoadedBinary {
     pub image_base: u64,
 }
 
+/// Bound source bytes independently of the size of the mapped image.
+pub fn read_binary(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let path = path.as_ref();
+    if !path.metadata()?.is_file() {
+        return Err(Error::Loader("Expected a regular file".into()));
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_TOTAL_SEGMENT_SIZE {
+        return Err(Error::Loader(
+            "Expected a regular file of at most 1 GiB".into(),
+        ));
+    }
+    // A file can grow after the metadata check.
+    let mut bytes = Vec::new();
+    file.take(MAX_TOTAL_SEGMENT_SIZE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TOTAL_SEGMENT_SIZE {
+        return Err(Error::Loader("Input exceeds the 1 GiB limit".into()));
+    }
+    Ok(bytes)
+}
+
 pub fn load_binary(path: &Path) -> Result<LoadedBinary> {
-    let bytes = std::fs::read(path).map_err(Error::Io)?;
+    let bytes = read_binary(path)?;
     load_binary_from_bytes(&bytes)
 }
 
@@ -240,7 +264,7 @@ fn detect_elf_endianness(elf: &elf::Elf) -> Endianness {
 const MAX_SEGMENT_SIZE: u64 = 256 * 1024 * 1024;
 /// Cumulative allocation cap across all of a binary's segments, so that many
 /// individually-capped segments still can't exhaust memory on a crafted file.
-const MAX_TOTAL_SEGMENT_SIZE: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_SEGMENT_SIZE: u64 = 1024 * 1024 * 1024;
 
 fn load_elf(elf: elf::Elf, bytes: &[u8]) -> Result<LoadedBinary> {
     let arch = detect_elf_arch(&elf)?;
@@ -675,7 +699,7 @@ pub fn load_raw_regions(
     let mut memory_map = MemoryMap::default();
     // File ranges may be mapped more than once. Bound that amplification while
     // allowing the original single-region loader to map its entire input.
-    let mut remaining = MAX_TOTAL_SEGMENT_SIZE.max(data.len() as u64);
+    let mut remaining = MAX_TOTAL_SEGMENT_SIZE;
     for region in regions {
         if region.length == 0 {
             return Err(Error::Loader(format!(
@@ -729,6 +753,16 @@ pub fn load_raw_regions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_sample_is_rejected_before_reading() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(MAX_TOTAL_SEGMENT_SIZE + 1).unwrap();
+        drop(file);
+        assert!(matches!(read_binary(&path), Err(Error::Loader(_))));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn empty_input_error() {

@@ -102,7 +102,7 @@ impl ScriptEngine {
         engine.register_fn(
             "open_binary",
             |path: rhai::ImmutableString| -> Result<BinaryFile, Box<EvalAltResult>> {
-                let data = std::fs::read(path.as_str())
+                let data = crate::loader::read_binary(path.as_str())
                     .map_err(|e| Box::new(EvalAltResult::from(e.to_string())))?;
                 Ok(BinaryFile {
                     data: Rc::new(data),
@@ -118,7 +118,7 @@ impl ScriptEngine {
         engine.register_fn(
             "open_archive",
             |path: rhai::ImmutableString| -> Result<rhai::Map, Box<EvalAltResult>> {
-                let data = std::fs::read(path.as_str())
+                let data = crate::loader::read_binary(path.as_str())
                     .map_err(|e| Box::new(EvalAltResult::from(e.to_string())))?;
                 let ext = std::path::Path::new(path.as_str())
                     .extension()
@@ -139,7 +139,7 @@ impl ScriptEngine {
         engine.register_fn(
             "archive_entries",
             |path: rhai::ImmutableString| -> Result<rhai::Array, Box<EvalAltResult>> {
-                let data = std::fs::read(path.as_str())
+                let data = crate::loader::read_binary(path.as_str())
                     .map_err(|e| Box::new(EvalAltResult::from(e.to_string())))?;
                 let ext = std::path::Path::new(path.as_str())
                     .extension()
@@ -174,7 +174,7 @@ impl ScriptEngine {
             |path: rhai::ImmutableString,
              entry_name: rhai::ImmutableString|
              -> Result<rhai::Blob, Box<EvalAltResult>> {
-                let data = std::fs::read(path.as_str())
+                let data = crate::loader::read_binary(path.as_str())
                     .map_err(|e| Box::new(EvalAltResult::from(e.to_string())))?;
                 let ext = std::path::Path::new(path.as_str())
                     .extension()

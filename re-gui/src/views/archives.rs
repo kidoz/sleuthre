@@ -438,7 +438,7 @@ impl SleuthreApp {
             return;
         };
 
-        let data = match std::fs::read(&path) {
+        let data = match re_core::loader::read_binary(&path) {
             Ok(d) => d,
             Err(e) => {
                 self.add_toast(ToastKind::Error, format!("Read error: {}", e));

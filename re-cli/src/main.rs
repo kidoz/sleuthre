@@ -206,7 +206,7 @@ fn main() -> Result<()> {
             mapping,
             format,
         } => {
-            let bytes = std::fs::read(&binary)
+            let bytes = loader::read_binary(&binary)
                 .with_context(|| format!("Failed to read {}", binary.display()))?;
             use re_core::analysis::triage::TriageReport;
             let report = match arch {
@@ -719,7 +719,7 @@ fn cmd_raw(args: RawArgs) -> Result<()> {
     use std::io::Write;
 
     let arch = args.arch;
-    let data = std::fs::read(&args.binary)
+    let data = loader::read_binary(&args.binary)
         .with_context(|| format!("Failed to read file: {}", args.binary.display()))?;
     let binary = args.mapping.load(&data, arch)?;
     let order = binary.endianness;

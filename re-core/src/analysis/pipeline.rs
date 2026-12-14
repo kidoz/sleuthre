@@ -316,7 +316,7 @@ fn analyze_file(
     // --- Load (read file once, reuse bytes for debug info later) ---
     check_cancelled(cancellation)?;
     on_progress(AnalysisStage::LoadingBinary);
-    let raw_bytes = std::fs::read(path).map_err(crate::error::Error::Io)?;
+    let raw_bytes = loader::read_binary(path)?;
     check_cancelled(cancellation)?;
     let loaded = load(&raw_bytes)?;
 
@@ -332,7 +332,11 @@ pub fn analyze_loaded(
     loaded: LoadedBinary,
     on_progress: impl FnMut(AnalysisStage),
 ) -> Result<AnalysisResult> {
-    let raw_bytes = std::fs::read(path).unwrap_or_default();
+    // In-memory callers may only have a display path, with no backing file.
+    let raw_bytes = match loader::read_binary(path) {
+        Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        other => other?,
+    };
     analyze_loaded_with_bytes(
         path,
         loaded,

@@ -101,7 +101,7 @@ impl SleuthreApp {
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
-        let data = match std::fs::read(&path) {
+        let data = match re_core::loader::read_binary(&path) {
             Ok(d) => d,
             Err(e) => {
                 self.add_toast(ToastKind::Error, format!("Read error: {}", e));
