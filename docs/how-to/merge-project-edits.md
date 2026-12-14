@@ -31,9 +31,9 @@ the records and their deterministic ordering.
 7. **Apply merge** becomes available when every conflict has a choice. Click it.
 8. Save the project to keep the merged state.
 
-The merge is applied directly to the in-memory project and is not added to the undo stack. The
-merged state is not written to disk until you save. If you do not want the result, close the
-project without saving and reopen the pre-merge project.
+A merge that changes the project clears the undo and redo stacks. A failed or empty merge
+leaves both stacks intact. Save a separate copy before merging if you need to keep the original
+state, since autosave can persist the merged project.
 
 ## What counts as a conflict
 

@@ -170,6 +170,7 @@ impl SleuthreApp {
             ui.heading("Review JSONL merge");
             ui.label(format!("Current branch · {}", project.name));
             if let Some(review) = &mut dialog.review {
+                ui.label("Applying changes clears undo and redo history.");
                 if show_preview(ui, review, &mut dialog.index) {
                     match review.apply(project) {
                         Ok(changed) => applied = Some(changed),

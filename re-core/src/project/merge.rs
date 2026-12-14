@@ -307,6 +307,9 @@ impl MergeReview {
             edit.apply(project, present);
         }
         if changed > 0 {
+            // Pre-merge commands contain before-images that no longer describe
+            // this branch. Only a successful, non-empty merge starts new history.
+            project.undo_stack.clear();
             project.redo_stack.clear();
             if layout_changed {
                 project.sync_overlay_globals();
@@ -527,6 +530,28 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_changed_merge_starts_new_undo_history() {
+        let mut p = Project::new("sample".into(), "sample.bin".into());
+        for address in [16, 32] {
+            p.execute(crate::project::UndoCommand::Comment {
+                address,
+                old_comment: None,
+                new_comment: Some("local".into()),
+            });
+        }
+        p.undo().unwrap();
+        let base = p.export_jsonl();
+        let noop = MergeReview::prepare(&base, base.clone(), &base).unwrap();
+        assert_eq!(noop.apply(&mut p).unwrap(), 0);
+        assert!(p.can_undo() && p.can_redo());
+        let review =
+            MergeReview::prepare(&base, base.clone(), &base.replace("local", "merged")).unwrap();
+        assert_eq!(review.apply(&mut p).unwrap(), 1);
+        assert!(p.undo().is_none() && p.redo().is_none());
+        assert_eq!(p.comments[&16], "merged");
+    }
 
     #[test]
     fn delete_edit_conflict_and_uncontested_deletions_are_applied_once() {
