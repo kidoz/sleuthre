@@ -13,11 +13,11 @@ state with instructions.
 | **Disassembly** | Instructions, resolved targets, clickable reference counts and editable comments |
 | **Graph** | Control-flow graph with selectable instructions and highlighted back edges |
 | **Pseudocode** | Decompiled C-like output for the selected function |
-| **Hex View** | Hex and ASCII dump of mapped memory |
+| **Hex View** | Browse, find, inspect and edit mapped bytes |
 | **Triage** | Load-time report: digest, format, architecture, entry point, entropy, segments, imports, findings |
-| **Strings** | Discovered strings with filter, encoding, and length |
-| **Imports** | Imported functions grouped with their libraries |
-| **Exports** | Exported functions |
+| **Strings** | Sortable string results, text and encoding filters, previews and incoming references |
+| **Imports** | Imported symbols, libraries and incoming references |
+| **Exports** | Exported symbols, mapped sections and incoming references |
 | **Structures** | User-defined structs and enums, fields, and struct overlays |
 | **Call Graph** | Callers and callees around the current function |
 | **Cross References** | Incoming and outgoing references for a function or exact address, with source instructions |
@@ -108,14 +108,97 @@ The [cross-reference example](../screenshots/cross-references.png) uses a sample
 binary with a synthetic caller. The two rows for the same string show its read and
 string classifications.
 
-### Browsing data
+### Project search
 
-In **Strings**, click an address or value to open **Hex View**, or click the reference
-count to inspect its cross-references. Click an import or export name to jump to its address.
+Press **Ctrl+F** or **Cmd+F**, or click **Search** in the toolbar. **All** groups
+case-insensitive matches by function, import, export and string. It also checks
+import library names and recognizes mapped hexadecimal addresses. Choose a category
+to narrow the results. Reopening search selects the previous query for replacement.
 
-**Hex View** fits 16, 8 or 4 bytes per row alongside the ASCII preview. Click a byte
-to select its current value, type a hexadecimal replacement and press Enter to apply.
-Escape cancels the edit. Use `Ctrl+Z` / `Cmd+Z` to revert an applied change.
+![A search for debug grouped into imports, exports and strings with a location preview](../screenshots/project-search.png)
+
+The example includes synthetic exports and strings. The preview shows the selected
+location, reference count and nearby instructions or bytes.
+
+- Click once or press **↑** and **↓** to preview a match without changing the workspace
+  cursor. **Page Up** and **Page Down** move through longer lists. Each page contains
+  up to 500 matches. Use **Previous** and **Next** to change pages.
+- Press **Enter**, double-click a result or use the **Open** button. Executable
+  locations open in Disassembly. Strings, data and byte patterns open in Hex View.
+  **Xrefs** opens references for the selected location. Unresolved imports stay visible
+  with navigation disabled. **Escape** closes search.
+- Choose **Hex pattern** to scan all mapped segments for space-separated byte pairs.
+  Use `??` for one wildcard byte, as in `4F ?? 74 70`. Matches stay within a single
+  segment. Opening one highlights the entire matched range in Hex View.
+- Choose **Address** for an exact hexadecimal address with or without a `0x` prefix.
+
+### Finding strings
+
+Open **Windows → Data → Strings**. Type part of a value, a section name or a hexadecimal
+address. Search ignores case and highlights matching text, including matches deep in a
+long string. Combine **Referenced** with **ASCII**, **UTF-16 LE** or **UTF-16 BE** to
+narrow the list. **Escape** or **Clear filters** resets the filters and keeps the sort.
+
+Click a column heading to sort, then click again to reverse the order. **Len** counts
+code units. **Xrefs** counts incoming reference records, so two classifications at one
+instruction can contribute two references.
+
+- Click the circle beside a string or press **↑** and **↓** to preview it without moving
+  the code cursor. **Copy** copies the full original value. The preview also shows metadata
+  hidden in narrow panes. In short panes, hover a row to read its excerpt.
+- Click the address or value, or press **Enter**, to open the string in **Hex View**.
+- Click the reference count or press **X** outside the search field to inspect references
+  to the previewed string. Click the **From** address to open the first reference directly.
+  **Alt+Left** returns to the string.
+
+The [Strings panel example](../screenshots/strings-browser.png) includes synthetic entries
+to illustrate mixed encodings.
+
+### Browsing imports and exports
+
+Search by name, hexadecimal address, library (Imports) or section (Exports).
+Each tab keeps its own filters and sort order. **Referenced** limits the results
+to symbols with incoming references. **Escape** clears the filters.
+
+- Click a column heading to sort. Click **Xrefs** once to put the most referenced
+  symbols first. With **Group by library** enabled, sorting applies within each library.
+  Click a library to collapse it, or turn grouping off to sort across libraries.
+- Click the circle beside a symbol or use **↑** and **↓** to preview it without moving
+  the code cursor. Hover over the name or address for a location preview.
+- Click a mapped name or address, or press **Enter**, to open Disassembly.
+  Click the reference count or press **X** outside the search field to inspect references.
+  Click **From** to visit the first reference. **Alt+Left** returns to the symbol.
+
+Some binaries list dependencies without identifying which library supplies each import.
+These entries show **Unknown library**. Symbols without a mapped address stay searchable
+with navigation disabled.
+
+The [Imports panel example](../screenshots/symbol-browser.png) includes synthetic entries
+to illustrate library grouping.
+
+### Hex View
+
+Hex View displays 16, 8 or 4 bytes per row depending on the panel width. Hover over
+a byte to highlight its counterpart in the other column. Click an ASCII character
+to move the cursor without opening the byte editor.
+
+![An 18-byte selection spanning two rows in Hex View with matching ASCII and numeric interpretations](../screenshots/hex-view.png)
+
+- **Select** by dragging in either column, holding Shift while clicking another byte,
+  or using Shift with the arrow keys. The toolbar shows the inclusive addresses and
+  byte count. Arrow keys move one byte horizontally or one row vertically.
+- **Copy hex** copies space-separated byte pairs. **Copy text** decodes the selection
+  as UTF-8 and replaces invalid sequences. Both actions accept up to 1 MiB.
+- **Find** searches the current segment. In **Hex** mode enter pairs such as
+  `4F 75 74`, compact hex such as `4F7574`, or a wildcard such as `4F ?? 74`.
+  **Text** matches the exact UTF-8 bytes. Use Enter or Shift+Enter in the search
+  field to move forward or backward. Search wraps at the segment boundaries.
+  The global `Ctrl+F` / `Cmd+F` shortcut still opens project search.
+- **Interpret as** reads integers and a 32-bit float starting at the lowest selected
+  address, including following bytes when needed. A dash means the segment ends
+  before the value is complete. Switch byte order here without changing the project.
+- **Edit** by clicking a hexadecimal byte, typing its replacement and pressing Enter.
+  Escape cancels the edit. Use `Ctrl+Z` / `Cmd+Z` to undo an applied change.
 
 ## Comparing disassembly and pseudocode
 
@@ -224,7 +307,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 
 | Item | Shortcut | Action |
 |---|---|---|
-| **Search…** | `Ctrl+F` / `Cmd+F` | Search strings, a hex pattern, or an address |
+| **Search…** | `Ctrl+F` / `Cmd+F` | [Search the project](#project-search) for names, strings, byte patterns and addresses |
 
 ### View
 
