@@ -5,7 +5,6 @@ use re_core::analysis::triage::TriageReport;
 use re_core::disasm::Disassembler;
 use re_core::plugin::{AnalysisFinding, PluginManager};
 use re_core::project::{ActionKind, PendingAction, Project};
-use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::theme::{SyntaxColors, ThemeMode};
@@ -17,8 +16,10 @@ pub(crate) struct SleuthreApp {
     pub(crate) decompiled_target: Option<u64>,
     pub(crate) last_edit: u64,
     pub(crate) deferred_tab: Option<Tab>,
+    pub(crate) command_anchor: egui::Pos2,
     pub(crate) edit_focus: bool,
     pub(crate) disasm_error: Option<String>,
+    pub(crate) function_widths: [f32; 3],
     pub(crate) project: Option<Project>,
     pub(crate) disasm: Option<Disassembler>,
     pub(crate) current_cfg: Option<ControlFlowGraph>,
@@ -134,7 +135,6 @@ pub(crate) struct SleuthreApp {
     pub(crate) func_sort_column: FunctionSortColumn,
     pub(crate) func_sort_ascending: bool,
     pub(crate) func_type_filter: FunctionTypeFilter,
-    pub(crate) func_xref_counts: HashMap<u64, (usize, usize)>,
 
     // Navigation band layer
     pub(crate) nav_band_layer: NavBandLayer,
@@ -563,8 +563,10 @@ impl Default for SleuthreApp {
             decompiled_target: None,
             last_edit: 0,
             deferred_tab: None,
+            command_anchor: egui::Pos2::ZERO,
             edit_focus: false,
             disasm_error: None,
+            function_widths: [90.0, 48.0, 44.0],
             project: None,
             disasm: None,
             current_cfg: None,
@@ -659,7 +661,6 @@ impl Default for SleuthreApp {
             func_sort_column: FunctionSortColumn::Address,
             func_sort_ascending: true,
             func_type_filter: FunctionTypeFilter::All,
-            func_xref_counts: HashMap::new(),
             nav_band_layer: NavBandLayer::Segments,
             func_tag_filter: None,
             tag_active: false,
@@ -1043,7 +1044,6 @@ impl SleuthreApp {
         // (Capstone is !Send so it cannot come from the worker)
         self.disasm = result.project.disassembler().ok();
         self.current_address = project_start_address(&result.project).unwrap_or(result.entry_point);
-        self.func_xref_counts = result.func_xref_counts;
         if !result.findings.is_empty() {
             self.add_toast(
                 ToastKind::Success,

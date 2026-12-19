@@ -248,6 +248,9 @@ impl eframe::App for SleuthreApp {
         }
         if self.project.is_some() {
             self.show_left_panel(ui);
+            if self.workspace.inspector && ui.available_width() >= 640.0 {
+                self.show_inspector(ui);
+            }
         }
         if self.project.is_none()
             && self.dock_state.iter_all_tabs().count() == 1
@@ -260,6 +263,7 @@ impl eframe::App for SleuthreApp {
         // Windows / areas / overlays render on the context, independent of the
         // panel layout.
         self.show_command_bar_dropdown(&ctx);
+        self.show_shortcuts(&ctx);
         if self.workspace.pending.is_none() {
             self.show_modals(&ctx);
         }
@@ -294,29 +298,32 @@ impl SleuthreApp {
             return;
         }
 
+        if let Some(first) = self.toasts.first() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (first.expires_at - now).max(0.0),
+            ));
+        }
         // Render toasts in the top right corner
         egui::Area::new(egui::Id::unique("toast_area"))
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 40.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &self.toasts {
-                        let (bg, text_color) = match toast.kind {
-                            crate::app::ToastKind::Info => {
-                                (egui::Color32::from_rgb(40, 40, 40), egui::Color32::WHITE)
-                            }
-                            crate::app::ToastKind::Success => {
-                                (egui::Color32::from_rgb(0, 100, 0), egui::Color32::WHITE)
-                            }
+                        let (label, accent) = match toast.kind {
+                            crate::app::ToastKind::Info => ("Info", self.syntax.link),
+                            crate::app::ToastKind::Success => ("Done", self.syntax.ascii_text),
                             crate::app::ToastKind::Warning => {
-                                (egui::Color32::from_rgb(100, 100, 0), egui::Color32::BLACK)
+                                ("Warning", ui.visuals().warn_fg_color)
                             }
-                            crate::app::ToastKind::Error => {
-                                (egui::Color32::from_rgb(100, 0, 0), egui::Color32::WHITE)
-                            }
+                            crate::app::ToastKind::Error => ("Error", ui.visuals().error_fg_color),
                         };
-
-                        egui::Frame::window(ui.style()).fill(bg).show(ui, |ui| {
-                            ui.label(egui::RichText::new(&toast.message).color(text_color));
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(accent, egui::RichText::new(label).strong());
+                                ui.label(&toast.message);
+                            });
                         });
                         ui.add_space(4.0);
                     }
@@ -435,27 +442,41 @@ impl SleuthreApp {
         let ctx = ui.ctx().clone();
         egui::Panel::top("top_panel").show(ui, |ui| {
             self.show_menu_bar(ui, &ctx);
+            if self.project.is_none() && !self.command_bar_active {
+                return;
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.style_mut().spacing.item_spacing.x = 2.0;
-                if ui.button("Open").clicked() && !self.is_loading() {
+                ui.style_mut().spacing.item_spacing.x = 5.0;
+                let wide = ui.available_width() >= 880.0;
+                let narrow = ui.available_width() < 660.0;
+                if ui
+                    .add_enabled(!self.is_loading(), egui::Button::new("Open…"))
+                    .on_hover_text("Open binary")
+                    .clicked()
+                {
                     self.open_binary(ui.ctx());
                 }
-                egui::ComboBox::from_id_salt("analysis_mode_combo")
-                    .selected_text(self.analysis_mode.label())
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for mode in re_core::analysis::pipeline::AnalysisMode::ALL_PRESETS {
-                            if ui
-                                .selectable_label(self.analysis_mode == mode, mode.label())
-                                .clicked()
-                            {
-                                self.analysis_mode = mode;
-                                self.reanalyze_config =
-                                    re_core::analysis::pipeline::AnalysisConfig::for_mode(mode);
+                if !narrow {
+                    if wide {
+                        ui.label("Analysis");
+                    }
+                    egui::ComboBox::from_id_salt("analysis_mode_combo")
+                        .selected_text(self.analysis_mode.label())
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for mode in re_core::analysis::pipeline::AnalysisMode::ALL_PRESETS {
+                                if ui
+                                    .selectable_label(self.analysis_mode == mode, mode.label())
+                                    .clicked()
+                                {
+                                    self.analysis_mode = mode;
+                                    self.reanalyze_config =
+                                        re_core::analysis::pipeline::AnalysisConfig::for_mode(mode);
+                                }
                             }
-                        }
-                    });
+                        });
+                }
                 let has_project = self.project.is_some();
                 if ui
                     .add_enabled(has_project, egui::Button::new("Save"))
@@ -464,31 +485,41 @@ impl SleuthreApp {
                     self.save_project(false);
                 }
                 ui.separator();
-                let can_undo = self.project.as_ref().is_some_and(|p| p.can_undo());
-                let can_redo = self.project.as_ref().is_some_and(|p| p.can_redo());
-                if ui
-                    .add_enabled(can_undo, egui::Button::new("Undo"))
-                    .clicked()
-                    && let Some(ref mut project) = self.project
-                    && let Some(msg) = project.undo()
-                {
-                    self.output.push_str(&format!("{}\n", msg));
+                if wide {
+                    let can_undo = self.project.as_ref().is_some_and(|p| p.can_undo());
+                    let can_redo = self.project.as_ref().is_some_and(|p| p.can_redo());
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .clicked()
+                        && let Some(ref mut project) = self.project
+                        && let Some(msg) = project.undo()
+                    {
+                        self.output.push_str(&format!("{}\n", msg));
+                    }
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new("Redo"))
+                        .clicked()
+                        && let Some(ref mut project) = self.project
+                        && let Some(msg) = project.redo()
+                    {
+                        self.output.push_str(&format!("{}\n", msg));
+                    }
+                    ui.separator();
                 }
-                if ui
-                    .add_enabled(can_redo, egui::Button::new("Redo"))
-                    .clicked()
-                    && let Some(ref mut project) = self.project
-                    && let Some(msg) = project.redo()
+                if !narrow
+                    && ui
+                        .add_enabled(has_project, egui::Button::new("Search"))
+                        .clicked()
                 {
-                    self.output.push_str(&format!("{}\n", msg));
-                }
-                ui.separator();
-                if ui.button("Search").clicked() {
                     self.search_active = true;
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(has_project, egui::Button::new("Back"))
+                    .add_enabled(
+                        self.project.as_ref().is_some_and(|p| p.nav_position > 1),
+                        egui::Button::new("←"),
+                    )
+                    .on_hover_text("Back · Alt+Left")
                     .clicked()
                     && let Some(ref mut project) = self.project
                     && let Some(addr) = project.navigate_back()
@@ -497,7 +528,13 @@ impl SleuthreApp {
                     self.reset_navigation_views();
                 }
                 if ui
-                    .add_enabled(has_project, egui::Button::new("Fwd"))
+                    .add_enabled(
+                        self.project
+                            .as_ref()
+                            .is_some_and(|p| p.nav_position < p.nav_history.len()),
+                        egui::Button::new("→"),
+                    )
+                    .on_hover_text("Forward · Alt+Right")
                     .clicked()
                     && let Some(ref mut project) = self.project
                     && let Some(addr) = project.navigate_forward()
@@ -509,9 +546,19 @@ impl SleuthreApp {
 
                 // Command bar (replaces static address display and Goto button)
                 self.show_command_bar(ui);
+                if has_project
+                    && !narrow
+                    && ui
+                        .toggle_value(&mut self.workspace.inspector, "Inspector")
+                        .changed()
+                {
+                    self.store_workspace();
+                }
             });
             ui.separator();
-            self.show_navigation_band(ui);
+            if self.project.is_some() {
+                self.show_navigation_band(ui);
+            }
         });
     }
 
@@ -540,15 +587,25 @@ impl SleuthreApp {
     }
 
     fn show_command_bar(&mut self, ui: &mut egui::Ui) {
-        let placeholder = format!("{:08X}", self.current_address);
+        let placeholder = format!(
+            "Go to address, symbol or command…   {}",
+            ui.ctx().format_shortcut(&GOTO_SHORTCUT)
+        );
+        let width = (ui.available_width()
+            - if self.project.is_some() && ui.available_width() > 230.0 {
+                90.0
+            } else {
+                10.0
+            })
+        .clamp(90.0, 480.0);
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.command_bar_input)
                 .id(egui::Id::unique("command_bar"))
                 .hint_text(placeholder)
-                .desired_width(300.0)
-                .font(egui::TextStyle::Monospace),
+                .desired_width(width),
         );
 
+        self.command_anchor = response.rect.left_bottom();
         if response.gained_focus() {
             self.command_bar_active = true;
         }
@@ -569,6 +626,7 @@ impl SleuthreApp {
                 }
                 if i.key_pressed(egui::Key::Escape) {
                     self.command_bar_active = false;
+                    self.command_bar_input.clear();
                     self.command_bar_results.clear();
                 }
             });
@@ -749,7 +807,7 @@ impl SleuthreApp {
 
         egui::Area::new(egui::Id::unique("command_bar_dropdown"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(400.0, 80.0))
+            .fixed_pos(self.command_anchor)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_min_width(300.0);
@@ -1025,7 +1083,24 @@ impl SleuthreApp {
                 }
             });
             ui.menu_button("View", |ui| {
-                if ui.button("Pseudocode (F5)").clicked() {
+                let inspector = ui
+                    .checkbox(&mut self.workspace.inspector, "Inspector")
+                    .changed();
+                let compact = ui
+                    .checkbox(&mut self.workspace.compact, "Compact rows")
+                    .changed();
+                if inspector || compact {
+                    self.store_workspace();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        self.code_target().is_some(),
+                        egui::Button::new("Pseudocode (F5)"),
+                    )
+                    .on_disabled_hover_text("Select an executable address")
+                    .clicked()
+                {
                     self.trigger_decompile = true;
                     ui.close();
                 }
@@ -1164,60 +1239,117 @@ impl SleuthreApp {
                 }
             });
             ui.menu_button("Windows", |ui| {
-                for (name, tab) in [
-                    ("Disassembly", Tab::Disassembly),
-                    ("Graph", Tab::Graph),
-                    ("Pseudocode", Tab::Decompiler),
-                    ("Hex View", Tab::HexView),
-                    ("Triage", Tab::Triage),
-                    ("Strings", Tab::Strings),
-                    ("Imports", Tab::Imports),
-                    ("Exports", Tab::Exports),
-                    ("Structures", Tab::Structures),
-                    ("Call Graph", Tab::CallGraph),
-                    ("Cross References", Tab::Xrefs),
-                    ("Entropy", Tab::Entropy),
-                    ("Signatures", Tab::Signatures),
-                    ("Binary Diff", Tab::Diff),
-                    ("Archives", Tab::Archives),
-                    ("Data Inspector", Tab::DataInspector),
-                    ("Source Compare", Tab::SourceCompare),
-                    ("Tabular", Tab::Tabular),
-                    ("Images", Tab::ImagePreview),
-                    ("Bytecode", Tab::Bytecode),
-                    ("Debugger", Tab::Debugger),
-                    ("Inference Evidence", Tab::InferenceEvidence),
+                for (group, tabs) in [
+                    (
+                        "Code",
+                        &[
+                            Tab::Disassembly,
+                            Tab::Graph,
+                            Tab::Decompiler,
+                            Tab::CallGraph,
+                            Tab::Xrefs,
+                            Tab::SourceCompare,
+                        ][..],
+                    ),
+                    (
+                        "Data",
+                        &[
+                            Tab::HexView,
+                            Tab::Strings,
+                            Tab::Imports,
+                            Tab::Exports,
+                            Tab::Structures,
+                            Tab::DataInspector,
+                        ][..],
+                    ),
+                    (
+                        "Analysis",
+                        &[
+                            Tab::Triage,
+                            Tab::Entropy,
+                            Tab::Signatures,
+                            Tab::Diff,
+                            Tab::InferenceEvidence,
+                        ][..],
+                    ),
+                    (
+                        "Files",
+                        &[
+                            Tab::Archives,
+                            Tab::Tabular,
+                            Tab::ImagePreview,
+                            Tab::Bytecode,
+                        ][..],
+                    ),
+                    ("Debugging", &[Tab::Debugger][..]),
                 ] {
-                    if ui.button(name).clicked() {
-                        self.focus_or_open_tab(tab);
-                        ui.close();
-                    }
+                    ui.menu_button(group, |ui| {
+                        for &tab in tabs {
+                            if ui.button(tab.to_string()).clicked() {
+                                self.focus_or_open_tab(tab);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
             ui.menu_button("Help", |ui| {
                 ui.label(concat!("sleuthre v", env!("CARGO_PKG_VERSION")));
                 ui.label("Open-source reverse engineering tool");
                 ui.separator();
-                ui.label("Keyboard shortcuts:");
-                ui.monospace("F5        Decompile");
-                ui.monospace("Space     Graph view");
-                ui.monospace("N         Rename");
-                ui.monospace(";         Comment");
-                ui.monospace("X         Xrefs");
-                for (shortcut, action) in [
-                    (GOTO_SHORTCUT, "Go to Address"),
-                    (PALETTE_SHORTCUT, "Command Palette"),
-                    (BOOKMARK_SHORTCUT, "Bookmark"),
-                    (SEARCH_SHORTCUT, "Search"),
-                    (UNDO_SHORTCUT, "Undo"),
-                    (REDO_SHORTCUT, "Redo"),
-                ] {
-                    ui.monospace(format!("{:<13} {action}", ctx.format_shortcut(&shortcut)));
+                if ui.button("Keyboard shortcuts…").clicked() {
+                    self.workspace.show_shortcuts = true;
+                    ui.close();
                 }
-                ui.monospace("Alt+Left  Navigate back");
-                ui.monospace("Alt+Right Navigate forward");
             });
         });
+    }
+
+    fn show_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.workspace.show_shortcuts {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::unique("shortcuts")).show(ctx, |ui| {
+            ui.heading("Keyboard shortcuts");
+            ui.separator();
+            egui::Grid::new("shortcut_list")
+                .spacing([32.0, 6.0])
+                .show(ui, |ui| {
+                    for (shortcut, label) in [
+                        (OPEN_SHORTCUT, "Open binary"),
+                        (SAVE_SHORTCUT, "Save project"),
+                        (SAVE_AS_SHORTCUT, "Save project as"),
+                        (GOTO_SHORTCUT, "Go to address or symbol"),
+                        (PALETTE_SHORTCUT, "Command palette"),
+                        (BOOKMARK_SHORTCUT, "Bookmark"),
+                        (SEARCH_SHORTCUT, "Search"),
+                        (UNDO_SHORTCUT, "Undo"),
+                        (REDO_SHORTCUT, "Redo"),
+                    ] {
+                        ui.monospace(ctx.format_shortcut(&shortcut));
+                        ui.label(label);
+                        ui.end_row();
+                    }
+                    for (key, label) in [
+                        ("F5", "Pseudocode"),
+                        ("Space", "Graph"),
+                        ("N", "Rename function"),
+                        (";", "Comment"),
+                        ("X", "Cross references"),
+                        ("Alt+← / →", "Back / Forward"),
+                    ] {
+                        ui.monospace(key);
+                        ui.label(label);
+                        ui.end_row();
+                    }
+                });
+            if ui.button("Close").clicked() {
+                ui.close();
+            }
+        });
+        if response.should_close() {
+            self.workspace.show_shortcuts = false;
+        }
     }
 
     fn show_welcome_panel(&mut self, ui: &mut egui::Ui) {
@@ -1309,24 +1441,134 @@ impl SleuthreApp {
         egui::ScrollArea::vertical().show(ui, |ui| self.show_welcome_panel(ui));
     }
 
-    fn show_navigation_band(&mut self, ui: &mut egui::Ui) {
-        // Layer toggle buttons
-        ui.horizontal(|ui| {
-            ui.style_mut().spacing.item_spacing.x = 2.0;
-            ui.selectable_value(&mut self.nav_band_layer, NavBandLayer::Segments, "Segments");
-            ui.selectable_value(
-                &mut self.nav_band_layer,
-                NavBandLayer::Functions,
-                "Functions",
-            );
-            ui.selectable_value(
-                &mut self.nav_band_layer,
-                NavBandLayer::AnalysisState,
-                "Analysis",
-            );
-            ui.selectable_value(&mut self.nav_band_layer, NavBandLayer::Entropy, "Entropy");
-        });
+    fn show_inspector(&mut self, ui: &mut egui::Ui) {
+        let mut open = true;
+        egui::Panel::right("selection_inspector")
+            .default_size(245.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Inspector");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("×").on_hover_text("Close Inspector").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+                ui.separator();
+                let Some(address) = self.selected_address() else {
+                    ui.weak("Select a mapped address.");
+                    return;
+                };
+                let Some(project) = &self.project else { return };
+                let entry = self.function_at_cursor();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{address:#X}"))
+                            .monospace()
+                            .color(self.syntax.link),
+                    );
+                    if let Some(segment) = project.memory_map.segment_at(address) {
+                        ui.label(format!("{} + {:#x}", segment.name, address - segment.start));
+                    }
+                    if let Some(start) = entry
+                        && let Some(f) = project.functions.functions.get(&start)
+                    {
+                        ui.add_space(12.0);
+                        ui.strong("Function");
+                        ui.label(&f.name);
+                        ui.monospace(format!("{start:#X} + {:#x}", address - start));
+                        let calls = project
+                            .xrefs
+                            .to_address_xrefs
+                            .get(&start)
+                            .into_iter()
+                            .flatten()
+                            .filter(|xref| {
+                                xref.xref_type == re_core::analysis::xrefs::XrefType::Call
+                            })
+                            .count();
+                        if calls > 0
+                            && ui
+                                .link(format!("Call sites ({calls})"))
+                                .on_hover_text("Show all references to this function")
+                                .clicked()
+                        {
+                            self.xref_address = Some(start);
+                        }
+                    }
+                    ui.add_space(12.0);
+                    let incoming = project
+                        .xrefs
+                        .to_address_xrefs
+                        .get(&address)
+                        .map_or(0, Vec::len);
+                    if ui
+                        .link(format!("References to selection ({incoming})"))
+                        .clicked()
+                    {
+                        self.xref_address = Some(address);
+                    }
+                    for (label, text) in [
+                        ("Comment", project.comments.get(&address)),
+                        ("Bookmark", project.bookmarks.get(&address)),
+                    ] {
+                        ui.add_space(12.0);
+                        ui.strong(label);
+                        match text {
+                            Some(s) if s.is_empty() => {
+                                ui.label("Bookmarked");
+                            }
+                            Some(s) => {
+                                ui.label(s);
+                            }
+                            None => {
+                                ui.weak("None");
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Comment").clicked() {
+                        self.open_comment(address);
+                    }
+                    if ui.button("Bookmark").clicked() {
+                        self.open_bookmark();
+                    }
+                });
+            });
+        if !open {
+            self.workspace.inspector = false;
+            self.store_workspace();
+        }
+    }
 
+    fn show_navigation_band(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let layers = [
+                (NavBandLayer::Segments, "Segments"),
+                (NavBandLayer::Functions, "Functions"),
+                (NavBandLayer::AnalysisState, "Analysis"),
+                (NavBandLayer::Entropy, "Entropy"),
+            ];
+            let label = layers
+                .iter()
+                .find(|(layer, _)| *layer == self.nav_band_layer)
+                .map_or("Segments", |(_, label)| *label);
+            egui::ComboBox::from_id_salt("band_layer")
+                .selected_text(label)
+                .width(106.0)
+                .show_ui(ui, |ui| {
+                    for (layer, label) in layers {
+                        ui.selectable_value(&mut self.nav_band_layer, layer, label);
+                    }
+                });
+            self.draw_navigation_band(ui);
+        });
+    }
+
+    fn draw_navigation_band(&mut self, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_at_least(egui::vec2(ui.available_width(), 14.0), egui::Sense::click());
 
@@ -1843,7 +2085,8 @@ impl SleuthreApp {
     fn show_left_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("left_panel")
             .resizable(true)
-            .default_size(320.0)
+            .default_size(350.0)
+            .min_size(250.0)
             .show(ui, |ui| {
                 ui.heading("Functions");
 
@@ -1911,69 +2154,74 @@ impl SleuthreApp {
                 });
                 ui.separator();
 
-                // Column headers
+                let width = (ui.available_width() - 10.0).max(200.0);
+                let [address, size, refs] = self.function_widths;
+                let scale = ((width - 100.0) / (address + size + refs)).min(1.0);
+                let columns = [
+                    address * scale,
+                    width - (address + size + refs) * scale,
+                    size * scale,
+                    refs * scale,
+                ];
+                let row_height = if self.workspace.compact { 18.0 } else { 23.0 };
                 ui.horizontal(|ui| {
-                    ui.style_mut().spacing.item_spacing.x = 4.0;
-                    // Badge column spacer (matches badge width in data rows)
-                    ui.add_sized(egui::vec2(20.0, 16.0), egui::Label::new(""));
-                    let header = |ui: &mut egui::Ui,
-                                  label: &str,
-                                  col: FunctionSortColumn,
-                                  sort_col: &mut FunctionSortColumn,
-                                  ascending: &mut bool,
-                                  width: f32| {
-                        let is_active = *sort_col == col;
-                        let arrow = if is_active {
-                            if *ascending { " ^" } else { " v" }
-                        } else {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (i, (label, sort)) in [
+                        ("Address", FunctionSortColumn::Address),
+                        ("Name", FunctionSortColumn::Name),
+                        ("Size", FunctionSortColumn::Size),
+                        ("Xrefs", FunctionSortColumn::XrefsIn),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let arrow = if self.func_sort_column != sort {
                             ""
+                        } else if self.func_sort_ascending {
+                            " ↑"
+                        } else {
+                            " ↓"
                         };
-                        let text = format!("{}{}", label, arrow);
-                        let resp = ui.add_sized(
-                            egui::vec2(width, 16.0),
-                            egui::Button::new(egui::RichText::new(text).size(10.0).strong()),
+                        let response = ui.add_sized(
+                            [columns[i], 22.0],
+                            egui::Button::new(
+                                egui::RichText::new(format!("{label}{arrow}"))
+                                    .size(12.0)
+                                    .strong(),
+                            )
+                            .frame(false)
+                            .truncate(),
                         );
-                        if resp.clicked() {
-                            if *sort_col == col {
-                                *ascending = !*ascending;
-                            } else {
-                                *sort_col = col;
-                                *ascending = true;
+                        if response.clicked() {
+                            self.func_sort_ascending =
+                                self.func_sort_column != sort || !self.func_sort_ascending;
+                            self.func_sort_column = sort;
+                        }
+                        if i < 3 {
+                            let rect = response.rect;
+                            ui.painter().vline(
+                                rect.right(),
+                                rect.y_range(),
+                                ui.visuals().widgets.noninteractive.bg_stroke,
+                            );
+                            let handle = ui
+                                .interact(
+                                    egui::Rect::from_center_size(
+                                        rect.right_center(),
+                                        egui::vec2(8.0, rect.height()),
+                                    ),
+                                    ui.scope_id().with(("column", i)),
+                                    egui::Sense::drag(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                                .on_hover_text("Drag to resize column");
+                            if handle.dragged() {
+                                let delta = handle.drag_delta().x * if i == 0 { 1.0 } else { -1.0 };
+                                self.function_widths[i] = (self.function_widths[i] + delta)
+                                    .clamp(if i == 0 { 68.0 } else { 38.0 }, 170.0);
                             }
                         }
-                    };
-                    header(
-                        ui,
-                        "Address",
-                        FunctionSortColumn::Address,
-                        &mut self.func_sort_column,
-                        &mut self.func_sort_ascending,
-                        70.0,
-                    );
-                    header(
-                        ui,
-                        "Name",
-                        FunctionSortColumn::Name,
-                        &mut self.func_sort_column,
-                        &mut self.func_sort_ascending,
-                        120.0,
-                    );
-                    header(
-                        ui,
-                        "Size",
-                        FunctionSortColumn::Size,
-                        &mut self.func_sort_column,
-                        &mut self.func_sort_ascending,
-                        50.0,
-                    );
-                    header(
-                        ui,
-                        "Xrefs",
-                        FunctionSortColumn::XrefsIn,
-                        &mut self.func_sort_column,
-                        &mut self.func_sort_ascending,
-                        45.0,
-                    );
+                    }
                 });
                 ui.separator();
 
@@ -2029,7 +2277,7 @@ impl SleuthreApp {
                             })
                             .collect();
 
-                        let xref_counts = &self.func_xref_counts;
+                        let xref_counts = &project.xrefs.to_address_xrefs;
                         match self.func_sort_column {
                             FunctionSortColumn::Address => {
                                 funcs.sort_by_key(|f| f.start_address);
@@ -2048,10 +2296,7 @@ impl SleuthreApp {
                             }
                             FunctionSortColumn::XrefsIn => {
                                 funcs.sort_by_key(|f| {
-                                    xref_counts
-                                        .get(&f.start_address)
-                                        .map(|(i, _)| *i)
-                                        .unwrap_or(0)
+                                    xref_counts.get(&f.start_address).map_or(0, Vec::len)
                                 });
                             }
                         }
@@ -2078,114 +2323,54 @@ impl SleuthreApp {
                             self.cached_func_list.len(),
                             func_count
                         ))
-                        .size(10.0)
+                        .size(12.0)
                         .color(self.syntax.text_dim),
                     );
-
-                    let row_height = 18.0;
+                    let selected_function = self.function_at_cursor();
                     let total = self.cached_func_list.len();
-                    let xref_counts = &self.func_xref_counts;
                     egui::ScrollArea::vertical()
                         .id_salt("func_scroll")
+                        .max_height((ui.available_height() - 74.0).max(60.0))
                         .show_rows(ui, row_height, total, |ui, range| {
                             for &addr in &self.cached_func_list[range] {
                                 let func = match project.functions.functions.get(&addr) {
                                     Some(f) => f,
                                     None => continue,
                                 };
-                                let is_selected = self.current_address == addr;
-                                let size = func.end_address.unwrap_or(addr).saturating_sub(addr);
-                                let xrefs = xref_counts.get(&addr).map(|(i, _)| *i).unwrap_or(0);
-                                let is_lib = import_addrs.contains(&addr);
-                                let badge_text = if is_lib { " L " } else { " f " };
-                                let badge_color = if is_lib {
-                                    self.syntax.nav_band_func_lib
-                                } else {
-                                    self.syntax.func_badge_bg
-                                };
-
-                                ui.horizontal(|ui| {
-                                    ui.style_mut().spacing.item_spacing.x = 4.0;
-                                    ui.add_sized(
-                                        egui::vec2(20.0, row_height),
-                                        egui::Label::new(
-                                            egui::RichText::new(badge_text)
-                                                .size(10.0)
-                                                .background_color(badge_color),
-                                        ),
-                                    );
-                                    ui.add_sized(
-                                        egui::vec2(70.0, row_height),
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("{:08X}", addr))
-                                                .size(10.0)
-                                                .color(self.syntax.address)
-                                                .monospace(),
-                                        ),
-                                    );
-                                    let name_resp = ui.add_sized(
-                                        egui::vec2(120.0, row_height),
-                                        egui::Button::selectable(
-                                            is_selected,
-                                            egui::RichText::new(&func.name).size(11.0),
-                                        ),
-                                    );
-                                    if name_resp.clicked() {
-                                        jump = Some(addr);
+                                let selected = selected_function == Some(addr);
+                                let name_resp = function_row(
+                                    ui,
+                                    project,
+                                    func,
+                                    &self.syntax,
+                                    &columns,
+                                    row_height,
+                                    (selected, import_addrs.contains(&addr)),
+                                );
+                                if name_resp.clicked() {
+                                    jump = Some(addr);
+                                }
+                                name_resp.context_menu(|ui| {
+                                    if ui.button("Add Tag...").clicked() {
+                                        self.focused_address = Some(addr);
+                                        self.tag_active = true;
+                                        self.tag_input.clear();
+                                        ui.close();
                                     }
-                                    name_resp.context_menu(|ui| {
-                                        if ui.button("Add Tag...").clicked() {
-                                            self.focused_address = Some(addr);
-                                            self.tag_active = true;
-                                            self.tag_input.clear();
-                                            ui.close();
-                                        }
-                                        // Show existing tags with remove option
-                                        if let Some(project) = &self.project
-                                            && let Some(tags) = project.tags.get(&addr)
-                                            && !tags.is_empty()
-                                        {
-                                            ui.separator();
-                                            ui.label(egui::RichText::new("Tags:").strong());
-                                            for tag in tags {
-                                                if ui.button(format!("  x  {}", tag)).clicked() {
-                                                    // Will be handled below
-                                                    self.focused_address = Some(addr);
-                                                    self.tag_input = format!("__remove__{}", tag);
-                                                    ui.close();
-                                                }
-                                            }
-                                        }
-                                    });
-                                    ui.add_sized(
-                                        egui::vec2(50.0, row_height),
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("{:X}", size))
-                                                .size(10.0)
-                                                .color(self.syntax.text_dim)
-                                                .monospace(),
-                                        ),
-                                    );
-                                    ui.add_sized(
-                                        egui::vec2(45.0, row_height),
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("{}", xrefs))
-                                                .size(10.0)
-                                                .color(self.syntax.text_dim)
-                                                .monospace(),
-                                        ),
-                                    );
-                                    // Show tag badges after fixed columns
-                                    if let Some(tags) = project.tags.get(&addr) {
+                                    // Show existing tags with remove option
+                                    if let Some(project) = &self.project
+                                        && let Some(tags) = project.tags.get(&addr)
+                                        && !tags.is_empty()
+                                    {
+                                        ui.separator();
+                                        ui.label(egui::RichText::new("Tags:").strong());
                                         for tag in tags {
-                                            ui.label(
-                                                egui::RichText::new(tag)
-                                                    .size(9.0)
-                                                    .color(egui::Color32::WHITE)
-                                                    .background_color(egui::Color32::from_rgb(
-                                                        80, 80, 160,
-                                                    )),
-                                            );
+                                            if ui.button(format!("  x  {}", tag)).clicked() {
+                                                // Will be handled below
+                                                self.focused_address = Some(addr);
+                                                self.tag_input = format!("__remove__{}", tag);
+                                                ui.close();
+                                            }
                                         }
                                     }
                                 });
@@ -2208,8 +2393,8 @@ impl SleuthreApp {
                                 "No bookmarks. {} to add.",
                                 ui.ctx().format_shortcut(&BOOKMARK_SHORTCUT)
                             ))
-                            .color(egui::Color32::GRAY)
-                            .size(11.0),
+                            .color(self.syntax.text_dim)
+                            .size(12.0),
                         );
                     }
                     for (&addr, note) in &project.bookmarks {
@@ -2259,6 +2444,96 @@ impl SleuthreApp {
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn function_row(
+    ui: &mut egui::Ui,
+    project: &re_core::project::Project,
+    func: &re_core::analysis::functions::Function,
+    syntax: &SyntaxColors,
+    columns: &[f32; 4],
+    row_height: f32,
+    (selected, library): (bool, bool),
+) -> egui::Response {
+    let addr = func.start_address;
+    let width: f32 = columns.iter().sum();
+    let addr_label = format!("{addr:08X}");
+    let size_label = func.end_address.map_or_else(
+        || "—".to_owned(),
+        |end| format!("{:X}", end.saturating_sub(addr)),
+    );
+    let count = project
+        .xrefs
+        .to_address_xrefs
+        .get(&addr)
+        .map_or(0, Vec::len)
+        .to_string();
+    let tags = project
+        .tags
+        .get(&addr)
+        .map(|t| t.join(", "))
+        .unwrap_or_default();
+    let name = if tags.is_empty() {
+        func.name.clone()
+    } else {
+        format!("{} · {tags}", func.name)
+    };
+    let name_resp = ui.add_sized(
+        [width, row_height],
+        egui::Button::selectable(selected, egui::Atom::grow()).frame_when_inactive(selected),
+    );
+    name_resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            selected,
+            format!("{addr_label} {name}"),
+        )
+    });
+    let rect = name_resp.rect;
+    let mut x = rect.left();
+    for (i, label) in [addr_label.as_str(), &name, &size_label, &count]
+        .into_iter()
+        .enumerate()
+    {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            egui::vec2(columns[i], rect.height()),
+        );
+        let (font, color) = if i == 1 {
+            (
+                egui::FontId::proportional(13.0),
+                if library { syntax.link } else { syntax.text },
+            )
+        } else {
+            (egui::FontId::monospace(12.0), syntax.address)
+        };
+        let color = if selected { syntax.text } else { color };
+        let painter = ui
+            .painter()
+            .with_clip_rect(cell.shrink2(egui::vec2(3.0, 0.0)));
+        if i >= 2 {
+            painter.text(
+                cell.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font,
+                color,
+            );
+        } else {
+            painter.text(
+                cell.left_center() + egui::vec2(5.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font,
+                color,
+            );
+        }
+        x += columns[i];
+    }
+    name_resp.on_hover_text(format!(
+        "{addr_label}  {name}\nSize {size_label} · {count} incoming references"
+    ))
 }
 
 /// Case-insensitive subsequence match

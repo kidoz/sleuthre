@@ -63,18 +63,18 @@ impl SyntaxColors {
 
     fn light() -> Self {
         Self {
-            address: egui::Color32::GRAY,
+            address: egui::Color32::from_gray(88),
             mnemonic: egui::Color32::from_rgb(0, 0, 180),
             register: egui::Color32::from_rgb(140, 0, 140),
-            number: egui::Color32::from_rgb(0, 128, 0),
+            number: egui::Color32::from_rgb(0, 104, 0),
             string: egui::Color32::from_rgb(163, 21, 21),
-            comment: egui::Color32::from_rgb(0, 128, 0),
+            comment: egui::Color32::from_rgb(0, 104, 0),
             keyword: egui::Color32::from_rgb(0, 0, 255),
-            simd: egui::Color32::from_rgb(255, 140, 0),
+            simd: egui::Color32::from_rgb(153, 74, 0),
             bytes: egui::Color32::from_gray(86),
             label: egui::Color32::from_rgb(160, 80, 0),
             text: egui::Color32::BLACK,
-            text_dim: egui::Color32::GRAY,
+            text_dim: egui::Color32::from_gray(88),
 
             edge_true: egui::Color32::from_rgb(0, 180, 0),
             edge_false: egui::Color32::from_rgb(200, 0, 0),
@@ -104,35 +104,35 @@ impl SyntaxColors {
 
     fn dark() -> Self {
         Self {
-            address: egui::Color32::from_rgb(128, 128, 128),
+            address: egui::Color32::from_rgb(161, 170, 184),
             mnemonic: egui::Color32::from_rgb(86, 156, 214),
             register: egui::Color32::from_rgb(190, 120, 220),
             number: egui::Color32::from_rgb(181, 206, 168),
             string: egui::Color32::from_rgb(214, 157, 133),
-            comment: egui::Color32::from_rgb(106, 153, 85),
+            comment: egui::Color32::from_rgb(133, 186, 114),
             keyword: egui::Color32::from_rgb(197, 134, 192),
             simd: egui::Color32::from_rgb(220, 170, 80),
-            bytes: egui::Color32::from_gray(162),
+            bytes: egui::Color32::from_rgb(161, 170, 184),
             label: egui::Color32::from_rgb(220, 220, 170),
-            text: egui::Color32::from_rgb(212, 212, 212),
-            text_dim: egui::Color32::from_rgb(128, 128, 128),
+            text: egui::Color32::from_rgb(226, 230, 237),
+            text_dim: egui::Color32::from_rgb(161, 170, 184),
 
             edge_true: egui::Color32::from_rgb(80, 220, 80),
             edge_false: egui::Color32::from_rgb(220, 60, 60),
-            edge_unconditional: egui::Color32::from_rgb(80, 160, 240),
+            edge_unconditional: egui::Color32::from_rgb(100, 173, 255),
             edge_fallthrough: egui::Color32::from_rgb(120, 120, 120),
             edge_back: egui::Color32::from_rgb(200, 120, 220),
 
-            link: egui::Color32::from_rgb(80, 160, 240),
-            block_bg: egui::Color32::from_rgb(40, 40, 40),
-            block_border: egui::Color32::from_rgb(80, 80, 80),
+            link: egui::Color32::from_rgb(100, 173, 255),
+            block_bg: egui::Color32::from_rgb(42, 45, 53),
+            block_border: egui::Color32::from_rgb(65, 72, 84),
             nav_band_bg: egui::Color32::from_rgb(50, 50, 50),
             nav_band_exec: egui::Color32::from_rgb(40, 120, 200),
             nav_band_data: egui::Color32::from_rgb(70, 70, 70),
             func_badge_bg: egui::Color32::from_rgb(40, 70, 100),
             bookmark_badge_bg: egui::Color32::from_rgb(100, 80, 40),
-            selection_bg: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            ascii_text: egui::Color32::from_rgb(80, 200, 80),
+            selection_bg: egui::Color32::from_rgb(37, 58, 82),
+            ascii_text: egui::Color32::from_rgb(114, 201, 148),
 
             status_bar_bg: egui::Color32::from_rgb(25, 25, 25),
 
@@ -150,7 +150,7 @@ impl SyntaxColors {
         let base02 = egui::Color32::from_rgb(7, 54, 66);
         let base01 = egui::Color32::from_rgb(88, 110, 117);
         let base0 = egui::Color32::from_rgb(131, 148, 150);
-        let _base1 = egui::Color32::from_rgb(147, 161, 161);
+        let base1 = egui::Color32::from_rgb(147, 161, 161);
         // Accent colors
         let yellow = egui::Color32::from_rgb(181, 137, 0);
         let orange = egui::Color32::from_rgb(203, 75, 22);
@@ -162,18 +162,18 @@ impl SyntaxColors {
         let green = egui::Color32::from_rgb(133, 153, 0);
 
         Self {
-            address: base01,
+            address: base1,
             mnemonic: blue,
             register: violet,
             number: cyan,
             string: orange,
-            comment: base01,
+            comment: base1,
             keyword: magenta,
             simd: yellow,
             bytes: base0,
             label: yellow,
-            text: base0,
-            text_dim: base01,
+            text: base1,
+            text_dim: base1,
 
             edge_true: green,
             edge_false: red,
@@ -213,9 +213,20 @@ pub(crate) fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
         }
         ThemeMode::Dark => {
             let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = egui::Color32::from_rgb(30, 30, 30);
-            visuals.window_fill = egui::Color32::from_rgb(35, 35, 35);
-            visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 30, 30);
+            visuals.panel_fill = egui::Color32::from_rgb(29, 32, 37);
+            visuals.window_fill = egui::Color32::from_rgb(33, 36, 42);
+            visuals.extreme_bg_color = egui::Color32::from_rgb(23, 25, 29);
+            visuals.widgets.noninteractive.bg_fill = visuals.panel_fill;
+            visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(161, 170, 184);
+            visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_rgb(56, 62, 72);
+            visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(42, 45, 53);
+            visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+            visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(226, 230, 237);
+            visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(56, 62, 72);
+            visuals.selection.bg_fill = egui::Color32::from_rgb(37, 70, 106);
+            visuals.hyperlink_color = egui::Color32::from_rgb(100, 173, 255);
+            visuals.warn_fg_color = egui::Color32::from_rgb(229, 181, 103);
+            visuals.error_fg_color = egui::Color32::from_rgb(240, 128, 128);
             ctx.set_visuals(visuals);
         }
         ThemeMode::Solarized => {
@@ -259,6 +270,36 @@ mod tests {
     fn light_theme_has_dark_text() {
         let light = SyntaxColors::for_theme(ThemeMode::Light);
         assert!(light.text.r() < 100 && light.text.g() < 100 && light.text.b() < 100);
+    }
+
+    #[test]
+    fn address_and_secondary_text_contrast() {
+        fn luminance(c: egui::Color32) -> f32 {
+            let channel = |v: u8| {
+                let s = f32::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        let ctx = egui::Context::default();
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Solarized] {
+            apply_theme(&ctx, theme);
+            let colors = SyntaxColors::for_theme(theme);
+            let visuals = &ctx.global_style().visuals;
+            for fg in [colors.address, colors.text_dim] {
+                for bg in [visuals.window_fill, visuals.panel_fill] {
+                    let (a, b) = (luminance(fg), luminance(bg));
+                    assert!(
+                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                        "{theme:?} {fg:?} on {bg:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
