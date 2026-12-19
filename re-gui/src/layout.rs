@@ -152,6 +152,7 @@ impl eframe::App for SleuthreApp {
             && project.edit_generation() != self.last_edit
         {
             self.last_edit = project.edit_generation();
+            self.address_index.update_symbols(project);
             self.cached_func_list_dirty = true;
             self.decompiled_target = None;
             self.cfg_target = None;
@@ -937,7 +938,7 @@ impl SleuthreApp {
             )
         {
             ui.separator();
-            preview::show(
+            self.address_index.show(
                 ui,
                 project,
                 self.disasm.as_ref(),
@@ -1765,12 +1766,10 @@ impl SleuthreApp {
                         ui.add_space(12.0);
                         if let Some(target) = preview::target(project, address) {
                             ui.strong("Instruction target");
-                            if let Some(name) =
-                                preview::name(project, &self.imports_by_address, target)
-                            {
+                            if let Some(name) = self.address_index.label(project, target) {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(name).color(self.syntax.label),
+                                        egui::RichText::new(&name).color(self.syntax.label),
                                     )
                                     .truncate(),
                                 )
@@ -1779,7 +1778,7 @@ impl SleuthreApp {
                             if ui
                                 .link(format!("→  {target:08X}"))
                                 .on_hover_ui(|ui| {
-                                    preview::show(
+                                    self.address_index.show(
                                         ui,
                                         project,
                                         self.disasm.as_ref(),
@@ -1923,12 +1922,12 @@ impl SleuthreApp {
                             let size_ratio = (func_size as f32 / total_size).max(0.002);
                             let x = rect.min.x + (rect.width() * start_ratio);
                             let w = (rect.width() * size_ratio).max(1.0);
-                            let color = if self.imports_by_address.contains_key(&func.start_address)
-                            {
-                                self.syntax.nav_band_func_lib
-                            } else {
-                                self.syntax.nav_band_func_user
-                            };
+                            let color =
+                                if self.address_index.imports.contains_key(&func.start_address) {
+                                    self.syntax.nav_band_func_lib
+                                } else {
+                                    self.syntax.nav_band_func_user
+                                };
                             let func_rect = egui::Rect::from_min_size(
                                 egui::pos2(x, rect.min.y),
                                 egui::vec2(w, rect.height()),
@@ -2572,11 +2571,12 @@ impl SleuthreApp {
                                 let type_ok = match self.func_type_filter {
                                     FunctionTypeFilter::All => true,
                                     FunctionTypeFilter::Library => {
-                                        self.imports_by_address.contains_key(&func.start_address)
+                                        self.address_index.imports.contains_key(&func.start_address)
                                     }
-                                    FunctionTypeFilter::User => {
-                                        !self.imports_by_address.contains_key(&func.start_address)
-                                    }
+                                    FunctionTypeFilter::User => !self
+                                        .address_index
+                                        .imports
+                                        .contains_key(&func.start_address),
                                 };
                                 if !type_ok {
                                     return false;
@@ -2682,7 +2682,7 @@ impl SleuthreApp {
                                     &self.syntax,
                                     &columns,
                                     row_height,
-                                    (selected, self.imports_by_address.contains_key(&addr)),
+                                    (selected, self.address_index.imports.contains_key(&addr)),
                                 );
                                 if name_resp.clicked() {
                                     jump = Some(addr);

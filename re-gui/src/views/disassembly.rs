@@ -136,7 +136,8 @@ impl SleuthreApp {
             ui.separator();
             if segment.is_some() && !executable {
                 ui.strong("Data segment");
-                super::preview::show(ui, project, None, &self.syntax, cursor);
+                self.address_index
+                    .show(ui, project, None, &self.syntax, cursor);
                 ui.separator();
             }
         }
@@ -206,8 +207,7 @@ impl SleuthreApp {
                 };
                 let target = super::preview::target(project, addr);
                 let mnemonic_color = self.syntax.mnemonic_color(insn);
-                let name = target
-                    .and_then(|to| super::preview::name(project, &self.imports_by_address, to));
+                let name = target.and_then(|to| self.address_index.label(project, to));
                 append(
                     &format!("{addr:08X}  "),
                     if selected {
@@ -237,7 +237,7 @@ impl SleuthreApp {
                     &mut append,
                 );
                 if let Some(to) = target {
-                    if let Some(name) = name {
+                    if let Some(name) = &name {
                         append(
                             &format!("  → {}", crate::layout::truncate_str(name, 60)),
                             self.syntax.label,
@@ -281,12 +281,13 @@ impl SleuthreApp {
                     }
                     if let Some(to) = target {
                         ui.separator();
-                        if let Some(name) = name
-                            && !project.functions.functions.contains_key(&to)
-                        {
-                            ui.label(egui::RichText::new(name).color(self.syntax.label));
-                        }
-                        super::preview::show(ui, project, self.disasm.as_ref(), &self.syntax, to);
+                        self.address_index.show(
+                            ui,
+                            project,
+                            self.disasm.as_ref(),
+                            &self.syntax,
+                            to,
+                        );
                         ui.weak("Double-click or press Enter to follow");
                     }
                 });

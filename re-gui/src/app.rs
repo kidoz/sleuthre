@@ -52,7 +52,7 @@ pub(crate) struct SleuthreApp {
 
     pub(crate) command_input: String,
     pub(crate) import_filter: String,
-    pub(crate) imports_by_address: std::collections::HashMap<u64, usize>,
+    pub(crate) address_index: crate::views::preview::AddressIndex,
     pub(crate) export_filter: String,
 
     pub(crate) goto_active: bool,
@@ -617,7 +617,7 @@ impl Default for SleuthreApp {
             trigger_inference_view: false,
             command_input: String::new(),
             import_filter: String::new(),
-            imports_by_address: Default::default(),
+            address_index: Default::default(),
             export_filter: String::new(),
             goto_active: false,
             goto_input: String::new(),
@@ -1024,6 +1024,7 @@ impl SleuthreApp {
                 ReanalysisProgress::Done { project, findings } => {
                     let mut project = *project;
                     project.mark_edited();
+                    self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
                         .project
@@ -1176,12 +1177,7 @@ impl SleuthreApp {
         self.overlay_add_active = false;
         self.reanalyze_active = false;
         self.search_active = false;
-        self.imports_by_address = project
-            .imports
-            .iter()
-            .enumerate()
-            .map(|(index, import)| (import.address, index))
-            .collect();
+        self.address_index = crate::views::preview::AddressIndex::new(&project);
         self.project = Some(project);
         self.debugger_unwinder = None;
         self.deferred_tab = None;
