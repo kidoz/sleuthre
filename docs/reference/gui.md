@@ -55,8 +55,6 @@ one mapped target, hover to preview the destination or double-click to follow it
 **Alt+Left** returns to the source instruction. The **Inspector** also links to the
 target. Click the address above the listing to copy it.
 
-The graph minimap moves to a free corner or hides when it would cover code.
-
 In **Strings**, click an address or value to open **Hex View**, or click the reference
 count to inspect its cross-references. Click an import or export name to jump to its address.
 
@@ -95,6 +93,23 @@ Graph scrolls to the selected instruction when needed. After scrolling away, cli
 to find it again without changing zoom. **Outside graph** means the selected address is absent
 from the current graph. In narrow panes, **Layout** contains the layout, edge label and minimap
 controls.
+
+### Navigating a graph
+
+Graph and Call Graph keep separate pan and zoom settings. Drag the background or scroll to pan.
+Pinch or hold **Ctrl** or **Cmd** while scrolling to zoom around the pointer. The **−** and
+**+** buttons zoom around the center of the pane. **Reset** returns to 100% and the initial
+position. **Fit** scales the graph to the pane within the 30–300% zoom range.
+
+The minimap outlines the visible area. Click a location or drag across the map to center the
+view there without changing the selection. The minimap moves to a free corner or hides when
+it would cover code.
+
+In Graph, click the chevron beside a block title to fold or reopen its instructions.
+**Expand all** opens every folded block. Selecting a hidden instruction in another pane or
+clicking **Locate** reopens its block. Folds clear when you switch functions.
+
+![Graph at 130% zoom with the second block folded and the minimap in the lower right](../screenshots/graph-navigation.png)
 
 ## Opening and saving work
 
