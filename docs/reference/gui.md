@@ -145,7 +145,7 @@ first instruction. This leaves navigation history unchanged. Double-click an ins
 with a single mapped target or press **Enter** in Graph to follow it.
 
 Graph scrolls to the selected instruction when needed. After scrolling away, click **Locate**
-to find it again without changing zoom. **Outside graph** means the selected address is absent
+to find it again. **Outside graph** means the selected address is absent
 from the current graph. In narrow panes, **Layout** contains the layout, edge label and minimap
 controls.
 
@@ -154,11 +154,21 @@ controls.
 Graph and Call Graph keep separate pan and zoom settings. Drag the background or scroll to pan.
 Pinch or hold **Ctrl** or **Cmd** while scrolling to zoom around the pointer. The **−** and
 **+** buttons zoom around the center of the pane. **Reset** returns to 100% and the initial
-position. **Fit** scales the graph to the pane within the 30–300% zoom range.
+position. **Fit** shows the entire graph, up to 300% zoom. Below 40%, the graph switches
+to a block overview. Click a block to read it at 100% without moving the instruction cursor.
+In Graph, **Locate** returns to the selected instruction and restores 100% from the overview.
 
-The minimap outlines the visible area. Click a location or drag across the map to center the
-view there without changing the selection. The minimap moves to a free corner or hides when
-it would cover code.
+The minimap outlines the visible area and marks the selected block with a dot. Click a
+location or drag across the map to center the view there without changing the selection.
+The map stays in its corner until it would cover a block, then moves or hides.
+
+Follow the arrows from top to bottom. Branches that rejoin meet below both paths.
+Long jumps run around the outside of the graph. Magenta arrows lead back to earlier
+rows or to the same block. Hover a block to emphasize its incoming and outgoing paths.
+With **Edge labels** enabled, click **T** (taken) or **F** (fallthrough) to select the
+destination block. Hover either letter to preview the destination address.
+The [branch and loop example](../screenshots/graph-branches.png) shows these controls
+on a synthetic function.
 
 In Graph, click the chevron beside a block title to fold or reopen its instructions.
 **Expand all** opens every folded block. Selecting a hidden instruction in another pane or
