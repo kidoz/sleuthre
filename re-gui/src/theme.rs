@@ -239,7 +239,9 @@ pub(crate) fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
             visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(7, 54, 66);
             visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(7, 70, 90);
             visuals.widgets.active.bg_fill = egui::Color32::from_rgb(7, 80, 100);
-            visuals.extreme_bg_color = egui::Color32::from_rgb(0, 43, 54);
+            visuals.extreme_bg_color = egui::Color32::from_rgb(0, 32, 40);
+            visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(13, 66, 78);
+            visuals.hyperlink_color = SyntaxColors::solarized().link;
             visuals.faint_bg_color = egui::Color32::from_rgb(7, 54, 66);
             ctx.set_visuals(visuals);
         }
@@ -290,7 +292,7 @@ mod tests {
             apply_theme(&ctx, theme);
             let colors = SyntaxColors::for_theme(theme);
             let visuals = &ctx.global_style().visuals;
-            for fg in [colors.address, colors.text_dim] {
+            for fg in [colors.address, colors.text_dim, colors.text, colors.link] {
                 for bg in [visuals.window_fill, visuals.panel_fill] {
                     let (a, b) = (luminance(fg), luminance(bg));
                     assert!(
