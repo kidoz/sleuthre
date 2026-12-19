@@ -12,6 +12,11 @@ use crate::theme::{SyntaxColors, ThemeMode};
 use re_core::analysis::passes::{MsvcPatternPass, SuspiciousNamePass};
 
 pub(crate) struct SleuthreApp {
+    pub(crate) cfg_target: Option<u64>,
+    pub(crate) decompiled_target: Option<u64>,
+    pub(crate) deferred_tab: Option<Tab>,
+    pub(crate) edit_focus: bool,
+    pub(crate) disasm_error: Option<String>,
     pub(crate) project: Option<Project>,
     pub(crate) disasm: Option<Disassembler>,
     pub(crate) current_cfg: Option<ControlFlowGraph>,
@@ -551,6 +556,11 @@ impl Drop for SleuthreApp {
 impl Default for SleuthreApp {
     fn default() -> Self {
         Self {
+            cfg_target: None,
+            decompiled_target: None,
+            deferred_tab: None,
+            edit_focus: false,
+            disasm_error: None,
             project: None,
             disasm: None,
             current_cfg: None,
@@ -1042,7 +1052,7 @@ impl SleuthreApp {
                         }
                     }
                     self.cached_func_list_dirty = true;
-                    self.update_cfg();
+                    self.reset_navigation_views();
                     self.reanalysis_receiver = None;
                     self.load_stage = None;
                     self.load_cancel = None;
@@ -1086,10 +1096,11 @@ impl SleuthreApp {
     }
 
     pub(crate) fn remember_view_address(&mut self) {
+        let address = self.cursor();
         if let Some(project) = &mut self.project
-            && project.memory_map.contains_address(self.current_address)
+            && project.memory_map.contains_address(address)
         {
-            project.view_address = Some(self.current_address);
+            project.view_address = Some(address);
         }
     }
 
@@ -1146,23 +1157,68 @@ impl SleuthreApp {
         self.xref_address = None;
         self.search_results.clear();
         self.search_performed = false;
-        self.update_cfg();
+        self.reset_navigation_views();
     }
 
-    pub(crate) fn update_cfg(&mut self) {
+    pub(crate) fn cursor(&self) -> u64 {
+        self.focused_address.unwrap_or(self.current_address)
+    }
+
+    /// An unknown function end must not extend across segments or into data.
+    pub(crate) fn function_at_cursor(&self) -> Option<u64> {
+        let p = self.project.as_ref()?;
+        let cursor = self.cursor();
+        let segment = p.memory_map.segment_at(cursor)?;
+        if !p.memory_map.is_executable(cursor) {
+            return None;
+        }
+        p.functions
+            .find_function_containing(cursor)
+            .filter(|&start| start >= segment.start)
+    }
+
+    pub(crate) fn code_target(&self) -> Option<u64> {
+        let address = self.selected_address()?;
+        self.project
+            .as_ref()?
+            .memory_map
+            .is_executable(address)
+            .then(|| self.function_at_cursor().unwrap_or(address))
+    }
+
+    pub(crate) fn reset_navigation_views(&mut self) {
         self.hex_evidence = None;
-        self.scroll_to_evidence = false;
+        self.hex_selected_addr = None;
+        self.scroll_to_evidence = true;
         self.focused_address = None;
-        if let (Some(project), Some(disasm)) = (&self.project, &self.disasm) {
-            let mut cfg = ControlFlowGraph::new();
-            let _ = cfg.build_for_function(&project.memory_map, disasm, self.current_address);
-            self.current_cfg = Some(cfg);
-        }
-        // Invalidate disassembly cache on navigation
         self.disasm_cache_base = u64::MAX;
-        if self.active_tab == Tab::Decompiler {
-            self.decompile_current_function();
+        self.disasm_cache.clear();
+        self.current_cfg = None;
+        self.cfg_target = None;
+        self.decompiled_code = Default::default();
+        self.decompiled_target = None;
+    }
+
+    pub(crate) fn ensure_cfg(&mut self) {
+        let target = self.code_target();
+        if self.cfg_target == target {
+            return;
         }
+        self.cfg_target = target;
+        self.current_cfg = None;
+        if let (Some(project), Some(disasm), Some(entry)) = (&self.project, &self.disasm, target) {
+            let mut cfg = ControlFlowGraph::new();
+            if cfg
+                .build_for_function(&project.memory_map, disasm, entry)
+                .is_ok()
+            {
+                self.current_cfg = Some(cfg);
+            }
+        }
+    }
+
+    pub(crate) fn jump_to(&mut self, destination: u64) {
+        self.follow_reference(self.cursor(), destination);
     }
 
     pub(crate) fn selected_address(&self) -> Option<u64> {
@@ -1189,16 +1245,38 @@ impl SleuthreApp {
             project.navigate_to(destination);
         }
         self.current_address = destination;
-        self.update_cfg();
+        self.reset_navigation_views();
     }
 
     pub(crate) fn open_rename(&mut self, address: u64) {
-        self.rename_address = Some(address);
-        self.rename_input.clear();
+        let Some(start) = self
+            .function_at_cursor()
+            .filter(|_| address == self.cursor())
+            .or_else(|| {
+                self.project
+                    .as_ref()?
+                    .functions
+                    .functions
+                    .contains_key(&address)
+                    .then_some(address)
+            })
+        else {
+            self.add_toast(ToastKind::Warning, "Select a function to rename.".into());
+            return;
+        };
+        self.rename_address = Some(start);
+        self.rename_input = self
+            .project
+            .as_ref()
+            .and_then(|p| p.functions.functions.get(&start))
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        self.edit_focus = true;
     }
 
     pub(crate) fn open_comment(&mut self, address: u64) {
         self.comment_address = Some(address);
+        self.edit_focus = true;
         self.comment_input = self
             .project
             .as_ref()
@@ -1208,28 +1286,28 @@ impl SleuthreApp {
     }
 
     pub(crate) fn decompile_current_function(&mut self) {
-        let (project, disasm) = match (&mut self.project, &self.disasm) {
-            (Some(p), Some(d)) => (p, d),
-            _ => return,
+        let target = self.code_target();
+        if target.is_some() && target == self.decompiled_target {
+            return;
+        }
+        self.decompiled_target = target;
+        self.decompiled_code = Default::default();
+        let (Some(project), Some(disasm), Some(entry)) = (&mut self.project, &self.disasm, target)
+        else {
+            return;
         };
-
-        // Check cache first
-        if let Some(cached) = project.decompilation_cache.get(&self.current_address) {
+        if let Some(cached) = project.decompilation_cache.get(&entry) {
             self.decompiled_code = cached.clone();
             return;
         }
-
-        match project.decompile_at(disasm, self.current_address) {
+        match project.decompile_at(disasm, entry) {
             Ok(code) => self.decompiled_code = code,
-            Err(error) => {
-                self.decompiled_code = Default::default();
-                self.decompiled_code.text = error.to_string();
-            }
+            Err(error) => self.decompiled_code.text = error.to_string(),
         }
     }
 
     pub(crate) fn run_ai_naming_heuristics(&mut self) {
-        let current_addr = self.current_address;
+        let current_addr = self.function_at_cursor().unwrap_or_else(|| self.cursor());
         let mut toast = None;
         if let Some(ref mut project) = self.project {
             let sig_db = re_core::signatures::SignatureDatabase::builtin(project.arch);
@@ -1365,6 +1443,82 @@ fn project_start_address(project: &Project) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture() -> SleuthreApp {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../re-core/tests/fixtures/triage.pe");
+        let result = re_core::analysis::pipeline::analyze_binary_with_triage(
+            &path,
+            AnalysisMode::Normal,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(LoadProgress::Done(Ok(Box::new(result)))).unwrap();
+        let mut app = SleuthreApp::default();
+        app.load_receiver = Some(rx);
+        app.poll_load();
+        app
+    }
+
+    #[test]
+    fn short_code_segment_displays_the_entry_instructions() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| app.show_disassembly(ui))
+            .textures_delta
+            .clear();
+        assert_eq!(
+            app.disasm_cache.first().map(|insn| insn.address),
+            Some(0x140001000)
+        );
+        assert_eq!(app.disasm_cache[4].mnemonic, "ret");
+    }
+
+    #[test]
+    fn data_selection_does_not_display_previous_pseudocode() {
+        let mut app = fixture();
+        app.decompile_current_function();
+        assert!(app.decompiled_code.text.contains("entry_point"));
+        app.follow_reference(app.current_address, 0x140002000);
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| app.show_decompiler(ui))
+            .textures_delta
+            .clear();
+        assert!(!app.decompiled_code.text.contains("entry_point"));
+        assert!(app.decompiled_code.annotations.is_empty());
+    }
+
+    #[test]
+    fn cursor_tracks_instruction_across_code_views_and_save() {
+        let mut app = fixture();
+        let entry = app.current_address;
+        let instruction = entry + 4;
+        app.focused_address = Some(instruction);
+        app.ensure_cfg();
+        app.decompile_current_function();
+        assert_eq!(app.cfg_target, Some(entry));
+        assert_eq!(app.decompiled_target, Some(entry));
+        app.open_rename(instruction);
+        assert_eq!(app.rename_address, Some(entry));
+        assert_eq!(app.rename_input, "entry_point");
+        app.rename_address = None;
+        app.open_comment(instruction);
+        assert_eq!(app.comment_address, Some(instruction));
+        app.remember_view_address();
+        assert_eq!(
+            app.project.as_ref().unwrap().view_address,
+            Some(instruction)
+        );
+        app.jump_to(0x140002000);
+        app.ensure_cfg();
+        assert!(app.current_cfg.is_none());
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(instruction)
+        );
+    }
 
     #[test]
     fn switching_project_discards_old_plugin_results_and_closes_collaboration() {

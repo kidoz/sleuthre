@@ -5,6 +5,14 @@ use crate::theme::SyntaxColors;
 
 impl SleuthreApp {
     pub(crate) fn show_decompiler(&mut self, ui: &mut egui::Ui) {
+        self.decompile_current_function();
+        let Some(entry) = self.decompiled_target.filter(|_| self.disasm.is_some()) else {
+            ui.label("Pseudocode requires a mapped code address and a supported architecture.");
+            if self.selected_address().is_some() && ui.button("Show bytes in Hex View").clicked() {
+                self.deferred_tab = Some(crate::app::Tab::HexView);
+            }
+            return;
+        };
         // Whether the displayed function's signature was inferred heuristically
         // (vs. recovered from debug info / set by the user). Computed before the
         // header closure to avoid borrowing `self` while it is mutated there.
@@ -12,7 +20,7 @@ impl SleuthreApp {
             .project
             .as_ref()
             .and_then(|p| {
-                let start = p.functions.find_function_containing(self.current_address)?;
+                let start = p.functions.find_function_containing(entry)?;
                 p.types.function_signatures.get(&start)
             })
             .is_some_and(|sig| sig.source.is_inferred());
@@ -24,21 +32,19 @@ impl SleuthreApp {
                 .clicked()
                 && let Some(ref mut project) = self.project
             {
-                project.decompilation_cache.remove(&self.current_address);
+                project.decompilation_cache.remove(&entry);
+                self.decompiled_target = None;
                 self.trigger_decompile = true;
             }
             ui.add_space(8.0);
             if let Some(function) = self
                 .project
                 .as_ref()
-                .and_then(|p| p.functions.functions.get(&self.current_address))
+                .and_then(|p| p.functions.functions.get(&entry))
             {
-                ui.label(format!(
-                    "Function: {} (0x{:X})",
-                    function.name, self.current_address
-                ));
+                ui.label(format!("Function: {} (0x{:X})", function.name, entry));
             } else {
-                ui.label(format!("Address: 0x{:X}", self.current_address));
+                ui.label(format!("Address: 0x{:X}", entry));
             }
             if signature_inferred {
                 ui.add_space(8.0);
@@ -75,7 +81,7 @@ impl SleuthreApp {
             let shown_fn = self
                 .project
                 .as_ref()
-                .and_then(|p| p.functions.find_function_containing(self.current_address));
+                .and_then(|p| p.functions.find_function_containing(entry));
             let pc_fn = self
                 .project
                 .as_ref()
@@ -128,7 +134,7 @@ impl SleuthreApp {
             if response.clicked()
                 && let Some(destination) = hover_addr
             {
-                self.follow_reference(self.current_address, destination);
+                self.jump_to(destination);
             }
 
             response.context_menu(|ui| {

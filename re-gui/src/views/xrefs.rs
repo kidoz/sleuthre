@@ -6,20 +6,17 @@ use crate::app::SleuthreApp;
 impl SleuthreApp {
     pub(crate) fn show_xrefs(&mut self, ui: &mut egui::Ui) {
         let (project, current_addr) = match &self.project {
-            Some(p) => (p, self.current_address),
+            Some(p) => (p, self.cursor()),
             None => {
                 ui.label("No binary loaded.");
                 return;
             }
         };
 
-        // Find the function containing current_address
-        let func_info = project
-            .functions
-            .functions
-            .range(..=current_addr)
-            .next_back()
-            .map(|(_, f)| (f.start_address, f.name.clone()));
+        let func_info = self
+            .function_at_cursor()
+            .and_then(|entry| project.functions.functions.get(&entry))
+            .map(|f| (f.start_address, f.name.clone()));
 
         let (func_addr, func_name) =
             func_info.unwrap_or((current_addr, format!("0x{:X}", current_addr)));

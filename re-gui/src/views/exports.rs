@@ -60,12 +60,8 @@ impl SleuthreApp {
         });
 
         if let Some(addr) = jump_to {
-            if let Some(ref mut project) = self.project {
-                project.navigate_to(addr);
-            }
-            self.current_address = addr;
-            self.focus_or_open_tab(Tab::Disassembly);
-            self.update_cfg();
+            self.jump_to(addr);
+            self.deferred_tab = Some(Tab::Disassembly);
         }
     }
 }

@@ -151,11 +151,7 @@ impl SleuthreApp {
         }
 
         if let Some(addr) = navigate_to {
-            self.current_address = addr;
-            if let Some(ref mut project) = self.project {
-                project.navigate_to(addr);
-            }
-            self.update_cfg();
+            self.jump_to(addr);
         }
 
         // Show add overlay dialog

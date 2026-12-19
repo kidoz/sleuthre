@@ -87,17 +87,6 @@ impl eframe::App for SleuthreApp {
         self.poll_reanalysis();
 
         if self.trigger_decompile {
-            if let Some(address) = self.selected_address()
-                && let Some(project) = &self.project
-            {
-                let entry = project
-                    .functions
-                    .find_function_containing(address)
-                    .unwrap_or(address);
-                if entry != self.current_address {
-                    self.follow_reference(address, entry);
-                }
-            }
             self.focus_or_open_tab(Tab::Decompiler);
             self.decompile_current_function();
             self.trigger_decompile = false;
@@ -154,11 +143,11 @@ impl eframe::App for SleuthreApp {
             }
             let editing_text = ctx.text_edit_focused();
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::F5) {
+                if !editing_text && self.project.is_some() && i.key_pressed(egui::Key::F5) {
                     self.trigger_decompile = true;
                 }
                 if !editing_text && i.modifiers.is_none() {
-                    if i.key_pressed(egui::Key::Space) {
+                    if self.project.is_some() && i.key_pressed(egui::Key::Space) {
                         self.focus_or_open_tab(Tab::Graph);
                     }
                     if let Some(address) = self.selected_address() {
@@ -191,21 +180,23 @@ impl eframe::App for SleuthreApp {
                 {
                     self.output.push_str(&format!("{}\n", msg));
                 }
-                if i.modifiers.alt
+                if !editing_text
+                    && i.modifiers.alt
                     && i.key_pressed(egui::Key::ArrowLeft)
                     && let Some(ref mut project) = self.project
                     && let Some(addr) = project.navigate_back()
                 {
                     self.current_address = addr;
-                    self.update_cfg();
+                    self.reset_navigation_views();
                 }
-                if i.modifiers.alt
+                if !editing_text
+                    && i.modifiers.alt
                     && i.key_pressed(egui::Key::ArrowRight)
                     && let Some(ref mut project) = self.project
                     && let Some(addr) = project.navigate_forward()
                 {
                     self.current_address = addr;
-                    self.update_cfg();
+                    self.reset_navigation_views();
                 }
             });
         }
@@ -473,7 +464,7 @@ impl SleuthreApp {
                     && let Some(addr) = project.navigate_back()
                 {
                     self.current_address = addr;
-                    self.update_cfg();
+                    self.reset_navigation_views();
                 }
                 if ui
                     .add_enabled(has_project, egui::Button::new("Fwd"))
@@ -482,7 +473,7 @@ impl SleuthreApp {
                     && let Some(addr) = project.navigate_forward()
                 {
                     self.current_address = addr;
-                    self.update_cfg();
+                    self.reset_navigation_views();
                 }
                 ui.separator();
 
@@ -509,6 +500,7 @@ impl SleuthreApp {
             return;
         };
         self.bookmark_address = Some(address);
+        self.edit_focus = true;
         self.bookmark_input = self
             .project
             .as_ref()
@@ -598,11 +590,12 @@ impl SleuthreApp {
         // Try as hex address
         let addr_str = input.trim_start_matches("0x").trim_start_matches("0X");
         if let Ok(addr) = u64::from_str_radix(addr_str, 16) {
-            if let Some(ref mut project) = self.project {
-                project.navigate_to(addr);
-            }
-            self.current_address = addr;
-            self.update_cfg();
+            self.jump_to(addr);
+        } else {
+            self.add_toast(
+                crate::app::ToastKind::Warning,
+                "No matching address, symbol or command.".into(),
+            );
         }
     }
 
@@ -765,11 +758,7 @@ impl SleuthreApp {
             | CommandBarResultKind::Import
             | CommandBarResultKind::Export
             | CommandBarResultKind::StringRef => {
-                if let Some(ref mut project) = self.project {
-                    project.navigate_to(result.address);
-                }
-                self.current_address = result.address;
-                self.update_cfg();
+                self.jump_to(result.address);
             }
             CommandBarResultKind::View(tab) => {
                 self.focus_or_open_tab(tab);
@@ -930,7 +919,11 @@ impl SleuthreApp {
             ui.menu_button("Edit", |ui| {
                 let address = self.selected_address();
                 if ui
-                    .add_enabled(address.is_some(), egui::Button::new("Rename (N)"))
+                    .add_enabled(
+                        self.function_at_cursor().is_some(),
+                        egui::Button::new("Rename (N)"),
+                    )
+                    .on_disabled_hover_text("Select a function to rename")
                     .clicked()
                     && let Some(address) = address
                 {
@@ -1401,15 +1394,10 @@ impl SleuthreApp {
                         target_addr
                     };
 
-                    self.current_address = final_addr;
-                    self.update_cfg();
-                    if let Some(ref mut p) = self.project {
-                        p.navigate_to(final_addr);
-                    }
+                    self.jump_to(final_addr);
                 }
 
-                let cursor_ratio =
-                    (self.current_address.saturating_sub(min_addr)) as f32 / total_size;
+                let cursor_ratio = (self.cursor().saturating_sub(min_addr)) as f32 / total_size;
                 let cursor_x = rect.min.x + (rect.width() * cursor_ratio);
                 painter.text(
                     egui::pos2(cursor_x, rect.min.y - 2.0),
@@ -1499,8 +1487,7 @@ impl SleuthreApp {
                 if parts.len() > 1 {
                     let addr_str = parts[1].trim_start_matches("0x").trim_start_matches("0X");
                     if let Ok(addr) = u64::from_str_radix(addr_str, 16) {
-                        self.current_address = addr;
-                        self.update_cfg();
+                        self.jump_to(addr);
                         self.add_toast(
                             crate::app::ToastKind::Info,
                             format!("Jumped to 0x{:X}", addr),
@@ -1675,7 +1662,6 @@ impl SleuthreApp {
                                     .push_str(&format!("Comment at 0x{:x}: {}\n", address, text));
                             }
                             re_core::scripting::ScriptAction::Goto(addr) => {
-                                self.current_address = *addr;
                                 goto_addr = Some(*addr);
                                 self.output.push_str(&format!("Jumped to 0x{:x}\n", addr));
                             }
@@ -1710,8 +1696,8 @@ impl SleuthreApp {
             self.output.push_str("No project loaded.\n");
         }
 
-        if goto_addr.is_some() {
-            self.update_cfg();
+        if let Some(addr) = goto_addr {
+            self.jump_to(addr);
         }
     }
 
@@ -2069,11 +2055,7 @@ impl SleuthreApp {
                 }
 
                 if let Some(addr) = jump {
-                    if let Some(ref mut project) = self.project {
-                        project.navigate_to(addr);
-                    }
-                    self.current_address = addr;
-                    self.update_cfg();
+                    self.jump_to(addr);
                 }
 
                 // Bookmarks section
@@ -2102,21 +2084,14 @@ impl SleuthreApp {
                             } else {
                                 format!("{:08X} - {}", addr, note)
                             };
-                            if ui
-                                .selectable_label(self.current_address == addr, label)
-                                .clicked()
-                            {
+                            if ui.selectable_label(self.cursor() == addr, label).clicked() {
                                 bookmark_jump = Some(addr);
                             }
                         });
                     }
                 }
                 if let Some(addr) = bookmark_jump {
-                    if let Some(ref mut project) = self.project {
-                        project.navigate_to(addr);
-                    }
-                    self.current_address = addr;
-                    self.update_cfg();
+                    self.jump_to(addr);
                 }
             });
     }
@@ -2136,6 +2111,10 @@ impl SleuthreApp {
             .show_inside(ui, &mut viewer);
 
         self.dock_state = dock_state;
+        if let Some(tab) = self.deferred_tab.take() {
+            self.focus_or_open_tab(tab);
+            ui.ctx().request_repaint();
+        }
         if let Some(index) = self.pending_triage_finding.take() {
             self.open_triage_finding(index);
             ui.ctx().request_repaint();
@@ -2299,8 +2278,7 @@ impl SleuthreApp {
                 });
             }
             ScriptAction::Goto(addr) => {
-                self.current_address = addr;
-                self.update_cfg();
+                self.jump_to(addr);
             }
             ScriptAction::Print(msg) => {
                 self.output.push_str(&msg);

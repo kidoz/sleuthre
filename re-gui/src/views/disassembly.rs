@@ -16,11 +16,22 @@ impl SleuthreApp {
             (Some(p), Some(d)) => (p, d),
             _ => return,
         };
-        // Disassemble a window of instructions from current_address
-        if let Ok(insns) =
-            disasm.disassemble_range(&project.memory_map, self.current_address, DISASM_CACHE_SIZE)
-        {
-            self.disasm_cache = insns;
+        self.disasm_error = None;
+        let address = self.current_address;
+        let size = project.memory_map.segment_at(address).and_then(|segment| {
+            let offset = usize::try_from(address.checked_sub(segment.start)?).ok()?;
+            segment.data.len().checked_sub(offset)
+        });
+        match size {
+            None => self.disasm_error = Some(format!("Address {address:#x} is unmapped.")),
+            Some(size) => match disasm.disassemble_range(
+                &project.memory_map,
+                address,
+                size.min(DISASM_CACHE_SIZE),
+            ) {
+                Ok(insns) => self.disasm_cache = insns,
+                Err(e) => self.disasm_error = Some(format!("Cannot decode {address:#x}: {e}")),
+            },
         }
         self.disasm_cache_base = self.current_address;
     }
@@ -53,20 +64,62 @@ impl SleuthreApp {
             return;
         }
 
+        let cursor = self.cursor();
+        let entry = self.function_at_cursor();
+        if let Some(project) = &self.project {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{cursor:08X}"))
+                        .monospace()
+                        .color(self.syntax.link),
+                );
+                if let Some(start) = entry
+                    && let Some(f) = project.functions.functions.get(&start)
+                {
+                    ui.label(egui::RichText::new(&f.name).strong());
+                    if start != cursor {
+                        ui.monospace(format!("+ {:#x}", cursor - start));
+                    }
+                } else if let Some(segment) = project.memory_map.segment_at(cursor) {
+                    ui.label(&segment.name);
+                    if !project.memory_map.is_executable(cursor) {
+                        ui.label("Data segment");
+                        if ui.link("Show bytes").clicked() {
+                            self.deferred_tab = Some(crate::app::Tab::HexView);
+                        }
+                    }
+                }
+            });
+            ui.separator();
+        }
+        let moved = self.disasm_cache_base != self.current_address;
         self.ensure_disasm_cache();
 
         let total_rows = self.disasm_cache.len();
         if total_rows == 0 {
-            ui.label("No instructions at this address");
+            ui.label(
+                self.disasm_error
+                    .as_deref()
+                    .unwrap_or("No instructions decoded at this address."),
+            );
+            if ui.button("Inspect bytes in Hex View").clicked() {
+                self.deferred_tab = Some(crate::app::Tab::HexView);
+            }
             return;
         }
 
+        let mut rename = None;
+        let mut comment = None;
         let project = self
             .project
             .as_ref()
             .expect("project presence checked at the top of show_disassembly");
 
-        egui::ScrollArea::vertical().show_rows(ui, 18.0, total_rows, |ui, range| {
+        let mut scroll = egui::ScrollArea::vertical();
+        if moved {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show_rows(ui, 18.0, total_rows, |ui, range| {
             for i in range {
                 let insn = &self.disasm_cache[i];
                 let is_simd = insn
@@ -127,6 +180,9 @@ impl SleuthreApp {
                 let response = ui.add(button);
                 if response.clicked() || response.secondary_clicked() {
                     self.focused_address = Some(addr);
+                    self.hex_selected_addr = None;
+                    self.hex_evidence = None;
+                    self.scroll_to_evidence = true;
                 }
                 let response = if insn.bytes.len() > 6 {
                     response.on_hover_text(&full_bytes)
@@ -140,14 +196,11 @@ impl SleuthreApp {
                         ui.close();
                     }
                     if ui.button("Rename (N)").clicked() {
-                        self.rename_address = Some(addr);
-                        self.rename_input.clear();
+                        rename = Some(addr);
                         ui.close();
                     }
                     if ui.button("Comment (;)").clicked() {
-                        self.comment_address = Some(addr);
-                        self.comment_input =
-                            project.comments.get(&addr).cloned().unwrap_or_default();
+                        comment = Some(addr);
                         ui.close();
                     }
                     if ui.button("Xrefs (X)").clicked() {
@@ -190,6 +243,12 @@ impl SleuthreApp {
             }
         });
 
+        if let Some(addr) = rename {
+            self.open_rename(addr);
+        }
+        if let Some(addr) = comment {
+            self.open_comment(addr);
+        }
         if let Some((addr, hardware)) = self.pending_bp_set.take() {
             self.debugger_bp_input = format!("0x{:x}", addr);
             self.debugger_set_breakpoint(hardware);

@@ -172,7 +172,7 @@ impl SleuthreApp {
             .saturating_add(len as u64)
             .min(segment.start.saturating_add(segment.size));
         self.focus_or_open_tab(Tab::HexView);
-        self.follow_reference(self.current_address, start);
+        self.jump_to(start);
         self.hex_selected_addr = None;
         self.hex_evidence = Some(start..end);
         self.scroll_to_evidence = true;

@@ -987,11 +987,7 @@ impl SleuthreApp {
 
     /// Navigate the disassembly / graph views to `addr`.
     fn debugger_navigate_to(&mut self, addr: u64) {
-        self.current_address = addr;
-        if let Some(ref mut project) = self.project {
-            project.navigate_to(addr);
-        }
-        self.update_cfg();
+        self.jump_to(addr);
     }
 
     /// After a stop, scroll the disassembly view to the current PC so the

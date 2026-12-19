@@ -213,7 +213,7 @@ impl SleuthreApp {
             if changed > 0 {
                 self.cached_func_list_dirty = true;
                 self.decompiled_code = Default::default();
-                self.update_cfg();
+                self.reset_navigation_views();
             }
             self.add_toast(
                 ToastKind::Success,

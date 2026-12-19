@@ -59,13 +59,10 @@ impl SleuthreApp {
         // Global Variables panel (overlays quick-jump).
         let jump_target = self.draw_global_variables_panel(ui);
         if let Some(addr) = jump_target {
-            self.current_address = addr;
-            if let Some(ref mut project) = self.project {
-                project.navigate_to(addr);
-            }
-            self.update_cfg();
+            self.jump_to(addr);
         }
 
+        let cursor = self.cursor();
         let overlay_ranges = self
             .project
             .as_ref()
@@ -78,14 +75,14 @@ impl SleuthreApp {
                 .project
                 .as_ref()
                 .expect("project presence checked at the top of show_hex_view");
-            let segment = match project.memory_map.segment_at(self.current_address) {
+            let segment = match project.memory_map.segment_at(cursor) {
                 Some(segment) => segment,
                 None if project.memory_map.segments.is_empty() => {
                     ui.label("No memory segments loaded");
                     return;
                 }
                 None => {
-                    ui.label(format!("Address {:#x} is unmapped.", self.current_address));
+                    ui.label(format!("Address {:#x} is unmapped.", cursor));
                     return;
                 }
             };
@@ -109,14 +106,11 @@ impl SleuthreApp {
 
         let mut scroll = egui::ScrollArea::vertical();
         if std::mem::take(&mut self.scroll_to_evidence) {
-            let row = self.current_address.saturating_sub(start_addr) / bytes_per_row as u64;
+            let row = cursor.saturating_sub(start_addr) / bytes_per_row as u64;
             scroll =
                 scroll.vertical_scroll_offset(row as f32 * (18.0 + ui.spacing().item_spacing.y));
         }
-        let evidence = self
-            .hex_evidence
-            .as_ref()
-            .filter(|r| r.start == self.current_address);
+        let evidence = self.hex_evidence.as_ref().filter(|r| r.start == cursor);
         scroll.show_rows(ui, 18.0, total_rows, |ui, range| {
             let seg_data = self
                 .project
@@ -149,9 +143,9 @@ impl SleuthreApp {
                             .find(|r| byte_addr >= r.start && byte_addr < r.end);
 
                         if is_selected {
-                            let mut buf = self.hex_edit_buffer.clone();
+                            let buf = &mut self.hex_edit_buffer;
                             let response = ui.add(
-                                egui::TextEdit::singleline(&mut buf)
+                                egui::TextEdit::singleline(buf)
                                     .desired_width(20.0)
                                     .font(egui::FontId::monospace(12.0)),
                             );
@@ -160,7 +154,7 @@ impl SleuthreApp {
                             if response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
-                                if let Ok(val) = u8::from_str_radix(&buf, 16) {
+                                if let Ok(val) = u8::from_str_radix(buf, 16) {
                                     patch_request = Some((byte_addr, val));
                                 }
                                 select_request = Some(None);
@@ -176,7 +170,9 @@ impl SleuthreApp {
                                 self.syntax.text
                             };
                             let mut rich = egui::RichText::new(text).monospace().color(color);
-                            if evidence.is_some_and(|r| r.contains(&byte_addr)) {
+                            if evidence.is_some_and(|r| r.contains(&byte_addr))
+                                || byte_addr == cursor
+                            {
                                 rich = rich.background_color(ui.visuals().selection.bg_fill);
                             }
                             // Wrap in a colored frame when inside an overlay field.
@@ -231,6 +227,8 @@ impl SleuthreApp {
 
         if let Some(req) = select_request {
             if let Some((addr, buf)) = req {
+                self.jump_to(addr);
+                self.scroll_to_evidence = false;
                 self.hex_selected_addr = Some(addr);
                 self.hex_edit_buffer = buf;
             } else {

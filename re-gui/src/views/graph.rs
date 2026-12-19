@@ -6,6 +6,7 @@ use re_core::analysis::cfg::EdgeKind;
 
 impl SleuthreApp {
     pub(crate) fn show_graph(&mut self, ui: &mut egui::Ui) {
+        self.ensure_cfg();
         let (project, disasm, cfg) = match (&self.project, &self.disasm, &self.current_cfg) {
             (Some(p), Some(d), Some(c)) if c.graph.node_count() > 0 => (p, d, c),
             _ => {
@@ -83,22 +84,19 @@ impl SleuthreApp {
                 },
             );
         }
-
         gg.entry_node = cfg
             .addr_to_node
-            .get(&self.current_address)
+            .get(&self.cfg_target.unwrap_or(self.current_address))
             .and_then(|idx| node_map.get(idx))
             .copied();
 
+        let cursor = self.cursor();
         if let Some(addr) = gg.show_with_options(
             ui,
             &mut self.graph_zoom,
             &self.syntax,
-            self.current_address,
+            cursor,
             &self.graph_options,
         ) {
-            self.current_address = addr;
-            self.focused_address = Some(addr);
+            self.jump_to(addr);
         }
-    }
-}

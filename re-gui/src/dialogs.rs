@@ -164,6 +164,21 @@ fn apply_symbol_renames(project: &mut Project, symbols: &[ImportedSymbol]) -> us
     applied
 }
 
+fn edit_text(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> bool {
+    let mut field = egui::TextEdit::singleline(value)
+        .desired_width(340.0)
+        .show(ui);
+    if std::mem::take(focus) {
+        field.response.request_focus();
+        field
+            .state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all(&field.galley)));
+        field.state.store(ui.ctx(), field.response.id);
+    }
+    field.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 impl SleuthreApp {
     pub(crate) fn show_modals(&mut self, ctx: &egui::Context) {
         self.show_merge_dialog(ctx);
@@ -553,64 +568,72 @@ impl SleuthreApp {
         let Some(addr) = self.rename_address else {
             return;
         };
-        // The rename mutation is broadcast automatically by the per-frame
-        // `broadcast_pending_undo_events` hook — no per-dialog plumbing needed.
-        egui::Window::new("Rename").show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("rename_function")).show(ctx, |ui| {
+            ui.heading("Rename function");
             ui.monospace(format!("Address {addr:08X}"));
-            ui.text_edit_singleline(&mut self.rename_input);
+            let enter = edit_text(ui, &mut self.rename_input, &mut self.edit_focus);
+            let name = self.rename_input.trim();
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Some(p) = &mut self.project {
-                        let old_name = p
-                            .functions
-                            .functions
-                            .get(&addr)
-                            .map(|f| f.name.clone())
-                            .unwrap_or_default();
+                if (ui
+                    .add_enabled(!name.is_empty(), egui::Button::new("Rename"))
+                    .clicked()
+                    || enter)
+                    && !name.is_empty()
+                {
+                    if let Some(p) = &mut self.project
+                        && let Some(f) = p.functions.functions.get(&addr)
+                        && f.name != name
+                    {
                         p.execute(UndoCommand::Rename {
                             address: addr,
-                            old_name,
-                            new_name: self.rename_input.clone(),
+                            old_name: f.name.clone(),
+                            new_name: name.to_owned(),
                         });
                     }
-                    self.rename_address = None;
+                    ui.close();
                 }
                 if ui.button("Cancel").clicked() {
-                    self.rename_address = None;
+                    ui.close();
                 }
             });
         });
+        if modal.should_close() {
+            self.rename_address = None;
+        }
     }
 
     fn show_comment_dialog(&mut self, ctx: &egui::Context) {
         let Some(addr) = self.comment_address else {
             return;
         };
-        egui::Window::new("Comment").show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("comment_address")).show(ctx, |ui| {
+            ui.heading("Comment");
             ui.monospace(format!("Address {addr:08X}"));
-            ui.text_edit_singleline(&mut self.comment_input);
+            let enter = edit_text(ui, &mut self.comment_input, &mut self.edit_focus);
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if ui.button("Save").clicked() || enter {
                     if let Some(p) = &mut self.project {
                         let old_comment = p.comments.get(&addr).cloned();
-                        let new_comment = if self.comment_input.is_empty() {
-                            None
-                        } else {
-                            Some(self.comment_input.clone())
-                        };
-                        p.execute(UndoCommand::Comment {
-                            address: addr,
-                            old_comment,
-                            new_comment,
-                        });
+                        let new_comment =
+                            (!self.comment_input.is_empty()).then(|| self.comment_input.clone());
+                        if old_comment != new_comment {
+                            p.execute(UndoCommand::Comment {
+                                address: addr,
+                                old_comment,
+                                new_comment,
+                            });
+                        }
                     }
-                    self.comment_address = None;
+                    ui.close();
                 }
                 if ui.button("Cancel").clicked() {
-                    self.comment_address = None;
+                    ui.close();
                 }
             });
         });
+        if modal.should_close() {
+            self.comment_address = None;
+        }
     }
 
     fn show_xref_dialog(&mut self, ctx: &egui::Context) {
@@ -765,11 +788,7 @@ impl SleuthreApp {
                         .trim_start_matches("0x")
                         .trim_start_matches("0X");
                     if let Ok(addr) = u64::from_str_radix(cleaned, 16) {
-                        if let Some(ref mut project) = self.project {
-                            project.navigate_to(addr);
-                        }
-                        self.current_address = addr;
-                        self.update_cfg();
+                        self.jump_to(addr);
                         self.goto_active = false;
                     } else {
                         self.add_toast(
@@ -788,35 +807,40 @@ impl SleuthreApp {
         let Some(address) = self.bookmark_address else {
             return;
         };
-        egui::Window::new("Bookmark")
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label(format!("Address: {:08X}", address));
-                ui.label("Note:");
-                ui.text_edit_singleline(&mut self.bookmark_input);
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        if let Some(ref mut project) = self.project {
-                            project.execute(UndoCommand::AddBookmark {
+        let modal = egui::Modal::new(egui::Id::unique("bookmark_address")).show(ctx, |ui| {
+            ui.heading("Bookmark");
+            ui.monospace(format!("Address {address:08X}"));
+            ui.label("Note");
+            let enter = edit_text(ui, &mut self.bookmark_input, &mut self.edit_focus);
+            ui.horizontal(|ui| {
+                if let Some(p) = &mut self.project {
+                    if ui.button("Save").clicked() || enter {
+                        if p.bookmarks.get(&address) != Some(&self.bookmark_input) {
+                            p.execute(UndoCommand::AddBookmark {
                                 address,
                                 note: self.bookmark_input.clone(),
                             });
                         }
-                        self.bookmark_address = None;
+                        ui.close();
                     }
-                    if ui.button("Remove").clicked() {
-                        if let Some(ref mut project) = self.project {
-                            let note = project.bookmarks.get(&address).cloned().unwrap_or_default();
-                            project.execute(UndoCommand::RemoveBookmark { address, note });
-                        }
-                        self.bookmark_address = None;
+                    if let Some(note) = p.bookmarks.get(&address)
+                        && ui.button("Remove").clicked()
+                    {
+                        p.execute(UndoCommand::RemoveBookmark {
+                            address,
+                            note: note.clone(),
+                        });
+                        ui.close();
                     }
-                    if ui.button("Cancel").clicked() {
-                        self.bookmark_address = None;
-                    }
-                });
+                }
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
             });
+        });
+        if modal.should_close() {
+            self.bookmark_address = None;
+        }
     }
 
     fn show_tag_dialog(&mut self, ctx: &egui::Context) {
@@ -1012,11 +1036,7 @@ impl SleuthreApp {
                             }
                         });
                     if let Some(addr) = jump_to {
-                        if let Some(ref mut project) = self.project {
-                            project.navigate_to(addr);
-                        }
-                        self.current_address = addr;
-                        self.update_cfg();
+                        self.jump_to(addr);
                     }
                 }
                 if ui.button("Close").clicked() {
@@ -1142,11 +1162,7 @@ impl SleuthreApp {
                         }
                     });
                     if let Some(addr) = jump_to {
-                        if let Some(ref mut project) = self.project {
-                            project.navigate_to(addr);
-                        }
-                        self.current_address = addr;
-                        self.update_cfg();
+                        self.jump_to(addr);
                     }
                 }
                 if ui.button("Close").clicked() {

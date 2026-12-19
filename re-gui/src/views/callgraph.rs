@@ -14,31 +14,13 @@ impl SleuthreApp {
             }
         };
 
-        let current_func_addr = self.current_address;
-
-        // Find the actual start address of the current function
-        let current_func = project
-            .functions
-            .functions
-            .range(..=current_func_addr)
-            .next_back()
-            .and_then(|(&addr, func)| {
-                if let Some(end) = func.end_address {
-                    if current_func_addr < end {
-                        Some((addr, func))
-                    } else {
-                        None
-                    }
-                } else {
-                    Some((addr, func))
-                }
-            });
-
-        if current_func.is_none() {
+        let Some((center_addr, func)) = self
+            .function_at_cursor()
+            .and_then(|addr| project.functions.functions.get(&addr).map(|f| (addr, f)))
+        else {
             ui.label("Cursor is not inside a known function.");
             return;
-        }
-        let (center_addr, func) = current_func.unwrap();
+        };
 
         let mut gg = GenericGraph::new();
         let mut node_indices = HashMap::new();
@@ -182,11 +164,7 @@ impl SleuthreApp {
         });
 
         if let Some(addr) = jump_request {
-            if let Some(ref mut p) = self.project {
-                p.navigate_to(addr);
-            }
-            self.current_address = addr;
-            self.update_cfg();
+            self.jump_to(addr);
         }
     }
 }

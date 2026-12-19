@@ -103,12 +103,8 @@ impl SleuthreApp {
         });
 
         if let Some(addr) = jump_to {
-            if let Some(ref mut project) = self.project {
-                project.navigate_to(addr);
-            }
-            self.current_address = addr;
-            self.focused_address = None;
-            self.focus_or_open_tab(Tab::HexView);
+            self.jump_to(addr);
+            self.deferred_tab = Some(Tab::HexView);
         }
     }
 }
