@@ -5,7 +5,7 @@ use crate::app::{SleuthreApp, ToastKind};
 
 impl SleuthreApp {
     pub(crate) fn show_signatures(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Signature Manager");
             ui.add_space(16.0);
             if ui.button("Load from File...").clicked()
@@ -55,7 +55,7 @@ impl SleuthreApp {
         ui.separator();
 
         // Add new signature form
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Name:");
             ui.add(egui::TextEdit::singleline(&mut self.new_sig_name).desired_width(120.0));
             ui.label("Pattern:");
@@ -81,7 +81,7 @@ impl SleuthreApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
             ui.text_edit_singleline(&mut self.sig_filter);
             ui.label(format!("{} signatures", self.user_sig_db.signatures.len()));
@@ -91,7 +91,7 @@ impl SleuthreApp {
         // Signature list
         let mut remove_idx = None;
         let filter_lower = self.sig_filter.to_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             // Header
             ui.horizontal(|ui| {
                 ui.style_mut().spacing.item_spacing.x = 4.0;
@@ -128,8 +128,8 @@ impl SleuthreApp {
                     ui.monospace(
                         egui::RichText::new(format!(
                             "{:<30} {:<40} {:<15} {:>5}",
-                            truncate(&sig.name, 30),
-                            truncate(&pattern_str, 40),
+                            crate::layout::truncate_str(&sig.name, 30),
+                            crate::layout::truncate_str(&pattern_str, 40),
                             sig.library,
                             sig.pattern.len(),
                         ))
@@ -175,14 +175,6 @@ impl SleuthreApp {
                 format!("{} matches, {renamed} renames.", matches.len()),
             );
         }
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() > max {
-        format!("{}...", &s[..max.saturating_sub(3)])
-    } else {
-        s.to_string()
     }
 }
 

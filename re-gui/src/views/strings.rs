@@ -13,23 +13,25 @@ impl SleuthreApp {
             }
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.string_filter);
+            ui.add(egui::TextEdit::singleline(&mut self.string_filter).desired_width(165.0));
             ui.label(format!("{} strings", project.strings.strings.len()));
         });
         ui.separator();
 
-        ui.horizontal(|ui| {
-            ui.monospace(
-                egui::RichText::new(format!(
-                    "{:<10} {:<6} {:<8} {:<6} {}",
-                    "Address", "Len", "Encoding", "Xrefs", "Value"
-                ))
-                .strong(),
-            );
-        });
-        ui.separator();
+        let address_width = 92.0;
+        let value_width = (ui.available_width() - 295.0).max(0.0);
+        super::column_header(
+            ui,
+            &[
+                ("Address", address_width),
+                ("Len", 43.0),
+                ("Encoding", 68.0),
+                ("Xrefs", 45.0),
+                ("Value", value_width),
+            ],
+        );
 
         let mut jump_to = None;
 
@@ -46,8 +48,16 @@ impl SleuthreApp {
             .map(|(i, _)| i)
             .collect();
 
-        let row_height = 18.0;
+        let row_height = super::code_row_height(ui);
         let total = filtered_indices.len();
+        if total == 0 {
+            ui.label(if filter_lower.is_empty() {
+                "No strings found."
+            } else {
+                "No matching strings."
+            });
+            return;
+        }
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for &idx in &filtered_indices[range] {
                 let s = &project.strings.strings[idx];
@@ -65,40 +75,43 @@ impl SleuthreApp {
                     .map(|v| v.len())
                     .unwrap_or(0);
 
-                let display_val = if s.value.len() > 80 {
-                    format!("{}...", &s.value[..80])
-                } else {
-                    s.value.clone()
-                };
-
-                let response = ui.horizontal(|ui| {
-                    if ui
-                        .monospace(
-                            egui::RichText::new(format!("{:08X}", s.address))
-                                .color(self.syntax.link),
-                        )
-                        .clicked()
-                    {
-                        jump_to = Some(s.address);
-                    }
-                    ui.monospace(format!("{:<6}", s.length));
-                    ui.monospace(format!("{:<8}", enc));
-
-                    if ui
-                        .selectable_label(
-                            false,
-                            egui::RichText::new(format!("{:<6}", xref_count))
-                                .color(self.syntax.link),
-                        )
-                        .clicked()
+                let display_val = crate::layout::truncate_str(&s.value, 80)
+                    .escape_debug()
+                    .to_string();
+                ui.horizontal(|ui| {
+                    let address = super::column(
+                        ui,
+                        address_width,
+                        egui::RichText::new(format!("{:08X}", s.address)).color(self.syntax.link),
+                        true,
+                    )
+                    .on_hover_text(format!("Open {:#X} in Hex View", s.address));
+                    super::column(ui, 43.0, egui::RichText::new(s.length.to_string()), false);
+                    super::column(ui, 68.0, egui::RichText::new(enc), false);
+                    if super::column(
+                        ui,
+                        45.0,
+                        egui::RichText::new(xref_count.to_string()).color(self.syntax.link),
+                        true,
+                    )
+                    .on_hover_text("Show cross-references")
+                    .clicked()
                     {
                         self.xref_address = Some(s.address);
                     }
-
-                    ui.add_space(8.0);
-                    ui.monospace(&display_val);
+                    let value = super::column(
+                        ui,
+                        value_width,
+                        egui::RichText::new(display_val).color(self.syntax.text),
+                        true,
+                    )
+                    .on_hover_ui(|ui| {
+                        ui.monospace(crate::layout::truncate_str(&s.value, 1024));
+                    });
+                    if address.clicked() || value.clicked() {
+                        jump_to = Some(s.address);
+                    }
                 });
-                response.response.on_hover_text(&s.value);
             }
         });
 

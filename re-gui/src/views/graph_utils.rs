@@ -528,18 +528,15 @@ impl GenericGraph {
             }
 
             // --- Minimap overlay ---
-            if !options.show_minimap {
-                // Skip minimap rendering
-            } else {
-                let minimap_w = 120.0;
-                let minimap_h = 80.0;
-                let minimap_margin = 8.0;
-                let minimap_origin = egui::pos2(
-                    canvas_rect.max.x - minimap_w - minimap_margin,
-                    canvas_rect.min.y + minimap_margin,
-                );
-                let minimap_rect =
-                    egui::Rect::from_min_size(minimap_origin, egui::vec2(minimap_w, minimap_h));
+            if options.show_minimap
+                && let Some(minimap_rect) = minimap_position(
+                    canvas_rect.intersect(ui.clip_rect()),
+                    node_rects.values().copied(),
+                )
+            {
+                let minimap_origin = minimap_rect.min;
+                let minimap_w = minimap_rect.width();
+                let minimap_h = minimap_rect.height();
 
                 // Semi-transparent background
                 painter.rect_filled(
@@ -582,9 +579,43 @@ impl GenericGraph {
                         painter.rect_filled(mini_rect, 0.0, color);
                     }
                 }
-            } // end if show_minimap
+            }
         });
 
         jump_to
+    }
+}
+
+/// Prefer the top right, but never paint the minimap over a basic block.
+fn minimap_position(
+    viewport: egui::Rect,
+    nodes: impl Iterator<Item = egui::Rect> + Clone,
+) -> Option<egui::Rect> {
+    let area = viewport.shrink(8.0);
+    let size = egui::vec2(120.0, 80.0);
+    [
+        egui::Align2::RIGHT_TOP,
+        egui::Align2::RIGHT_BOTTOM,
+        egui::Align2::LEFT_TOP,
+        egui::Align2::LEFT_BOTTOM,
+    ]
+    .into_iter()
+    .map(|anchor| anchor.align_size_within_rect(size, area))
+    .find(|rect| {
+        area.contains_rect(*rect) && !nodes.clone().any(|node| node.intersects(rect.expand(4.0)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimap_moves_or_yields_to_code() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 250.0));
+        let code = egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(360.0, 90.0));
+        let map = minimap_position(area, [code].into_iter()).unwrap();
+        assert!(area.contains_rect(map) && !map.intersects(code));
+        assert_eq!(minimap_position(area, [area].into_iter()), None);
     }
 }

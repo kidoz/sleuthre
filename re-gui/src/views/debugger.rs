@@ -32,7 +32,7 @@ pub(crate) enum DebuggerOp {
 
 impl SleuthreApp {
     pub(crate) fn show_debugger(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Debugger (GDB Remote)");
             ui.add_space(16.0);
             let connected = self.debugger_remote.is_some();
@@ -80,7 +80,7 @@ impl SleuthreApp {
         if !connected {
             match self.debugger_transport {
                 DebugTransport::GdbRemote => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Address:");
                         ui.text_edit_singleline(&mut self.debugger_addr_input);
                         if ui.button("Connect").clicked() {
@@ -98,7 +98,7 @@ impl SleuthreApp {
                     });
                 }
                 DebugTransport::LocalLaunch => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Exe:");
                         ui.text_edit_singleline(&mut self.debugger_launch_exe);
                         if ui.button("Browse").clicked()
@@ -107,7 +107,7 @@ impl SleuthreApp {
                             self.debugger_launch_exe = path.display().to_string();
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Args:");
                         ui.text_edit_singleline(&mut self.debugger_launch_args);
                         let can_launch = cfg!(target_os = "linux");
@@ -192,7 +192,7 @@ impl SleuthreApp {
         let mut step_out_clicked = false;
         let mut continue_clicked = false;
         let busy = self.debugger_pending.is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Step Into"))
                 .clicked()
@@ -293,7 +293,7 @@ impl SleuthreApp {
 
         // Breakpoint + watchpoint controls.
         let mut requested: Option<BreakpointKind> = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("BP @");
             ui.text_edit_singleline(&mut self.debugger_bp_input);
             if ui.button("+ Set").clicked() {
@@ -675,7 +675,7 @@ impl SleuthreApp {
         let mut load_name: Option<String> = None;
         let mut do_save = false;
         let mut do_delete = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Profile:");
             egui::ComboBox::from_id_salt("dbg_profiles")
                 .selected_text(if names.is_empty() {

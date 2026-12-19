@@ -5,7 +5,7 @@ use crate::app::{SleuthreApp, ToastKind};
 
 impl SleuthreApp {
     pub(crate) fn show_bytecode(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Bytecode Disassembly");
             ui.add_space(16.0);
             if ui.button("Load Bytecode File...").clicked() {

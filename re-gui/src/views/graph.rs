@@ -32,7 +32,11 @@ impl SleuthreApp {
                 ui.separator();
                 ui.checkbox(&mut self.graph_options.show_edge_labels, "Edge labels");
                 ui.checkbox(&mut self.graph_options.show_minimap, "Minimap");
-                ui.separator();
+                if ui.available_size_before_wrap().x < 220.0 {
+                    ui.end_row();
+                } else {
+                    ui.separator();
+                }
                 GenericGraph::zoom_controls(ui, &mut self.graph_zoom)
             })
             .inner;

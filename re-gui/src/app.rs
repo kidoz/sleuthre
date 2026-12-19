@@ -1486,6 +1486,118 @@ mod tests {
         app
     }
 
+    fn draw(
+        app: &mut SleuthreApp,
+        ctx: &egui::Context,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        use eframe::App;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 560.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click(app: &mut SleuthreApp, ctx: &egui::Context, text: &str) {
+        draw(app, ctx, 800.0, vec![]);
+        let frame = draw(app, ctx, 800.0, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        for pressed in [true, false] {
+            draw(
+                app,
+                ctx,
+                800.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_and_string_links_open_the_selected_address() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        app.focus_or_open_tab(Tab::Imports);
+        click(&mut app, &ctx, "OutputDebugStringA");
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), 0x140003038);
+        app.focus_or_open_tab(Tab::Strings);
+        // Byte 80 is inside a multi-byte character.
+        app.project.as_mut().unwrap().strings.strings[0].value = format!("{}界", "a".repeat(79));
+        click(&mut app, &ctx, "14000304A");
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x140003038)
+        );
+    }
+
+    #[test]
+    fn narrow_graph_and_toolbars_keep_actions_visible() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        for (tab, action) in [
+            (Tab::Graph, "Fit"),
+            (Tab::CallGraph, "Go"),
+            (Tab::Structures, "+ New Enum"),
+            (Tab::Signatures, "Scan Binary"),
+            (Tab::Signatures, "Add"),
+            (Tab::Bytecode, "Load Opcode Table (JSON)..."),
+            (Tab::Debugger, "Attach"),
+            (Tab::Debugger, "Delete"),
+        ] {
+            app.focus_or_open_tab(tab);
+            for width in [800.0, 960.0] {
+                draw(&mut app, &ctx, width, vec![]);
+                let frame = draw(&mut app, &ctx, width, vec![]);
+                let visible = |label: &str| {
+                    frame.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text() == label
+                                && s.clip_rect.contains_rect(t.visual_bounding_rect()) =>
+                        {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                };
+                let pos =
+                    visible(action).unwrap_or_else(|| panic!("{tab} at {width} clips {action}"));
+                if tab == Tab::Graph {
+                    assert!((pos.y - visible("Reset").unwrap().y).abs() < 2.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn short_code_segment_displays_the_entry_instructions() {
         let mut app = fixture();

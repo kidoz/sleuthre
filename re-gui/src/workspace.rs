@@ -20,6 +20,7 @@ pub(crate) struct Workspace {
     pub named: bool,
     pub closing: bool,
     pub inspector: bool,
+    pub inspector_fits: bool,
     pub compact: bool,
     pub recent: Vec<PathBuf>,
     pub recovery: Vec<PathBuf>,

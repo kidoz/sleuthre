@@ -5,7 +5,7 @@ use crate::app::{SleuthreApp, ToastKind};
 
 impl SleuthreApp {
     pub(crate) fn show_image_preview(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Image Preview");
             ui.add_space(16.0);
             if ui.button("Open Image...").clicked() {

@@ -30,7 +30,7 @@ impl SleuthreApp {
             }
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
             ui.text_edit_singleline(&mut self.structure_filter);
             ui.label(format!("{} types", project.types.types.len()));

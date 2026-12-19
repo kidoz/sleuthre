@@ -12,17 +12,16 @@ impl SleuthreApp {
             }
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.export_filter);
+            ui.add(egui::TextEdit::singleline(&mut self.export_filter).desired_width(165.0));
             ui.label(format!("{} exports", project.exports.len()));
         });
         ui.separator();
 
-        ui.horizontal(|ui| {
-            ui.monospace(egui::RichText::new(format!("{:<10} {}", "Address", "Name")).strong());
-        });
-        ui.separator();
+        let address_width = 92.0;
+        let name_width = (ui.available_width() - 108.0).max(0.0);
+        super::column_header(ui, &[("Address", address_width), ("Name", name_width)]);
 
         let mut jump_to = None;
 
@@ -37,24 +36,36 @@ impl SleuthreApp {
             .map(|(i, _)| i)
             .collect();
 
-        let row_height = 18.0;
+        let row_height = super::code_row_height(ui);
         let total = filtered.len();
+        if total == 0 {
+            ui.label(if filter_lower.is_empty() {
+                "No exports found."
+            } else {
+                "No matching exports."
+            });
+            return;
+        }
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for &idx in &filtered[range] {
                 let exp = &project.exports[idx];
                 ui.horizontal(|ui| {
-                    if ui
-                        .monospace(
-                            egui::RichText::new(format!("{:08X}", exp.address))
-                                .color(self.syntax.link),
-                        )
-                        .clicked()
-                    {
+                    let address = super::column(
+                        ui,
+                        address_width,
+                        egui::RichText::new(format!("{:08X}", exp.address)).color(self.syntax.link),
+                        true,
+                    )
+                    .on_hover_text(format!("Open {:#X} in Disassembly", exp.address));
+                    let name = super::column(
+                        ui,
+                        name_width,
+                        egui::RichText::new(&exp.name).color(self.syntax.text),
+                        true,
+                    );
+                    if address.clicked() || name.clicked() {
                         jump_to = Some(exp.address);
                     }
-                    ui.monospace(
-                        egui::RichText::new(&exp.name).color(egui::Color32::from_rgb(0, 120, 0)),
-                    );
                 });
             }
         });

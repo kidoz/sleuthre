@@ -12,23 +12,40 @@ impl SleuthreApp {
             }
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.import_filter);
-            ui.label(format!("{} imports", project.imports.len()));
-            if !project.libraries.is_empty() {
-                ui.label(format!("from {} libraries", project.libraries.len()));
+            ui.add(egui::TextEdit::singleline(&mut self.import_filter).desired_width(165.0));
+            let imports = project.imports.len();
+            let libraries = project.libraries.len();
+            ui.label(format!(
+                "{imports} {}",
+                if imports == 1 { "import" } else { "imports" }
+            ));
+            if libraries > 0 {
+                ui.label(format!(
+                    "from {libraries} {}",
+                    if libraries == 1 {
+                        "library"
+                    } else {
+                        "libraries"
+                    }
+                ));
             }
         });
         ui.separator();
 
-        ui.horizontal(|ui| {
-            ui.monospace(
-                egui::RichText::new(format!("{:<10} {:<30} {}", "Address", "Name", "Library"))
-                    .strong(),
-            );
-        });
-        ui.separator();
+        let address_width = 92.0;
+        let remaining = (ui.available_width() - 115.0).max(0.0);
+        let name_width = remaining * 0.58;
+        let library_width = remaining - name_width;
+        super::column_header(
+            ui,
+            &[
+                ("Address", address_width),
+                ("Name", name_width),
+                ("Library", library_width),
+            ],
+        );
 
         let mut jump_to = None;
 
@@ -45,26 +62,41 @@ impl SleuthreApp {
             .map(|(i, _)| i)
             .collect();
 
-        let row_height = 18.0;
+        let row_height = super::code_row_height(ui);
         let total = filtered.len();
+        if total == 0 {
+            ui.label(if filter_lower.is_empty() {
+                "No imports found."
+            } else {
+                "No matching imports."
+            });
+            return;
+        }
         egui::ScrollArea::vertical().show_rows(ui, row_height, total, |ui, range| {
             for &idx in &filtered[range] {
                 let imp = &project.imports[idx];
                 ui.horizontal(|ui| {
-                    if ui
-                        .monospace(
-                            egui::RichText::new(format!("{:08X}", imp.address))
-                                .color(self.syntax.link),
-                        )
-                        .clicked()
-                    {
-                        jump_to = Some(imp.address);
-                    }
-                    ui.monospace(
-                        egui::RichText::new(&imp.name).color(egui::Color32::from_rgb(0, 0, 180)),
+                    let address = super::column(
+                        ui,
+                        address_width,
+                        egui::RichText::new(format!("{:08X}", imp.address)).color(self.syntax.link),
+                        true,
+                    )
+                    .on_hover_text(format!("Open {:#X} in Disassembly", imp.address));
+                    let name = super::column(
+                        ui,
+                        name_width,
+                        egui::RichText::new(&imp.name).color(self.syntax.text),
+                        true,
                     );
-                    if !imp.library.is_empty() {
-                        ui.monospace(egui::RichText::new(&imp.library).color(egui::Color32::GRAY));
+                    super::column(
+                        ui,
+                        library_width,
+                        egui::RichText::new(&imp.library).color(self.syntax.text_dim),
+                        false,
+                    );
+                    if address.clicked() || name.clicked() {
+                        jump_to = Some(imp.address);
                     }
                 });
             }

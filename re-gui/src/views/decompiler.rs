@@ -25,7 +25,7 @@ impl SleuthreApp {
             })
             .is_some_and(|sig| sig.source.is_inferred());
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("🔄 Refresh")
                 .on_hover_text("Clear cache and re-decompile")
@@ -103,14 +103,11 @@ impl SleuthreApp {
         }
 
         let mut pending_run_to: Option<u64> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             let job = highlight_pseudocode(&self.decompiled_code.text, &self.syntax);
             let galley = ui.painter().layout_job(job);
-            let response = ui.add(
-                egui::Label::new(galley.clone())
-                    .sense(egui::Sense::click())
-                    .sense(egui::Sense::click_and_drag()),
-            );
+            let response =
+                ui.add(egui::Label::new(galley.clone()).sense(egui::Sense::click_and_drag()));
 
             let hover_addr = response.hover_pos().and_then(|pos| {
                 let relative_pos = pos - response.rect.min;

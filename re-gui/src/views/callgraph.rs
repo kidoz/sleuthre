@@ -139,12 +139,16 @@ impl SleuthreApp {
         let mut jump_request = None;
 
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("Call Graph for {}", func.name)).heading());
-                ui.add_space(20.0);
-                ui.label("Search:");
-                ui.text_edit_singleline(&mut self.call_graph_filter);
-                if ui.button("Go").clicked() {
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.call_graph_filter)
+                        .desired_width(140.0)
+                        .hint_text("Find function…"),
+                );
+                if ui.button("Go").clicked()
+                    || search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
                     let filter = self.call_graph_filter.to_lowercase();
                     if let Some(f) = project
                         .functions

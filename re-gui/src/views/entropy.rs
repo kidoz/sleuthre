@@ -17,7 +17,7 @@ impl SleuthreApp {
         }
 
         // Legend
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Entropy: ");
             let legend = [
                 ("Low (data/padding)", egui::Color32::from_rgb(50, 80, 180)),
