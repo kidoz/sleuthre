@@ -11,6 +11,7 @@ mod disassembly;
 mod entropy;
 mod exports;
 mod graph;
+pub(crate) mod graph_navigation;
 pub(crate) mod graph_utils;
 mod hex;
 pub(crate) mod image_preview;

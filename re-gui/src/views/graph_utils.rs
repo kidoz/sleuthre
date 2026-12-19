@@ -1,3 +1,4 @@
+use super::graph_navigation::{GraphView, ViewAction};
 use eframe::egui;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
@@ -71,6 +72,12 @@ pub struct GraphNode {
     pub address: u64,
 }
 
+impl GraphNode {
+    fn foldable(&self) -> bool {
+        matches!(self.lines.first(), Some(GraphLine::Instruction { .. }))
+    }
+}
+
 pub struct GraphEdge {
     pub color: egui::Color32,
     pub is_back_edge: bool,
@@ -100,15 +107,15 @@ impl GenericGraph {
     pub fn show(
         &self,
         ui: &mut egui::Ui,
-        zoom: &mut f32,
+        view: &mut GraphView,
         syntax: &crate::theme::SyntaxColors,
         current_addr: u64,
     ) -> Option<u64> {
-        let fit = ui.horizontal(|ui| Self::zoom_controls(ui, zoom)).inner;
+        let action = ui.horizontal(|ui| Self::zoom_controls(ui, view.zoom)).inner;
         ui.separator();
         self.show_with_options(
             ui,
-            zoom,
+            view,
             syntax,
             current_addr,
             &crate::app::GraphOptions {
@@ -116,35 +123,47 @@ impl GenericGraph {
                 show_edge_labels: true,
                 show_minimap: true,
             },
-            fit,
+            action,
         )
         .map(|click| click.address)
     }
 
-    pub fn zoom_controls(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
+    pub(super) fn zoom_controls(ui: &mut egui::Ui, zoom: f32) -> ViewAction {
+        let mut action = ViewAction::None;
         if ui.button("−").on_hover_text("Zoom out").clicked() {
-            *zoom = (*zoom - 0.1).max(0.3);
+            action = ViewAction::Zoom(-0.1);
         }
-        ui.label(format!("{:.0}%", *zoom * 100.0));
+        ui.label(format!("{:.0}%", zoom * 100.0)).on_hover_text(
+            "Drag or scroll to pan. Pinch or hold Ctrl / Cmd and scroll to zoom at the pointer.",
+        );
         if ui.button("+").on_hover_text("Zoom in").clicked() {
-            *zoom = (*zoom + 0.1).min(3.0);
+            action = ViewAction::Zoom(0.1);
         }
-        if ui.button("Reset").clicked() {
-            *zoom = 1.0;
+        if ui
+            .button("Reset")
+            .on_hover_text("Reset pan and zoom")
+            .clicked()
+        {
+            action = ViewAction::Reset;
         }
-        ui.button("Fit")
+        if ui
+            .button("Fit")
             .on_hover_text("Fit graph to viewport")
             .clicked()
+        {
+            action = ViewAction::Fit;
+        }
+        action
     }
 
-    pub fn show_with_options(
+    pub(super) fn show_with_options(
         &self,
         ui: &mut egui::Ui,
-        zoom: &mut f32,
+        view: &mut GraphView,
         syntax: &crate::theme::SyntaxColors,
         current_addr: u64,
         options: &crate::app::GraphOptions,
-        fit: bool,
+        action: ViewAction,
     ) -> Option<GraphClick> {
         let mut selection = None;
 
@@ -154,7 +173,20 @@ impl GenericGraph {
         }
 
         let available_size = ui.available_size();
-        let zoom_val = if fit { 1.0 } else { *zoom };
+        if available_size.x < 1.0 || available_size.y < 1.0 {
+            return None;
+        }
+        let selected_node = self.graph.node_indices().find(|&index| {
+            let node = &self.graph[index];
+            node.address == current_addr || node.lines.iter().any(|line| {
+                matches!(line, GraphLine::Instruction { address, .. } if *address == current_addr)
+            })
+        });
+        if self.reveal_selection
+            && let Some(index) = selected_node
+        {
+            view.collapsed.remove(&self.graph[index].address);
+        }
 
         // --- Layout Calculation ---
         let entry = self
@@ -206,22 +238,26 @@ impl GenericGraph {
         let mut node_sizes: HashMap<NodeIndex, egui::Vec2> = HashMap::new();
         for node_idx in self.graph.node_indices() {
             let node = &self.graph[node_idx];
-            let max_chars = node.title.len().max(
+            let title_width = node.title.len() + if node.foldable() { 3 } else { 0 };
+            let max_chars = title_width.max(
                 node.lines
                     .iter()
                     .map(GraphLine::width_chars)
                     .max()
                     .unwrap_or(0),
             );
-            let content_w = max_chars as f32 * char_width + node_padding;
-            let w = content_w.max(min_node_width) * zoom_val;
-            let h = (node.lines.len() as f32 * 19.0 * zoom_val) + 28.0 * zoom_val;
+            let w = (max_chars as f32 * char_width + node_padding).max(min_node_width);
+            let h = if view.collapsed.contains(&node.address) {
+                24.0
+            } else {
+                node.lines.len() as f32 * 19.0 + 28.0
+            };
             node_sizes.insert(node_idx, egui::vec2(w, h));
         }
 
-        let h_gap = if is_compact { 20.0 } else { 40.0 } * zoom_val;
-        let v_gap = if is_compact { 30.0 } else { 60.0 } * zoom_val;
-        let padding = if is_compact { 15.0 } else { 30.0 } * zoom_val;
+        let h_gap = if is_compact { 20.0 } else { 40.0 };
+        let v_gap = if is_compact { 30.0 } else { 60.0 };
+        let padding = if is_compact { 15.0 } else { 30.0 };
 
         let mut layer_widths = vec![0.0f32; layers.len()];
         let mut layer_heights = vec![0.0f32; layers.len()];
@@ -245,24 +281,7 @@ impl GenericGraph {
                 + v_gap * layers.len().saturating_sub(1) as f32
                 + 2.0 * padding,
         );
-        let factor = if fit {
-            *zoom = ((available_size.x - 4.0) / bounds.x)
-                .min((available_size.y - 4.0) / bounds.y)
-                .clamp(0.3, 3.0);
-            for size in node_sizes.values_mut() {
-                *size *= *zoom;
-            }
-            for dim in layer_widths.iter_mut().chain(layer_heights.iter_mut()) {
-                *dim *= *zoom;
-            }
-            *zoom
-        } else {
-            1.0
-        };
-        let zoom_val = zoom_val * factor;
-        let (padding, h_gap, v_gap) = (padding * factor, h_gap * factor, v_gap * factor);
-        let canvas_width = (layer_widths.iter().copied().fold(0.0f32, f32::max) + padding * 2.0)
-            .max(available_size.x);
+        let canvas_width = bounds.x;
         let mut node_pos: HashMap<NodeIndex, egui::Pos2> = HashMap::new();
         let mut current_y = padding;
 
@@ -276,43 +295,32 @@ impl GenericGraph {
             current_y += layer_heights[i] + v_gap;
         }
 
-        let canvas_height = bounds.y * factor;
-
-        // --- Rendering ---
-        let mut scroll = egui::ScrollArea::both();
-        if fit {
-            scroll = scroll.scroll_offset(egui::Vec2::ZERO);
-        }
-        scroll.show(ui, |ui| {
-            let (canvas_rect, response) = ui.allocate_exact_size(
-                egui::vec2(canvas_width, canvas_height),
-                egui::Sense::hover(),
-            );
-            let origin = canvas_rect.min.to_vec2();
-            let painter = ui.painter_at(canvas_rect);
-
-            // Handle zoom shortcut
-            if response.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if ui.input(|i| i.modifiers.command) && scroll != 0.0 {
-                    *zoom = (*zoom + scroll * 0.002).clamp(0.3, 3.0);
-                }
+        ui.scope(|ui| {
+            let (viewport, response) = ui.allocate_exact_size(available_size, egui::Sense::drag());
+            ui.set_clip_rect(ui.clip_rect().intersect(viewport));
+            view.navigate(&response, bounds, action);
+            let zoom_val = view.zoom;
+            if self.reveal_selection && !matches!(action, ViewAction::Fit)
+                && let Some(index) = selected_node
+            {
+                let node = &self.graph[index];
+                let line = node.lines.iter().position(|line| {
+                    matches!(line, GraphLine::Instruction { address, .. } if *address == current_addr)
+                });
+                let pos = view.canvas(viewport, bounds).min + node_pos[&index].to_vec2() * zoom_val;
+                let row = egui::Rect::from_min_size(
+                    pos + egui::vec2(0.0, line.map_or(0.0, |i| 20.0 + 19.0 * i as f32)) * zoom_val,
+                    egui::vec2(node_sizes[&index].x, 19.0) * zoom_val,
+                );
+                view.reveal(viewport, row);
             }
-
+            let canvas_rect = view.canvas(viewport, bounds);
+            let painter = ui.painter_at(viewport);
             let mut node_rects = HashMap::new();
-            let mut selected_node = None;
             for node_idx in self.graph.node_indices() {
-                let pos = node_pos[&node_idx] + origin;
-                let size = node_sizes[&node_idx];
-                let rect = egui::Rect::from_min_size(pos, size);
-                node_rects.insert(node_idx, rect);
-
-                let node_data = &self.graph[node_idx];
-                if node_data.address == current_addr
-                    || node_data.lines.iter().any(|line| matches!(line, GraphLine::Instruction { address, .. } if *address == current_addr))
-                {
-                    selected_node = Some(node_idx);
-                }
+                let pos = canvas_rect.min + node_pos[&node_idx].to_vec2() * zoom_val;
+                let size = node_sizes[&node_idx] * zoom_val;
+                node_rects.insert(node_idx, egui::Rect::from_min_size(pos, size));
             }
 
             let mouse_pos = ui
@@ -567,35 +575,61 @@ impl GenericGraph {
                     egui::Stroke::new(1.0 * zoom_val, syntax.block_border)
                 };
 
+                if !viewport.intersects(rect) {
+                    continue;
+                }
                 painter.rect_filled(rect, 4.0, bg_color);
                 painter.rect_stroke(rect, 4.0, border, egui::StrokeKind::Outside);
 
-                let node_resp = ui
-                    .interact(rect, ui.scope_id().with(node_idx), egui::Sense::click())
+                let node_resp = ui.interact(rect, ui.scope_id().with(node_idx), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if node_resp.clicked() {
-                    selection = Some(GraphClick {
-                        address: node.address,
-                        follow: false,
-                    });
+                let folded = view.collapsed.contains(&node.address);
+                let title_x = if node.foldable() { 22.0 } else { 4.0 };
+                let fold_click = node.foldable() && fold_handle(&node_resp, &painter, syntax, folded, zoom_val);
+                if fold_click {
+                    if folded {
+                        view.collapsed.remove(&node.address);
+                    } else {
+                        view.collapsed.insert(node.address);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if node_resp.clicked() && !fold_click {
+                    selection = Some(GraphClick { address: node.address, follow: false });
                 }
 
                 painter.text(
-                    rect.min + egui::vec2(4.0 * zoom_val, 4.0 * zoom_val),
+                    rect.min + egui::vec2(title_x, 4.0) * zoom_val,
                     egui::Align2::LEFT_TOP,
                     &node.title,
                     egui::FontId::monospace(12.0 * zoom_val),
                     syntax.link,
                 );
+                if folded {
+                    let count = match node.lines.len() { 1 => "1 line".to_owned(), n => format!("{n} lines") };
+                    if rect.width() > (node.title.len() + count.len() + 6) as f32 * char_width * zoom_val {
+                        painter.text(
+                            rect.right_center() - egui::vec2(8.0 * zoom_val, 0.0),
+                            egui::Align2::RIGHT_CENTER,
+                            count,
+                            egui::FontId::monospace(11.0 * zoom_val),
+                            syntax.text_dim,
+                        );
+                    }
+                    continue;
+                }
 
                 for (i, line) in node.lines.iter().enumerate() {
                     let row = egui::Rect::from_min_size(
                         rect.min + egui::vec2(2.0, 20.0 + i as f32 * 19.0) * zoom_val,
                         egui::vec2(rect.width() - 4.0 * zoom_val, 19.0 * zoom_val),
                     );
+                    if !painter.clip_rect().intersects(row) {
+                        continue;
+                    }
                     if let GraphLine::Instruction { address, .. } = *line {
                         let hovered = node_resp.hover_pos().is_some_and(|p| row.contains(p));
-                        if node_resp.clicked()
+                        if node_resp.clicked() && !fold_click
                             && node_resp
                                 .interact_pointer_pos()
                                 .is_some_and(|p| row.contains(p))
@@ -607,16 +641,6 @@ impl GenericGraph {
                             });
                         }
                         if address == current_addr {
-                            if self.reveal_selection && !fit {
-                                // Keep the address visible even in a very wide block.
-                                let clip = ui.clip_rect();
-                                let mut target = row;
-                                target.max.x =
-                                    target.right().min(target.left() + clip.width() * 0.9);
-                                if !clip.contains_rect(target) {
-                                    ui.scroll_to_rect(target, Some(egui::Align::Center));
-                                }
-                            }
                             painter.rect_filled(row, 2.0, syntax.selection_bg);
                             painter.vline(
                                 row.left() + zoom_val,
@@ -627,62 +651,31 @@ impl GenericGraph {
                             painter.rect_filled(row, 2.0, syntax.selection_bg.gamma_multiply(0.55));
                         }
                     }
-                    if !painter.clip_rect().intersects(row) {
-                        continue;
-                    }
                     let job = line.job(egui::FontId::monospace(13.0 * zoom_val), syntax, current_addr, is_dimmed);
                     painter.galley(row.min + egui::vec2(4.0, 2.0) * zoom_val, painter.layout_job(job), syntax.text);
                 }
             }
 
-            // --- Minimap overlay ---
             if options.show_minimap
-                && let Some(minimap_rect) = minimap_position(
-                    canvas_rect.intersect(ui.clip_rect()),
-                    node_rects.values().copied(),
-                )
+                && let Some(map) = view.minimap(ui, viewport, canvas_rect, node_rects.values().copied())
             {
-                let minimap_origin = minimap_rect.min;
-                let minimap_w = minimap_rect.width();
-                let minimap_h = minimap_rect.height();
-
-                // Semi-transparent background
-                painter.rect_filled(
-                    minimap_rect,
-                    4.0,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                );
-                painter.rect_stroke(
-                    minimap_rect,
-                    4.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 80, 80)),
-                    egui::StrokeKind::Outside,
-                );
-
-                if canvas_width > 0.0 && canvas_height > 0.0 {
-                    let scale_x = minimap_w / canvas_width;
-                    let scale_y = minimap_h / canvas_height;
-                    let scale = scale_x.min(scale_y);
-
-                    // Draw scaled-down node rectangles
-                    for node_idx in self.graph.node_indices() {
-                        let pos = node_pos[&node_idx];
-                        let size = node_sizes[&node_idx];
-                        let mini_rect = egui::Rect::from_min_size(
-                            egui::pos2(
-                                minimap_origin.x + pos.x * scale,
-                                minimap_origin.y + pos.y * scale,
-                            ),
-                            egui::vec2((size.x * scale).max(2.0), (size.y * scale).max(1.0)),
-                        );
-                        let color = if Some(node_idx) == selected_node {
-                            syntax.link
-                        } else {
-                            egui::Color32::from_rgb(100, 100, 100)
-                        };
-                        painter.rect_filled(mini_rect, 0.0, color);
-                    }
+                painter.rect_filled(map.rect, 5.0, ui.visuals().extreme_bg_color);
+                painter.rect_stroke(map.rect, 5.0, egui::Stroke::new(1.0, syntax.block_border), egui::StrokeKind::Inside);
+                let mini = painter.with_clip_rect(map.rect.shrink(2.0));
+                for edge in self.graph.edge_references() {
+                    mini.line_segment([
+                        map.to_map(node_rects[&edge.source()].center_bottom()),
+                        map.to_map(node_rects[&edge.target()].center_top()),
+                    ], egui::Stroke::new(1.0, edge.weight().color));
                 }
+                for (&index, &rect) in &node_rects {
+                    let block = map.project(rect);
+                    let color = if Some(index) == selected_node { syntax.link } else { syntax.text_dim };
+                    mini.rect_filled(egui::Rect::from_center_size(block.center(), block.size().max(egui::Vec2::splat(2.0))), 1.0, color);
+                }
+                let visible = map.project(viewport).intersect(map.content);
+                mini.rect_filled(visible, 2.0, syntax.link.gamma_multiply(0.12));
+                mini.rect_stroke(visible, 2.0, egui::Stroke::new(1.25, syntax.link), egui::StrokeKind::Inside);
             }
         });
 
@@ -690,36 +683,34 @@ impl GenericGraph {
     }
 }
 
-/// Prefer the top right, but never paint the minimap over a basic block.
-fn minimap_position(
-    viewport: egui::Rect,
-    nodes: impl Iterator<Item = egui::Rect> + Clone,
-) -> Option<egui::Rect> {
-    let area = viewport.shrink(8.0);
-    let size = egui::vec2(120.0, 80.0);
-    [
-        egui::Align2::RIGHT_TOP,
-        egui::Align2::RIGHT_BOTTOM,
-        egui::Align2::LEFT_TOP,
-        egui::Align2::LEFT_BOTTOM,
-    ]
-    .into_iter()
-    .map(|anchor| anchor.align_size_within_rect(size, area))
-    .find(|rect| {
-        area.contains_rect(*rect) && !nodes.clone().any(|node| node.intersects(rect.expand(4.0)))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn minimap_moves_or_yields_to_code() {
-        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 250.0));
-        let code = egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(360.0, 90.0));
-        let map = minimap_position(area, [code].into_iter()).unwrap();
-        assert!(area.contains_rect(map) && !map.intersects(code));
-        assert_eq!(minimap_position(area, [area].into_iter()), None);
+/// Keep the fold target in the header, separate from instruction hit testing.
+fn fold_handle(
+    response: &egui::Response,
+    painter: &egui::Painter,
+    syntax: &crate::theme::SyntaxColors,
+    folded: bool,
+    zoom: f32,
+) -> bool {
+    let size = 20.0 * zoom;
+    let handle = egui::Rect::from_min_size(response.rect.min, egui::Vec2::splat(size));
+    if response.hover_pos().is_some_and(|p| handle.contains(p)) {
+        painter.rect_filled(handle, 3.0, syntax.selection_bg);
+        response.clone().on_hover_text(if folded {
+            "Expand block"
+        } else {
+            "Collapse block"
+        });
     }
+    let dir = if folded { egui::Vec2::X } else { egui::Vec2::Y };
+    let r = size * 0.19;
+    let tip = handle.center() + dir * (r * 0.5);
+    let base = tip - dir * r;
+    painter.add(egui::Shape::line(
+        vec![base + dir.rot90() * r, tip, base - dir.rot90() * r],
+        egui::Stroke::new((1.6 * zoom).max(1.0), syntax.link),
+    ));
+    response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| handle.contains(p))
 }

@@ -15,6 +15,8 @@ impl SleuthreApp {
             }
         };
 
+        self.graph_view
+            .set_root(self.cfg_target.unwrap_or(self.current_address));
         let cursor = self.cursor();
         let mut reveal = self.revealed_graph != Some(cursor);
         self.revealed_graph = Some(cursor);
@@ -23,9 +25,9 @@ impl SleuthreApp {
             .node_weights()
             .any(|block| block.instructions.contains(&cursor));
         let layout = self.graph_options.layout_mode;
-        let fit = ui
+        let action = ui
             .horizontal_wrapped(|ui| {
-                let compact = ui.available_width() < 610.0;
+                let compact = ui.available_width() < 720.0;
                 if compact {
                     ui.menu_button("Layout", |ui| graph_controls(ui, &mut self.graph_options));
                 } else {
@@ -34,7 +36,7 @@ impl SleuthreApp {
                 if ui.available_size_before_wrap().x < 200.0 {
                     ui.end_row();
                 }
-                let fit = GenericGraph::zoom_controls(ui, &mut self.graph_zoom);
+                let action = GenericGraph::zoom_controls(ui, self.graph_view.zoom);
                 if in_graph {
                     if ui
                         .button("Locate")
@@ -48,7 +50,11 @@ impl SleuthreApp {
                         "{cursor:08X} is outside the current control-flow graph."
                     ));
                 }
-                fit
+                if !self.graph_view.collapsed.is_empty() && ui.button("Expand all").clicked() {
+                    self.graph_view.collapsed.clear();
+                    reveal = true;
+                }
+                action
             })
             .inner;
         ui.separator();
@@ -115,11 +121,11 @@ impl SleuthreApp {
 
         if let Some(click) = gg.show_with_options(
             ui,
-            &mut self.graph_zoom,
+            &mut self.graph_view,
             &self.syntax,
             cursor,
             &self.graph_options,
-            fit,
+            action,
         ) {
             if click.follow
                 && let Some(to) = super::preview::target(project, click.address)

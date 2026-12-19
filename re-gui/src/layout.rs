@@ -51,7 +51,10 @@ impl TabViewer for SleuthreTabViewer<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         // These views manage their own scroll offsets to reveal the selection.
-        [!matches!(tab, Tab::Disassembly | Tab::Decompiler | Tab::Graph); 2]
+        [!matches!(
+            tab,
+            Tab::Disassembly | Tab::Decompiler | Tab::Graph | Tab::CallGraph
+        ); 2]
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {

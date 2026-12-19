@@ -72,7 +72,8 @@ pub(crate) struct SleuthreApp {
     pub(crate) xref_filter: String,
 
     // Graph view state
-    pub(crate) graph_zoom: f32,
+    pub(crate) graph_view: crate::views::graph_navigation::GraphView,
+    pub(crate) call_graph_view: crate::views::graph_navigation::GraphView,
     pub(crate) graph_options: GraphOptions,
 
     // Theme
@@ -630,7 +631,8 @@ impl Default for SleuthreApp {
             structure_filter: String::new(),
             call_graph_filter: String::new(),
             xref_filter: String::new(),
-            graph_zoom: 1.0,
+            graph_view: Default::default(),
+            call_graph_view: Default::default(),
             graph_options: GraphOptions {
                 layout_mode: GraphLayoutMode::Hierarchical,
                 show_edge_labels: true,
@@ -1184,6 +1186,8 @@ impl SleuthreApp {
         self.debugger_unwinder = None;
         self.deferred_tab = None;
         self.compare_requested = None;
+        self.graph_view = Default::default();
+        self.call_graph_view = Default::default();
         self.focus_or_open_tab(Tab::Disassembly);
         self.merge_dialog = None;
         self.raw_dialog = None;
@@ -2035,13 +2039,120 @@ mod tests {
         }
     }
 
+    fn graph_text(frame: &egui::FullOutput, prefix: &str) -> Option<egui::Pos2> {
+        frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => Some(t.pos),
+            _ => None,
+        })
+    }
+
+    fn drag_graph(app: &mut SleuthreApp, ctx: &egui::Context, start: egui::Pos2, end: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            app,
+            ctx,
+            1280.0,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        draw(app, ctx, 1280.0, vec![egui::Event::PointerMoved(end)]);
+        draw(app, ctx, 1280.0, vec![button(end, false)]);
+    }
+
+    #[test]
+    fn graph_drag_and_zoom_preserve_pointer_anchor_and_selection() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Graph);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1280.0, vec![]);
+        let row = |frame: &egui::FullOutput| graph_text(frame, "14000100B  call").unwrap();
+        let start = row(&frame);
+        let delta = egui::vec2(65.0, 43.0);
+        let blank = start - egui::vec2(60.0, 0.0);
+        drag_graph(&mut app, &ctx, blank, blank + delta);
+        let moved = row(&draw(&mut app, &ctx, 1280.0, vec![]));
+        assert!(
+            moved.distance(start + delta) < 1.0,
+            "{start:?} -> {moved:?}"
+        );
+        let pointer = moved + egui::vec2(26.0, 6.0);
+        let zoomed = draw(
+            &mut app,
+            &ctx,
+            1280.0,
+            vec![egui::Event::PointerMoved(pointer), egui::Event::Zoom(1.5)],
+        );
+        assert!((app.graph_view.zoom - 1.5).abs() < 0.001);
+        assert!(row(&zoomed).distance(pointer + (moved - pointer) * 1.5) < 1.5);
+        assert_eq!(app.cursor(), 0x140001000);
+        assert_eq!(app.call_graph_view.zoom, 1.0);
+    }
+
+    #[test]
+    fn graph_minimap_click_and_drag_move_the_canvas_only() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Graph);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1280.0, vec![]);
+        let map = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::vec2(136.0, 92.0) => Some(r.rect),
+                _ => None,
+            })
+            .expect("overview in free corner");
+        let row = |frame: &egui::FullOutput| graph_text(frame, "Block 0x140001000").unwrap();
+        click_at(&mut app, &ctx, 1280.0, map.center() - egui::vec2(0.0, 22.0));
+        let centered = row(&draw(&mut app, &ctx, 1280.0, vec![]));
+        assert!(centered.y > row(&frame).y + 60.0);
+        drag_graph(
+            &mut app,
+            &ctx,
+            map.center(),
+            map.center() + egui::vec2(0.0, 23.0),
+        );
+        let after = row(&draw(&mut app, &ctx, 1280.0, vec![]));
+        assert!(after.y < centered.y - 100.0);
+        assert_eq!(app.cursor(), 0x140001000);
+    }
+
+    #[test]
+    fn graph_fold_keeps_selection_and_reopens_on_external_selection() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Graph);
+        app.select_instruction(0x14000100b);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1280.0, vec![]);
+        let title = graph_text(&frame, "Block 0x140001000").unwrap();
+        let handle = title + egui::vec2(-12.0, 6.0);
+        click_at(&mut app, &ctx, 1280.0, handle);
+        let folded = draw(&mut app, &ctx, 1280.0, vec![]);
+        assert!(graph_text(&folded, "14000100B  call").is_none());
+        assert!(graph_text(&folded, "Expand all").is_some());
+        assert_eq!(app.cursor(), 0x14000100b);
+        let next = |frame: &egui::FullOutput| graph_text(frame, "Block 0x140001011").unwrap().y;
+        assert!(next(&folded) < next(&frame) - 40.0);
+        app.select_instruction(0x140001004);
+        let reopened = draw(&mut app, &ctx, 1280.0, vec![]);
+        assert!(graph_text(&reopened, "140001004  lea").is_some());
+        assert_eq!(next(&reopened), next(&frame));
+    }
+
     #[test]
     fn graph_row_selects_exact_instruction_then_follows_reference() {
         let mut app = fixture();
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let width = 1280.0;
-        app.graph_zoom = 0.9;
+        app.graph_view.zoom = 0.9;
         app.compare_requested = Some(CodeComparison::WithGraph);
         draw(&mut app, &ctx, width, vec![]);
         let frame = draw(&mut app, &ctx, width, vec![]);

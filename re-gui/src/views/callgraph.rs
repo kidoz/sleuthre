@@ -161,7 +161,8 @@ impl SleuthreApp {
             });
             ui.separator();
 
-            if let Some(addr) = gg.show(ui, &mut self.graph_zoom, &self.syntax, center_addr) {
+            self.call_graph_view.set_root(center_addr);
+            if let Some(addr) = gg.show(ui, &mut self.call_graph_view, &self.syntax, center_addr) {
                 jump_request = Some(addr);
             }
         });
