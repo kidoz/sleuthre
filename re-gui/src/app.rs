@@ -24,6 +24,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) current_cfg: Option<ControlFlowGraph>,
     pub(crate) output: String,
     pub(crate) function_filter: String,
+    pub(crate) revealed_function: Option<u64>,
     pub(crate) string_filter: String,
     pub(crate) active_tab: Tab,
     pub(crate) dock_state: egui_dock::DockState<Tab>,
@@ -579,6 +580,7 @@ impl Default for SleuthreApp {
             )
             .to_owned(),
             function_filter: String::new(),
+            revealed_function: None,
             string_filter: String::new(),
             active_tab: Tab::Disassembly,
             dock_state: egui_dock::DockState::new(vec![Tab::Disassembly]),
@@ -1773,6 +1775,35 @@ mod tests {
         reference.to_address = u64::MAX;
         project.xrefs.add_xref(reference);
         assert_eq!(preview::target(project, reference.from_address), None);
+    }
+
+    #[test]
+    fn jumping_reveals_offscreen_function_without_changing_filters() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let project = app.project.as_mut().unwrap();
+        let template = project.functions.functions.values().next().unwrap().clone();
+        for index in 1..=90 {
+            let mut f = template.clone();
+            f.name = format!("worker_{index}");
+            f.start_address += index;
+            f.end_address = Some(f.start_address + 1);
+            project.functions.add_function(f);
+        }
+        app.function_filter = "worker".to_owned();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        app.jump_to(template.start_address + 84);
+        let mut visible = false;
+        for _ in 0..35 {
+            let frame = draw(&mut app, &ctx, 800.0, vec![]);
+            visible = frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "worker_84" && s.clip_rect.contains(t.visual_bounding_rect().center())));
+            if visible {
+                break;
+            }
+        }
+        assert!(visible);
+        assert_eq!(app.function_filter, "worker");
     }
 
     #[test]

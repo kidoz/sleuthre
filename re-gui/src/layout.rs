@@ -1854,8 +1854,6 @@ impl SleuthreApp {
                     }
                     NavBandLayer::Functions => {
                         // Paint function ranges
-                        let import_addrs: std::collections::HashSet<u64> =
-                            project.imports.iter().map(|imp| imp.address).collect();
                         for func in project.functions.functions.values() {
                             let func_size = func
                                 .end_address
@@ -1865,7 +1863,8 @@ impl SleuthreApp {
                             let size_ratio = (func_size as f32 / total_size).max(0.002);
                             let x = rect.min.x + (rect.width() * start_ratio);
                             let w = (rect.width() * size_ratio).max(1.0);
-                            let color = if import_addrs.contains(&func.start_address) {
+                            let color = if self.imports_by_address.contains_key(&func.start_address)
+                            {
                                 self.syntax.nav_band_func_lib
                             } else {
                                 self.syntax.nav_band_func_user
@@ -2326,14 +2325,40 @@ impl SleuthreApp {
             .resizable(true)
             .default_size(350.0)
             .min_size(250.0)
+            .max_size((ui.available_width() - 440.0).max(250.0))
             .show(ui, |ui| {
-                ui.heading("Functions");
-
-                // Filter row
                 ui.horizontal(|ui| {
-                    ui.label("Filter:");
+                    ui.strong("Functions");
+                    if let Some(project) = &self.project {
+                        ui.label(
+                            egui::RichText::new(project.functions.functions.len().to_string())
+                                .color(self.syntax.text_dim),
+                        );
+                    }
+                    if !self.function_filter.is_empty()
+                        || self.func_type_filter != FunctionTypeFilter::All
+                        || self.func_tag_filter.is_some()
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.link("Clear filters").clicked() {
+                                self.function_filter.clear();
+                                self.func_type_filter = FunctionTypeFilter::All;
+                                self.func_tag_filter = None;
+                            }
+                        });
+                    }
+                });
+                let all_tags = self
+                    .project
+                    .as_ref()
+                    .map(|p| p.all_tags())
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    let reserve = if all_tags.is_empty() { 70.0 } else { 142.0 };
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.function_filter).desired_width(120.0),
+                        egui::TextEdit::singleline(&mut self.function_filter)
+                            .hint_text("Filter functions…")
+                            .desired_width((ui.available_width() - reserve).max(80.0)),
                     );
                     egui::ComboBox::from_id_salt("func_type_filter")
                         .selected_text(match self.func_type_filter {
@@ -2359,12 +2384,6 @@ impl SleuthreApp {
                                 "Library",
                             );
                         });
-                    // Tag filter
-                    let all_tags = self
-                        .project
-                        .as_ref()
-                        .map(|p| p.all_tags())
-                        .unwrap_or_default();
                     if !all_tags.is_empty() {
                         let tag_label = self.func_tag_filter.as_deref().unwrap_or("Tag");
                         egui::ComboBox::from_id_salt("func_tag_filter")
@@ -2479,8 +2498,6 @@ impl SleuthreApp {
 
                     if needs_rebuild {
                         let filter_lower = self.function_filter.to_lowercase();
-                        let import_addrs: std::collections::HashSet<u64> =
-                            project.imports.iter().map(|imp| imp.address).collect();
 
                         let mut funcs: Vec<_> = project
                             .functions
@@ -2495,10 +2512,10 @@ impl SleuthreApp {
                                 let type_ok = match self.func_type_filter {
                                     FunctionTypeFilter::All => true,
                                     FunctionTypeFilter::Library => {
-                                        import_addrs.contains(&func.start_address)
+                                        self.imports_by_address.contains_key(&func.start_address)
                                     }
                                     FunctionTypeFilter::User => {
-                                        !import_addrs.contains(&func.start_address)
+                                        !self.imports_by_address.contains_key(&func.start_address)
                                     }
                                 };
                                 if !type_ok {
@@ -2553,24 +2570,45 @@ impl SleuthreApp {
                         self.cached_func_list_dirty = false;
                     }
 
-                    let import_addrs: std::collections::HashSet<u64> =
-                        project.imports.iter().map(|imp| imp.address).collect();
-
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} / {} functions",
-                            self.cached_func_list.len(),
-                            func_count
-                        ))
-                        .size(12.0)
-                        .color(self.syntax.text_dim),
-                    );
+                    if func_count == 0 {
+                        ui.label("No functions identified.");
+                    } else if self.cached_func_list.is_empty() {
+                        ui.label("No matching functions.");
+                    } else if self.cached_func_list.len() != func_count {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing {} of {func_count}",
+                                self.cached_func_list.len()
+                            ))
+                            .color(self.syntax.text_dim)
+                            .size(12.0),
+                        );
+                    }
                     let selected_function = self.function_at_cursor();
+                    // Reveal a changed location once, then leave manual scrolling alone.
+                    let reveal = needs_rebuild || selected_function != self.revealed_function;
+                    self.revealed_function = selected_function;
                     let total = self.cached_func_list.len();
                     egui::ScrollArea::vertical()
                         .id_salt("func_scroll")
                         .max_height((ui.available_height() - 74.0).max(60.0))
                         .show_rows(ui, row_height, total, |ui, range| {
+                            if reveal
+                                && let Some(address) = selected_function
+                                && let Some(index) =
+                                    self.cached_func_list.iter().position(|&a| a == address)
+                            {
+                                let step = row_height + ui.spacing().item_spacing.y;
+                                let y = ui.max_rect().top()
+                                    + (index as f32 - range.start as f32) * step;
+                                let rect = egui::Rect::from_min_size(
+                                    egui::pos2(ui.max_rect().left(), y),
+                                    egui::vec2(1.0, row_height),
+                                );
+                                if !ui.clip_rect().y_range().contains(rect.center().y) {
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                }
+                            }
                             for &addr in &self.cached_func_list[range] {
                                 let func = match project.functions.functions.get(&addr) {
                                     Some(f) => f,
@@ -2584,7 +2622,7 @@ impl SleuthreApp {
                                     &self.syntax,
                                     &columns,
                                     row_height,
-                                    (selected, import_addrs.contains(&addr)),
+                                    (selected, self.imports_by_address.contains_key(&addr)),
                                 );
                                 if name_resp.clicked() {
                                     jump = Some(addr);
@@ -2623,7 +2661,7 @@ impl SleuthreApp {
 
                 // Bookmarks section
                 ui.separator();
-                ui.heading("Bookmarks");
+                ui.strong("Bookmarks");
                 let mut bookmark_jump = None;
                 if let Some(project) = &self.project {
                     if project.bookmarks.is_empty() {
