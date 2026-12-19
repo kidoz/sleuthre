@@ -82,7 +82,6 @@ impl SleuthreApp {
                                     u,
                                     GraphEdge {
                                         color: self.syntax.text,
-                                        is_back_edge: false,
                                         label: None,
                                     },
                                 );
@@ -104,7 +103,6 @@ impl SleuthreApp {
                                         v,
                                         GraphEdge {
                                             color: self.syntax.text,
-                                            is_back_edge: false,
                                             label: None,
                                         },
                                     );

@@ -12,6 +12,7 @@ mod entropy;
 mod exports;
 pub(crate) mod functions;
 mod graph;
+mod graph_layout;
 pub(crate) mod graph_navigation;
 pub(crate) mod graph_utils;
 mod hex;

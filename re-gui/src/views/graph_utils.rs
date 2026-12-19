@@ -2,7 +2,7 @@ use super::graph_navigation::{GraphView, ViewAction};
 use eframe::egui;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 pub enum GraphLine {
     Text(String),
@@ -84,8 +84,7 @@ impl GraphNode {
 
 pub struct GraphEdge {
     pub color: egui::Color32,
-    pub is_back_edge: bool,
-    pub label: Option<String>,
+    pub label: Option<&'static str>,
 }
 
 pub struct GraphClick {
@@ -137,7 +136,12 @@ impl GenericGraph {
         if ui.button("−").on_hover_text("Zoom out").clicked() {
             action = ViewAction::Zoom(-0.1);
         }
-        ui.label(format!("{:.0}%", zoom * 100.0)).on_hover_text(
+        let percent = if zoom < 0.01 {
+            "<1%".into()
+        } else {
+            format!("{:.0}%", zoom * 100.0)
+        };
+        ui.add_sized([40.0, 18.0], egui::Label::new(percent)).on_hover_text(
             "Drag or scroll to pan. Pinch or hold Ctrl / Cmd and scroll to zoom at the pointer.",
         );
         if ui.button("+").on_hover_text("Zoom in").clicked() {
@@ -152,7 +156,9 @@ impl GenericGraph {
         }
         if ui
             .button("Fit")
-            .on_hover_text("Fit graph to viewport")
+            .on_hover_text(
+                "Show the entire graph. In the block overview, click a block to read it at 100%.",
+            )
             .clicked()
         {
             action = ViewAction::Fit;
@@ -197,37 +203,8 @@ impl GenericGraph {
             .entry_node
             .unwrap_or_else(|| self.graph.node_indices().next().unwrap());
 
-        let mut layer_of: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut queue = VecDeque::new();
-        layer_of.insert(entry, 0);
-        queue.push_back(entry);
-
-        while let Some(node) = queue.pop_front() {
-            let next_layer = layer_of[&node] + 1;
-            for succ in self.graph.neighbors(node) {
-                if let std::collections::hash_map::Entry::Vacant(e) = layer_of.entry(succ) {
-                    e.insert(next_layer);
-                    queue.push_back(succ);
-                }
-            }
-        }
-
-        // Ensure all nodes have a layer
-        for node_idx in self.graph.node_indices() {
-            layer_of.entry(node_idx).or_insert(0);
-        }
-
-        let max_layer = layer_of.values().copied().max().unwrap_or(0);
-        let mut layers: Vec<Vec<NodeIndex>> = vec![Vec::new(); max_layer + 1];
-        for node_idx in self.graph.node_indices() {
-            let layer = layer_of[&node_idx];
-            layers[layer].push(node_idx);
-        }
-
-        // Sort nodes within layers by address for stability
-        for layer in &mut layers {
-            layer.sort_by_key(|&n| self.graph[n].address);
-        }
+        let layout = super::graph_layout::Layers::new(&self.graph, entry);
+        let layers = &layout.rows;
 
         // --- Compute sizes and positions ---
         let is_compact = options.layout_mode == crate::app::GraphLayoutMode::Compact;
@@ -260,8 +237,8 @@ impl GenericGraph {
         }
 
         let h_gap = if is_compact { 20.0 } else { 40.0 };
-        let v_gap = if is_compact { 30.0 } else { 60.0 };
-        let padding = if is_compact { 15.0 } else { 30.0 };
+        let v_gap = if is_compact { 42.0 } else { 64.0 };
+        let padding = if is_compact { 24.0 } else { 32.0 };
 
         let mut layer_widths = vec![0.0f32; layers.len()];
         let mut layer_heights = vec![0.0f32; layers.len()];
@@ -302,7 +279,14 @@ impl GenericGraph {
         ui.scope(|ui| {
             let (viewport, response) = ui.allocate_exact_size(available_size, egui::Sense::drag());
             ui.set_clip_rect(ui.clip_rect().intersect(viewport));
-            view.navigate(&response, bounds, action);
+            view.navigate(&response, bounds, action, ui.style().animation_time);
+            if view.overview() && self.reveal_selection && !matches!(action, ViewAction::Fit)
+                && let Some(index) = selected_node
+            {
+                let pos = view.canvas(viewport, bounds).min + node_pos[&index].to_vec2() * view.zoom;
+                view.read_block(viewport, egui::Rect::from_min_size(pos, node_sizes[&index] * view.zoom));
+                ui.ctx().request_repaint();
+            }
             let zoom_val = view.zoom;
             if self.reveal_selection && !matches!(action, ViewAction::Fit)
                 && let Some(index) = selected_node
@@ -354,210 +338,61 @@ impl GenericGraph {
                 }
             }
 
-            // Pre-compute per-node outgoing/incoming port positions so edges
-            // don't all depart/arrive at the center.
-            let margin = 20.0 * zoom_val;
-
-            // Collect outgoing edges per source, sorted by target x-position
-            let mut outgoing: HashMap<NodeIndex, Vec<(NodeIndex, petgraph::graph::EdgeIndex)>> =
-                HashMap::new();
-            let mut incoming: HashMap<NodeIndex, Vec<(NodeIndex, petgraph::graph::EdgeIndex)>> =
-                HashMap::new();
-            for edge in self.graph.edge_references() {
-                outgoing
-                    .entry(edge.source())
-                    .or_default()
-                    .push((edge.target(), edge.id()));
-                incoming
-                    .entry(edge.target())
-                    .or_default()
-                    .push((edge.source(), edge.id()));
-            }
-
-            // Sort outgoing by target center-x, incoming by source center-x
-            for targets in outgoing.values_mut() {
-                targets.sort_by(|a, b| {
-                    let ax = node_rects[&a.0].center().x;
-                    let bx = node_rects[&b.0].center().x;
-                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
-                });
-            }
-            for sources in incoming.values_mut() {
-                sources.sort_by(|a, b| {
-                    let ax = node_rects[&a.0].center().x;
-                    let bx = node_rects[&b.0].center().x;
-                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
-                });
-            }
-
-            // Build port-position map: edge_id -> (from_pos, to_pos)
-            let mut port_positions: HashMap<petgraph::graph::EdgeIndex, (egui::Pos2, egui::Pos2)> =
-                HashMap::new();
-
-            // Assign outgoing (bottom) ports
-            let mut out_port_x: HashMap<(NodeIndex, petgraph::graph::EdgeIndex), f32> =
-                HashMap::new();
-            for (&node, targets) in &outgoing {
-                let rect = node_rects[&node];
-                let usable = rect.width() - 2.0 * margin;
-                let count = targets.len();
-                for (i, &(_, edge_id)) in targets.iter().enumerate() {
-                    let x = if count == 1 {
-                        rect.center().x
-                    } else {
-                        rect.min.x + margin + usable * (i as f32) / (count as f32 - 1.0)
-                    };
-                    out_port_x.insert((node, edge_id), x);
-                }
-            }
-
-            // Assign incoming (top) ports
-            let mut in_port_x: HashMap<(NodeIndex, petgraph::graph::EdgeIndex), f32> =
-                HashMap::new();
-            for (&node, sources) in &incoming {
-                let rect = node_rects[&node];
-                let usable = rect.width() - 2.0 * margin;
-                let count = sources.len();
-                for (i, &(_, edge_id)) in sources.iter().enumerate() {
-                    let x = if count == 1 {
-                        rect.center().x
-                    } else {
-                        rect.min.x + margin + usable * (i as f32) / (count as f32 - 1.0)
-                    };
-                    in_port_x.insert((node, edge_id), x);
-                }
-            }
-
-            // Build final port positions
+            let labels_visible = options.show_edge_labels && !view.overview();
+            let ports = layout.ports(&self.graph, &node_rects, canvas_rect, zoom_val);
+            let mut routes = Vec::new();
             for edge in self.graph.edge_references() {
                 let src = edge.source();
                 let tgt = edge.target();
-                let eid = edge.id();
-                let src_rect = node_rects[&src];
-                let tgt_rect = node_rects[&tgt];
-
-                let from_x = out_port_x
-                    .get(&(src, eid))
-                    .copied()
-                    .unwrap_or(src_rect.center().x);
-                let to_x = in_port_x
-                    .get(&(tgt, eid))
-                    .copied()
-                    .unwrap_or(tgt_rect.center().x);
-
-                let from = egui::pos2(from_x, src_rect.max.y);
-                let to = egui::pos2(to_x, tgt_rect.min.y);
-                port_positions.insert(eid, (from, to));
-            }
-
-            // Draw Edges
-            for edge in self.graph.edge_references() {
-                let src = edge.source();
-                let tgt = edge.target();
-                let weight = edge.weight();
-
-                let is_highlighted =
-                    active_node.is_none() || active_node == Some(src) || active_node == Some(tgt);
-                let alpha = if is_highlighted { 255 } else { 40 };
-                let color = egui::Color32::from_rgba_premultiplied(
-                    weight.color.r(),
-                    weight.color.g(),
-                    weight.color.b(),
-                    alpha,
+                let port = ports[edge.id().index()];
+                let level = layout.level[src.index()];
+                let bottom = node_rects[&src].top() + layer_heights[level] * zoom_val;
+                let back = layout.level[tgt.index()] <= level;
+                let color = if back { syntax.edge_back } else { edge.weight().color };
+                let active = active_node == Some(src) || active_node == Some(tgt);
+                let dimmed = active_node.is_some() && !active;
+                let stroke = egui::Stroke::new(
+                    (if active { 2.2 * zoom_val } else { 1.4 * zoom_val }).max(0.9),
+                    if dimmed { color.gamma_multiply(0.5) } else { color },
                 );
+                let start = if port.side.is_none() && labels_visible && edge.weight().label.is_some() {
+                    bottom.max(port.from.y + 21.0 * zoom_val)
+                } else { bottom };
+                let route = EdgeRoute::new(port.from, port.to, start, port.side, zoom_val);
+                route.paint(&painter, stroke, zoom_val);
+                if options.show_minimap {
+                    routes.push((route, color));
+                }
+            }
 
-                let stroke = egui::Stroke::new(1.5 * zoom_val, color);
-                let arrow_size = 6.0 * zoom_val;
-
-                if weight.is_back_edge {
-                    // Route back edge around nodes via the side
-                    let src_rect = node_rects[&src];
-                    let tgt_rect = node_rects[&tgt];
-                    let canvas_cx = canvas_rect.center().x;
-
-                    // Choose side: go right if source is left of center, else left
-                    let go_right = src_rect.center().x < canvas_cx;
-                    let offset = 30.0 * zoom_val;
-
-                    let from = if go_right {
-                        egui::pos2(src_rect.max.x, src_rect.center().y)
-                    } else {
-                        egui::pos2(src_rect.min.x, src_rect.center().y)
-                    };
-                    let to = if go_right {
-                        egui::pos2(tgt_rect.max.x, tgt_rect.center().y)
-                    } else {
-                        egui::pos2(tgt_rect.min.x, tgt_rect.center().y)
-                    };
-
-                    let ctrl_x = if go_right {
-                        src_rect.max.x.max(tgt_rect.max.x) + offset
-                    } else {
-                        src_rect.min.x.min(tgt_rect.min.x) - offset
-                    };
-                    let ctrl1 = egui::pos2(ctrl_x, from.y);
-                    let ctrl2 = egui::pos2(ctrl_x, to.y);
-
-                    let bezier = egui::epaint::CubicBezierShape::from_points_stroke(
-                        [from, ctrl1, ctrl2, to],
-                        false,
-                        egui::Color32::TRANSPARENT,
-                        stroke,
-                    );
-                    painter.add(bezier);
-
-                    // Sideways arrowhead pointing inward
-                    let dir_x = if go_right { -1.0 } else { 1.0 };
-                    painter.line_segment(
-                        [to, to + egui::vec2(dir_x * arrow_size, -arrow_size * 0.5)],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [to, to + egui::vec2(dir_x * arrow_size, arrow_size * 0.5)],
-                        stroke,
-                    );
-                } else {
-                    let (from, to) = port_positions[&edge.id()];
-
-                    let mid_y = (from.y + to.y) / 2.0;
-                    let ctrl1 = egui::pos2(from.x, mid_y);
-                    let ctrl2 = egui::pos2(to.x, mid_y);
-                    let bezier = egui::epaint::CubicBezierShape::from_points_stroke(
-                        [from, ctrl1, ctrl2, to],
-                        false,
-                        egui::Color32::TRANSPARENT,
-                        stroke,
-                    );
-                    painter.add(bezier);
-
-                    // Downward arrowhead
-                    painter.line_segment(
-                        [to, to + egui::vec2(-arrow_size * 0.5, -arrow_size)],
-                        stroke,
-                    );
-                    painter
-                        .line_segment([to, to + egui::vec2(arrow_size * 0.5, -arrow_size)], stroke);
-
-                    // Branch label at midpoint
-                    if options.show_edge_labels
-                        && let Some(ref label) = weight.label
-                    {
-                        let mid = egui::pos2(
-                            (from.x + to.x) / 2.0 + 6.0 * zoom_val,
-                            (from.y + to.y) / 2.0,
-                        );
-                        painter.text(
-                            mid,
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            egui::FontId::monospace(10.0 * zoom_val),
-                            color,
-                        );
+            if labels_visible {
+                for edge in self.graph.edge_references() {
+                    let Some(label) = edge.weight().label else { continue };
+                    let from = ports[edge.id().index()].from;
+                    let center = from + egui::vec2(0.0, 13.0 * zoom_val);
+                    let radius = 8.5 * zoom_val;
+                    if !viewport.expand(radius).contains(center) { continue; }
+                    let target = self.graph[edge.target()].address;
+                    let description = if label == "T" { "Taken" } else { "Fallthrough" };
+                    let hit = ui.interact(
+                        egui::Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius)),
+                        ui.scope_id().with(("branch", edge.id())),
+                        egui::Sense::click(),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand)
+                     .on_hover_text(format!("{description} · Select block {target:08X}"));
+                    hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{description} {target:08X}")));
+                    if hit.clicked() {
+                        selection = Some(GraphClick { address: target, follow: false });
                     }
+                    let color = edge.weight().color;
+                    painter.circle_filled(center, radius, if hit.hovered() { syntax.selection_bg } else { syntax.block_bg });
+                    painter.circle_stroke(center, radius, egui::Stroke::new(1.5 * zoom_val, color));
+                    painter.text(center, egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(12.0 * zoom_val), syntax.text);
                 }
             }
 
             // Draw Nodes
+            let mut read_block = None;
             for node_idx in self.graph.node_indices() {
                 let rect = node_rects[&node_idx];
                 let node = &self.graph[node_idx];
@@ -566,17 +401,16 @@ impl GenericGraph {
                 // Keep the selected row legible while inspecting another path.
                 let is_dimmed =
                     !selected && active_node.is_some() && !highlight_nodes.contains(&node_idx);
-                let bg_color = if is_dimmed {
-                    let c = syntax.block_bg;
-                    egui::Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), 100)
+                let bg_color = if selected && view.overview() {
+                    syntax.link
                 } else {
                     syntax.block_bg
                 };
 
                 let border = if selected || Some(node_idx) == active_node {
-                    egui::Stroke::new(2.0 * zoom_val, syntax.link)
+                    egui::Stroke::new((2.0 * zoom_val).max(1.2), syntax.link)
                 } else {
-                    egui::Stroke::new(1.0 * zoom_val, syntax.block_border)
+                    egui::Stroke::new(zoom_val.max(0.8), syntax.block_border)
                 };
 
                 if !viewport.intersects(rect) {
@@ -587,7 +421,19 @@ impl GenericGraph {
 
                 let node_resp = ui.interact(rect, ui.scope_id().with(node_idx), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if view.overview() {
+                    if node_resp.clicked() {
+                        read_block = Some(rect);
+                    }
+                    node_resp.on_hover_text(format!("{} · Click to zoom to 100%", node.title));
+                    continue;
+                }
                 let folded = view.collapsed.contains(&node.address);
+                if !folded {
+                    let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 20.0 * zoom_val));
+                    let tint = if selected { syntax.link } else { syntax.text_dim };
+                    painter.rect_filled(header, 3.0, tint.gamma_multiply(if selected { 0.15 } else { 0.09 }));
+                }
                 let title_x = if node.foldable() { 22.0 } else { 4.0 };
                 let fold_click = node.foldable() && fold_handle(&node_resp, &painter, syntax, folded, zoom_val);
                 if fold_click {
@@ -661,16 +507,20 @@ impl GenericGraph {
             }
 
             if options.show_minimap
-                && let Some(map) = view.minimap(ui, viewport, canvas_rect, node_rects.values().copied())
+                && let Some(map) = view.minimap(ui, viewport, canvas_rect, node_rects.values().map(|r| {
+                    let mut area = *r;
+                    if labels_visible {
+                        area.max.y += 22.0 * zoom_val;
+                    }
+                    area
+                }))
             {
                 painter.rect_filled(map.rect, 5.0, ui.visuals().extreme_bg_color);
                 painter.rect_stroke(map.rect, 5.0, egui::Stroke::new(1.0, syntax.block_border), egui::StrokeKind::Inside);
                 let mini = painter.with_clip_rect(map.rect.shrink(2.0));
-                for edge in self.graph.edge_references() {
-                    mini.line_segment([
-                        map.to_map(node_rects[&edge.source()].center_bottom()),
-                        map.to_map(node_rects[&edge.target()].center_top()),
-                    ], egui::Stroke::new(1.0, edge.weight().color));
+                for (route, color) in routes {
+                    let path = route.points.iter().map(|&p| map.to_map(p)).collect();
+                    mini.add(egui::Shape::line(path, egui::Stroke::new(1.0, color)));
                 }
                 for (&index, &rect) in &node_rects {
                     let block = map.project(rect);
@@ -679,11 +529,93 @@ impl GenericGraph {
                 }
                 let visible = map.project(viewport).intersect(map.content);
                 mini.rect_filled(visible, 2.0, syntax.link.gamma_multiply(0.12));
+                if let Some(selected) = selected_node {
+                    let center = map.to_map(node_rects[&selected].center());
+                    mini.circle_filled(center, 3.0, syntax.link);
+                    mini.circle_stroke(center, 3.5, egui::Stroke::new(1.0, syntax.block_bg));
+                }
                 mini.rect_stroke(visible, 2.0, egui::Stroke::new(1.25, syntax.link), egui::StrokeKind::Inside);
+            }
+            if let Some(rect) = read_block {
+                view.read_block(viewport, rect);
+                ui.ctx().request_repaint();
             }
         });
 
         selection
+    }
+}
+
+/// The same waypoints drive the canvas and the overview. A side route
+/// always enters from above, including the case of a one-block loop.
+struct EdgeRoute {
+    points: [egui::Pos2; 6],
+    side: bool,
+}
+
+impl EdgeRoute {
+    fn new(from: egui::Pos2, to: egui::Pos2, bottom: f32, side: Option<f32>, zoom: f32) -> Self {
+        let start = egui::pos2(from.x, bottom);
+        let points = if let Some(x) = side {
+            let below = bottom + 26.0 * zoom;
+            let above = to.y - 14.0 * zoom;
+            [
+                from,
+                egui::pos2(from.x, below),
+                egui::pos2(x, below),
+                egui::pos2(x, above),
+                egui::pos2(to.x, above),
+                to,
+            ]
+        } else {
+            let mid = (bottom + to.y) * 0.5;
+            [
+                from,
+                start,
+                egui::pos2(from.x, mid),
+                egui::pos2(to.x, mid),
+                to,
+                to,
+            ]
+        };
+        Self {
+            points,
+            side: side.is_some(),
+        }
+    }
+
+    fn paint(&self, painter: &egui::Painter, stroke: egui::Stroke, zoom: f32) {
+        let [from, a, b, c, d, to] = self.points;
+        if !painter
+            .clip_rect()
+            .intersects(egui::Rect::from_points(&self.points).expand(8.0 * zoom))
+        {
+            return;
+        }
+        if self.side {
+            painter.add(egui::Shape::line(self.points.to_vec(), stroke));
+        } else {
+            if from != a {
+                painter.line_segment([from, a], stroke);
+            }
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [a, b, c, d],
+                false,
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
+        }
+        if zoom >= 0.4 {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    to,
+                    to + egui::vec2(-4.5, -8.0) * zoom,
+                    to + egui::vec2(4.5, -8.0) * zoom,
+                ],
+                stroke.color,
+                egui::Stroke::NONE,
+            ));
+        }
     }
 }
 

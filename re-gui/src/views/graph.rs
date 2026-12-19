@@ -94,25 +94,14 @@ impl SleuthreApp {
             let kind = *edge.weight();
 
             let (color, label) = match kind {
-                EdgeKind::ConditionalTrue => (self.syntax.edge_true, Some("T".to_string())),
-                EdgeKind::ConditionalFalse => (self.syntax.edge_false, Some("F".to_string())),
+                EdgeKind::ConditionalTrue => (self.syntax.edge_true, Some("T")),
+                EdgeKind::ConditionalFalse => (self.syntax.edge_false, Some("F")),
                 EdgeKind::Unconditional => (self.syntax.edge_unconditional, None),
                 EdgeKind::CallFallthrough => (self.syntax.edge_fallthrough, None),
                 EdgeKind::Switch => (self.syntax.edge_unconditional, None),
             };
 
-            let is_back_edge =
-                cfg.graph[edge.target()].start_address <= cfg.graph[edge.source()].start_address;
-
-            gg.graph.add_edge(
-                src,
-                tgt,
-                GraphEdge {
-                    color,
-                    is_back_edge,
-                    label,
-                },
-            );
+            gg.graph.add_edge(src, tgt, GraphEdge { color, label });
         }
 
         gg.entry_node = cfg

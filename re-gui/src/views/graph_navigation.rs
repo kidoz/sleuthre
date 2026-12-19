@@ -19,6 +19,8 @@ pub(crate) struct GraphView {
     pub(super) collapsed: HashSet<u64>,
     root: Option<u64>,
     map_drag: Option<Rect>,
+    map_corner: Option<egui::Align2>,
+    zoom_target: Option<f32>,
 }
 
 impl Default for GraphView {
@@ -29,6 +31,8 @@ impl Default for GraphView {
             collapsed: HashSet::new(),
             root: None,
             map_drag: None,
+            map_corner: None,
+            zoom_target: None,
         }
     }
 }
@@ -37,15 +41,29 @@ impl GraphView {
     pub(super) fn set_root(&mut self, root: u64) {
         if self.root != Some(root) {
             *self = Self {
-                zoom: self.zoom,
+                zoom: if self.overview() { 1.0 } else { self.zoom },
                 root: Some(root),
                 ..Default::default()
             };
         }
     }
 
-    fn zoom_at(&mut self, anchor: Vec2, zoom: f32) {
-        let next = zoom.clamp(0.3, 3.0);
+    pub(super) fn overview(&self) -> bool {
+        self.zoom < 0.4
+    }
+
+    /// Keep a block's header in view even if the expanded block is very tall.
+    pub(super) fn read_block(&mut self, viewport: Rect, block: Rect) {
+        self.zoom_target = None;
+        let anchor = block.center_top() - viewport.center_top();
+        let size = block.size() / self.zoom;
+        self.zoom_at(anchor, 1.0);
+        let x = ((size.x - viewport.width()) * 0.5 + 8.0).max(0.0);
+        let y = ((viewport.height() - size.y) * 0.5).clamp(16.0, 60.0);
+        self.pan += vec2(x, y) - anchor;
+    }
+
+    fn zoom_at(&mut self, anchor: Vec2, next: f32) {
         self.pan = anchor - (anchor - self.pan) * (next / self.zoom);
         self.zoom = next;
     }
@@ -58,29 +76,54 @@ impl GraphView {
         )
     }
 
-    pub(super) fn navigate(&mut self, response: &egui::Response, bounds: Vec2, action: ViewAction) {
+    pub(super) fn navigate(
+        &mut self,
+        response: &egui::Response,
+        bounds: Vec2,
+        action: ViewAction,
+        animation_time: f32,
+    ) {
         let old_zoom = self.zoom;
         let viewport = response.rect;
         let center = viewport.center() - viewport.center_top();
+        let ratio = (viewport.size() - Vec2::splat(4.0)).max(Vec2::splat(1.0)) / bounds;
+        let fit = ratio.x.min(ratio.y).min(3.0);
+        let min_zoom = fit.min(0.3);
         match action {
             ViewAction::Fit => {
-                let ratio = (viewport.size() - Vec2::splat(4.0)) / bounds;
-                self.zoom = ratio.x.min(ratio.y).clamp(0.3, 3.0);
+                self.zoom_target = None;
+                self.zoom = fit;
                 self.pan = vec2(
                     0.0,
                     ((viewport.height() - bounds.y * self.zoom) * 0.5).max(0.0),
                 );
             }
             ViewAction::Reset => {
+                self.zoom_target = None;
                 self.pan = Vec2::ZERO;
                 self.zoom = 1.0;
             }
-            ViewAction::Zoom(delta) => self.zoom_at(center, self.zoom + delta),
+            ViewAction::Zoom(delta) => {
+                let target = self.zoom_target.unwrap_or(self.zoom) + delta;
+                self.zoom_target = Some(target.clamp(min_zoom, 3.0));
+            }
             ViewAction::None => {}
         }
 
         if response.dragged() {
-            self.pan += response.drag_delta();
+            self.zoom_target = None;
+            // The background owns drag while a child owns click. The first
+            // pointer delta can include motion before the button went down.
+            self.pan += if response.drag_started() {
+                response.ctx.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .zip(i.pointer.press_origin())
+                        .map_or(Vec2::ZERO, |(now, origin)| now - origin)
+                })
+            } else {
+                response.drag_delta()
+            };
             response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if response.contains_pointer()
             && let Some(pointer) = response.ctx.pointer_hover_pos()
@@ -94,15 +137,36 @@ impl GraphView {
                 )
             });
             let anchor = pointer - viewport.center_top();
-            if zoom != 1.0 {
-                self.zoom_at(anchor, self.zoom * zoom);
-            } else if modifier && scroll.y != 0.0 {
-                self.zoom_at(anchor, self.zoom * (scroll.y * 0.003).exp());
-            } else {
+            if zoom != 1.0 || (modifier && scroll.y != 0.0) {
+                self.zoom_target = None;
+                let factor = if zoom != 1.0 {
+                    zoom
+                } else {
+                    (scroll.y * 0.003).exp()
+                };
+                self.zoom_at(anchor, (self.zoom * factor).clamp(min_zoom, 3.0));
+            } else if scroll != Vec2::ZERO {
+                self.zoom_target = None;
                 self.pan += scroll;
             }
         }
-        if self.zoom != old_zoom {
+        // Only ease toolbar steps. Direct gestures must track the pointer exactly.
+        if let Some(target) = self.zoom_target {
+            let dt = response.ctx.input(|i| i.stable_dt);
+            let weight = if animation_time > 0.0 {
+                1.0 - (-5.0 * dt / animation_time).exp()
+            } else {
+                1.0
+            };
+            let next = self.zoom + (target - self.zoom) * weight;
+            if (next - target).abs() < 0.001 {
+                self.zoom_at(center, target);
+                self.zoom_target = None;
+            } else {
+                self.zoom_at(center, next);
+            }
+        }
+        if self.zoom != old_zoom || self.zoom_target.is_some() {
             response.ctx.request_repaint();
         }
         // Keep some of the graph within reach even after a large drag.
@@ -132,9 +196,13 @@ impl GraphView {
         nodes: impl Iterator<Item = Rect> + Clone,
     ) -> Option<MapTransform> {
         // Pin the overview during a drag even when the graph moves underneath it.
-        let rect = self
-            .map_drag
-            .or_else(|| minimap_position(viewport, nodes))?;
+        let rect = if let Some(rect) = self.map_drag {
+            rect
+        } else {
+            let (corner, rect) = minimap_position(viewport, nodes, self.map_corner)?;
+            self.map_corner = Some(corner);
+            rect
+        };
         let map = MapTransform::new(rect, canvas);
         let response = ui
             .interact(
@@ -147,6 +215,7 @@ impl GraphView {
         if (response.clicked() || response.dragged())
             && let Some(pos) = response.interact_pointer_pos()
         {
+            self.zoom_target = None;
             self.pan += viewport.center() - map.to_canvas(pos);
             ui.ctx().request_repaint();
         }
@@ -188,24 +257,27 @@ impl MapTransform {
     }
 }
 
-/// Prefer the top right, but never paint the minimap over a basic block.
+/// Retain the last free corner while panning so the map stays under the pointer.
 fn minimap_position(
     viewport: egui::Rect,
     nodes: impl Iterator<Item = egui::Rect> + Clone,
-) -> Option<egui::Rect> {
+    preferred: Option<egui::Align2>,
+) -> Option<(egui::Align2, egui::Rect)> {
     let area = viewport.shrink(8.0);
     let size = egui::vec2(136.0, 92.0);
-    [
-        egui::Align2::RIGHT_TOP,
-        egui::Align2::RIGHT_BOTTOM,
-        egui::Align2::LEFT_TOP,
-        egui::Align2::LEFT_BOTTOM,
-    ]
-    .into_iter()
-    .map(|anchor| anchor.align_size_within_rect(size, area))
-    .find(|rect| {
-        area.contains_rect(*rect) && !nodes.clone().any(|node| node.intersects(rect.expand(4.0)))
-    })
+    preferred
+        .into_iter()
+        .chain([
+            egui::Align2::RIGHT_TOP,
+            egui::Align2::RIGHT_BOTTOM,
+            egui::Align2::LEFT_TOP,
+            egui::Align2::LEFT_BOTTOM,
+        ])
+        .map(|anchor| (anchor, anchor.align_size_within_rect(size, area)))
+        .find(|(_, rect)| {
+            area.contains_rect(*rect)
+                && !nodes.clone().any(|node| node.intersects(rect.expand(4.0)))
+        })
 }
 
 #[cfg(test)]
@@ -231,7 +303,7 @@ mod tests {
                     ui.scope_id().with("test_graph"),
                     egui::Sense::drag(),
                 );
-                view.navigate(&response, bounds, action);
+                view.navigate(&response, bounds, action, 0.0);
             })
             .textures_delta
             .clear();
@@ -261,11 +333,67 @@ mod tests {
     }
 
     #[test]
+    fn large_graph_fits_and_reading_a_block_keeps_its_header_visible() {
+        let ctx = egui::Context::default();
+        let mut view = GraphView::default();
+        let viewport = Rect::from_min_size(egui::pos2(30.0, 70.0), vec2(400.0, 300.0));
+        let bounds = vec2(2000.0, 8000.0);
+        ctx.run_ui(Default::default(), |ui| {
+            let response = ui.interact(viewport, ui.scope_id().with("graph"), egui::Sense::drag());
+            view.navigate(&response, bounds, ViewAction::Fit, 0.0);
+        })
+        .textures_delta
+        .clear();
+        let canvas = view.canvas(viewport, bounds);
+        assert!(view.overview() && viewport.contains_rect(canvas));
+        let block = Rect::from_min_size(egui::pos2(200.0, 7210.0), vec2(750.0, 350.0));
+        view.read_block(
+            viewport,
+            Rect::from_min_size(
+                canvas.min + block.min.to_vec2() * view.zoom,
+                block.size() * view.zoom,
+            ),
+        );
+        assert_eq!(view.zoom, 1.0);
+        let header = view.canvas(viewport, bounds).min + block.min.to_vec2();
+        assert!(viewport.contains(header));
+    }
+
+    #[test]
+    fn toolbar_zoom_accumulates_and_reset_cancels_the_animation() {
+        let ctx = egui::Context::default();
+        let mut view = GraphView::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let mut frame = |action, duration| {
+            ctx.run_ui(Default::default(), |ui| {
+                let response =
+                    ui.interact(viewport, ui.scope_id().with("graph"), egui::Sense::drag());
+                view.navigate(&response, vec2(600.0, 800.0), action, duration);
+            })
+            .textures_delta
+            .clear();
+            view.zoom
+        };
+        let first = frame(ViewAction::Zoom(0.1), 0.5);
+        assert!(first > 1.0 && first < 1.1);
+        assert!((frame(ViewAction::Zoom(0.1), 0.0) - 1.2).abs() < 0.001);
+        frame(ViewAction::Zoom(-0.1), 0.5);
+        frame(ViewAction::Reset, 0.5);
+        assert_eq!(frame(ViewAction::None, 0.5), 1.0);
+    }
+
+    #[test]
     fn minimap_moves_or_yields_to_code() {
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 250.0));
         let code = egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(360.0, 90.0));
-        let map = minimap_position(area, [code].into_iter()).unwrap();
+        let (corner, map) = minimap_position(area, [code].into_iter(), None).unwrap();
+        assert_eq!(
+            minimap_position(area, std::iter::empty(), Some(corner))
+                .unwrap()
+                .1,
+            map
+        );
         assert!(area.contains_rect(map) && !map.intersects(code));
-        assert_eq!(minimap_position(area, [area].into_iter()), None);
+        assert_eq!(minimap_position(area, [area].into_iter(), None), None);
     }
 }

@@ -2230,6 +2230,94 @@ mod tests {
     }
 
     #[test]
+    fn graph_fit_overview_opens_a_distant_block_without_selecting_it() {
+        use re_core::analysis::cfg::{BasicBlock, EdgeKind};
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Graph);
+        app.ensure_cfg();
+        let origin = app.cursor();
+        let mut graph = ControlFlowGraph::new();
+        let mut previous = None;
+        for address in origin..origin + 22 {
+            let node = graph.add_block(BasicBlock {
+                start_address: address,
+                end_address: address + 1,
+                instructions: vec![address],
+            });
+            if let Some(parent) = previous {
+                graph.graph.add_edge(parent, node, EdgeKind::Unconditional);
+            }
+            previous = Some(node);
+        }
+        app.current_cfg = Some(graph);
+        click(&mut app, &ctx, "Fit");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.graph_view.zoom < 0.3);
+        assert!(graph_text(&frame, "Block 0x").is_none());
+        let blocks: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == app.syntax.block_bg
+                        && r.rect.height() < 12.0
+                        && s.clip_rect.contains_rect(r.rect) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks.len(), 21); // The entry has the selection color.
+        click_at(&mut app, &ctx, 800.0, blocks[20].center());
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(app.graph_view.zoom, 1.0);
+        assert_eq!(app.cursor(), origin);
+        assert!(graph_text(&frame, "Block 0x140001015").is_some());
+        click(&mut app, &ctx, "Locate");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Block 0x140001000").is_some());
+    }
+
+    #[test]
+    fn graph_branch_labels_select_the_taken_and_fallthrough_blocks() {
+        use re_core::analysis::cfg::EdgeKind;
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let entry = 0x140001000;
+        // A short conditional with a return on each arm.
+        app.project
+            .as_mut()
+            .unwrap()
+            .memory_map
+            .write_data(entry, &[0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc3])
+            .unwrap();
+        app.cfg_target = None;
+        app.focus_or_open_tab(Tab::Graph);
+        app.ensure_cfg();
+        let cfg = app.current_cfg.as_ref().unwrap();
+        assert!(
+            cfg.graph
+                .edge_weights()
+                .any(|kind| *kind == EdgeKind::ConditionalTrue)
+        );
+        click(&mut app, &ctx, "T");
+        assert_eq!(app.cursor(), entry + 5);
+        click(&mut app, &ctx, "F");
+        assert_eq!(app.cursor(), entry + 4);
+        app.graph_options.show_edge_labels = false;
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(
+            !frame
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if matches!(t.galley.text(), "T" | "F")))
+        );
+    }
+
+    #[test]
     fn graph_drag_and_zoom_preserve_pointer_anchor_and_selection() {
         let mut app = fixture();
         let ctx = egui::Context::default();
