@@ -153,6 +153,19 @@ impl AddressIndex {
         syntax: &SyntaxColors,
         address: u64,
     ) {
+        self.show_with_title(ui, project, disasm, syntax, address, None);
+    }
+
+    /// Search can supply an excerpt with the original match emphasized.
+    pub(crate) fn show_with_title(
+        &self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        disasm: Option<&Disassembler>,
+        syntax: &SyntaxColors,
+        address: u64,
+        title: Option<egui::text::LayoutJob>,
+    ) {
         let Some(segment) = project.memory_map.segment_at(address) else {
             ui.weak(format!("{address:08X}  ·  Unmapped address"));
             return;
@@ -171,13 +184,18 @@ impl AddressIndex {
             ui.add(
                 egui::Label::new(format!(
                     "{} + {:#x}  ·  {references} xrefs",
-                    segment.name,
+                    crate::layout::truncate_str(&segment.name, 64).replace(['\n', '\r'], " "),
                     address - segment.start
                 ))
                 .truncate(),
             );
         });
-        if let Some(name) = self.location(project, address) {
+        let custom_title = title.is_some();
+        if let Some(mut label) = title {
+            label.wrap.max_rows = 3;
+            label.wrap.break_anywhere = true;
+            ui.add(egui::Label::new(label).wrap());
+        } else if let Some(name) = self.location(project, address) {
             ui.add(egui::Label::new(egui::RichText::new(name).color(syntax.label)).wrap());
         }
         if let Some(import) = self
@@ -185,10 +203,12 @@ impl AddressIndex {
             .get(&address)
             .and_then(|&i| project.imports.get(i))
         {
-            ui.weak(format!(
-                "Import · {}",
-                crate::layout::truncate_str(&import.library, 80)
-            ));
+            if !custom_title {
+                ui.weak(format!(
+                    "Import · {}",
+                    crate::layout::truncate_str(&import.library, 80)
+                ));
+            }
         } else if let Some(global) = project.types.global_variables.get(&address) {
             ui.weak(format!("Global · {}", global.type_ref.display_name()));
         } else if let Some(Label::String(i)) = self.labels.get(&address)

@@ -203,7 +203,7 @@ impl eframe::App for SleuthreApp {
             } else if self.project.is_some()
                 && ctx.input_mut(|i| i.consume_shortcut(&SEARCH_SHORTCUT))
             {
-                self.search_active = true;
+                self.search.open();
             } else if ctx.input_mut(|i| i.consume_shortcut(&BOOKMARK_SHORTCUT)) {
                 self.open_bookmark();
             }
@@ -610,7 +610,7 @@ impl SleuthreApp {
                         .add_enabled(has_project, egui::Button::new("Search"))
                         .clicked()
                     {
-                        self.search_active = true;
+                        self.search.open();
                     }
                     ui.separator();
                 }
@@ -1011,7 +1011,7 @@ impl SleuthreApp {
                 self.save_project(false);
             }
             CommandAction::Search => {
-                self.search_active = true;
+                self.search.open();
             }
             CommandAction::Reanalyze => {
                 self.reanalyze_active = true;
@@ -1233,7 +1233,7 @@ impl SleuthreApp {
                     )
                     .clicked()
                 {
-                    self.search_active = true;
+                    self.search.open();
                     ui.close();
                 }
             });

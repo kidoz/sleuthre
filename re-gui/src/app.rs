@@ -61,11 +61,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) bookmark_address: Option<u64>,
     pub(crate) bookmark_input: String,
 
-    pub(crate) search_active: bool,
-    pub(crate) search_input: String,
-    pub(crate) search_results: Vec<(u64, String)>,
-    pub(crate) search_performed: bool,
-    pub(crate) search_mode: SearchMode,
+    pub(crate) search: crate::dialogs::search::Search,
 
     pub(crate) structure_filter: String,
     pub(crate) call_graph_filter: String,
@@ -460,13 +456,6 @@ impl std::fmt::Display for Tab {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-pub(crate) enum SearchMode {
-    Address,
-    HexPattern,
-    String,
-}
-
-#[derive(PartialEq, Clone, Copy)]
 pub(crate) enum NavBandLayer {
     Segments,
     Functions,
@@ -604,11 +593,7 @@ impl Default for SleuthreApp {
             goto_input: String::new(),
             bookmark_address: None,
             bookmark_input: String::new(),
-            search_active: false,
-            search_input: String::new(),
-            search_results: Vec::new(),
-            search_performed: false,
-            search_mode: SearchMode::String,
+            search: Default::default(),
             structure_filter: String::new(),
             call_graph_filter: String::new(),
             xref_browser: Default::default(),
@@ -1007,6 +992,7 @@ impl SleuthreApp {
                     self.import_browser = Default::default();
                     self.export_browser = Default::default();
                     self.hex_view = Default::default();
+                    self.search = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
@@ -1158,7 +1144,6 @@ impl SleuthreApp {
         self.class_edit_active = false;
         self.overlay_add_active = false;
         self.reanalyze_active = false;
-        self.search_active = false;
         self.address_index = crate::views::preview::AddressIndex::new(&project);
         self.project = Some(project);
         self.debugger_unwinder = None;
@@ -1181,8 +1166,7 @@ impl SleuthreApp {
         self.import_browser = Default::default();
         self.export_browser = Default::default();
         self.hex_view = Default::default();
-        self.search_results.clear();
-        self.search_performed = false;
+        self.search = Default::default();
         self.reset_navigation_views();
     }
 
@@ -1495,7 +1479,7 @@ impl SleuthreApp {
             || self.approval_queue_open
             || self.goto_active
             || self.bookmark_address.is_some()
-            || self.search_active
+            || self.search.active
             || self.tag_address.is_some()
     }
 
@@ -2082,6 +2066,191 @@ mod tests {
         assert!(graph_text(&moved, "1 byte").is_some());
         assert_eq!(app.cursor(), 0x14000304a);
         assert!(!app.has_edits());
+    }
+
+    #[test]
+    fn project_search_shortcut_previews_groups_and_opens_the_selected_match() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        let mut shortcut = press(egui::Key::F);
+        if let egui::Event::Key { modifiers, .. } = &mut shortcut {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+        draw(&mut app, &ctx, 1100.0, vec![shortcut]);
+        assert!(app.search.active);
+        let found = draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![egui::Event::Text("dEbUg".into())],
+        );
+        assert!(graph_text(&found, "2 matches").is_some());
+        assert!(found.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.sections.iter().any(|part| {
+                part.format.background != egui::Color32::TRANSPARENT
+                    && t.galley.text().contains("OutputDebugStringA")
+            }),
+            _ => false,
+        }));
+        let preview = draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::ArrowDown)]);
+        assert!(graph_text(&preview, "ASCII string").is_some());
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        assert!(!app.search.active);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn project_search_opens_a_byte_range_and_escape_preserves_the_cursor() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.search.open();
+        click(&mut app, &ctx, "Hex pattern");
+        let matches = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("4F ?? 74 70".into())],
+        );
+        assert!(graph_text(&matches, "1 match").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.hex_evidence, Some(0x14000304a..0x14000304e));
+        app.search.open();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.search.active);
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert!(app.hex_selected_addr.is_none());
+    }
+
+    #[test]
+    fn project_search_click_previews_and_xrefs_target_the_result() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.search.open();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("OutputDebug".into())],
+        );
+        click(&mut app, &ctx, "14000304A");
+        assert_eq!(app.cursor(), origin);
+        assert!(app.search.active);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        let button = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Xrefs" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, 800.0, button);
+        assert_eq!(app.xref_address, Some(0x14000304a));
+        assert!(!app.search.active);
+        assert_eq!(app.cursor(), origin);
+    }
+
+    #[test]
+    fn project_search_reveals_offscreen_hits_and_resets_after_a_query_change() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.project.as_mut().unwrap().exports = (0..100)
+            .map(|i| re_core::loader::Export {
+                address: 0x140001000 + i,
+                name: format!("Match_{i:03}"),
+            })
+            .collect();
+        app.search.open();
+        draw(&mut app, &ctx, 650.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            650.0,
+            vec![egui::Event::Text("Match_".into())],
+        );
+        for _ in 0..4 {
+            draw(&mut app, &ctx, 650.0, vec![press(egui::Key::PageDown)]);
+        }
+        let mut scrolled = draw(&mut app, &ctx, 650.0, vec![]);
+        for _ in 0..20 {
+            scrolled = draw(&mut app, &ctx, 650.0, vec![]);
+        }
+        let visible = scrolled
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text().starts_with("Match_")
+                        && s.clip_rect.contains(t.visual_bounding_rect().center()) =>
+                {
+                    Some(t.galley.text())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let current = visible.last().unwrap();
+        assert_ne!(*current, "Match_000");
+        assert!(visible.iter().filter(|name| *name == current).count() >= 2);
+        assert_eq!(app.cursor(), origin);
+        let reset = draw(&mut app, &ctx, 650.0, vec![egui::Event::Text("002".into())]);
+        assert!(graph_text(&reset, "1 match").is_some());
+        draw(&mut app, &ctx, 650.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), 0x140001002);
+    }
+
+    #[test]
+    fn project_search_invalid_address_does_not_navigate() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.search.open();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        let address = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Address" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, 800.0, address);
+        let invalid = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("0xdeadbeef".into())],
+        );
+        assert!(graph_text(&invalid, "This address is outside").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.search.active);
+        assert_eq!(app.cursor(), origin);
+        click(&mut app, &ctx, "Clear");
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("140001004".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), 0x140001004);
+        assert!(!app.search.active);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub(crate) mod merge;
 pub(crate) mod raw_image;
+pub(crate) mod search;
 
 use eframe::egui;
 use re_core::import::symbols::ImportedSymbol;
@@ -7,7 +8,7 @@ use re_core::project::{
     ActionKind, PendingAction, Project, ProposalOrigin, ReviewDecision, UndoCommand,
 };
 
-use crate::app::{SearchMode, SleuthreApp};
+use crate::app::SleuthreApp;
 
 fn show_proposal(
     ui: &mut egui::Ui,
@@ -99,7 +100,7 @@ fn parse_hex_u64(s: &str) -> Option<u64> {
     }
 }
 
-fn parse_hex_pattern(input: &str) -> Result<Vec<Option<u8>>, String> {
+pub(crate) fn parse_hex_pattern(input: &str) -> Result<Vec<Option<u8>>, String> {
     if input.trim().is_empty() {
         return Err("Enter a hex byte or ?? to search.".into());
     }
@@ -874,140 +875,6 @@ impl SleuthreApp {
         if modal.should_close() {
             self.tag_address = None;
         }
-    }
-
-    fn show_search_dialog(&mut self, ctx: &egui::Context) {
-        if !self.search_active {
-            return;
-        }
-        egui::Window::new("Search")
-            .collapsible(false)
-            .default_width(400.0)
-            .show(ctx, |ui| {
-                let previous_mode = self.search_mode;
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.search_mode, SearchMode::String, "String");
-                    ui.selectable_value(
-                        &mut self.search_mode,
-                        SearchMode::HexPattern,
-                        "Hex Pattern",
-                    );
-                    ui.selectable_value(&mut self.search_mode, SearchMode::Address, "Address");
-                });
-                ui.separator();
-                let hint = match self.search_mode {
-                    SearchMode::String => "Search string...",
-                    SearchMode::HexPattern => "e.g. 48 89 e5 ?? ??",
-                    SearchMode::Address => "e.g. 0x401000",
-                };
-                let query = ui
-                    .horizontal(|ui| {
-                        ui.label("Query:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.search_input)
-                                .hint_text(hint)
-                                .desired_width(280.0),
-                        )
-                    })
-                    .inner;
-                if query.changed() || previous_mode != self.search_mode {
-                    self.search_performed = false;
-                    self.search_results.clear();
-                }
-                let pattern = (self.search_mode == SearchMode::HexPattern)
-                    .then(|| parse_hex_pattern(&self.search_input));
-                let valid = !matches!(pattern, Some(Err(_)));
-                if (ui.add_enabled(valid, egui::Button::new("Search")).clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    && valid
-                {
-                    self.search_performed = true;
-                    self.search_results.clear();
-                    if let Some(ref project) = self.project {
-                        match self.search_mode {
-                            SearchMode::String => {
-                                let query = self.search_input.to_lowercase();
-                                for s in &project.strings.strings {
-                                    if s.value.to_lowercase().contains(&query) {
-                                        self.search_results.push((
-                                            s.address,
-                                            format!(
-                                                "[{}] {}",
-                                                s.section_name,
-                                                if s.value.chars().count() > 60 {
-                                                    let truncated: String =
-                                                        s.value.chars().take(60).collect();
-                                                    format!("{}...", truncated)
-                                                } else {
-                                                    s.value.clone()
-                                                }
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                            SearchMode::HexPattern => {
-                                if let Some(Ok(bytes)) = &pattern {
-                                    for addr in project.memory_map.search_bytes(bytes) {
-                                        self.search_results
-                                            .push((addr, format!("Match at {:08X}", addr)));
-                                    }
-                                }
-                            }
-                            SearchMode::Address => {
-                                let cleaned = self
-                                    .search_input
-                                    .trim()
-                                    .trim_start_matches("0x")
-                                    .trim_start_matches("0X");
-                                if let Ok(addr) = u64::from_str_radix(cleaned, 16) {
-                                    self.search_results
-                                        .push((addr, format!("Address {:08X}", addr)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(Err(message)) = pattern {
-                    ui.colored_label(ui.visuals().error_fg_color, message);
-                } else if self.search_performed && self.search_results.is_empty() {
-                    ui.label(if self.project.is_some() {
-                        "No matches found."
-                    } else {
-                        "Open a binary or load a project to search."
-                    });
-                } else if !self.search_results.is_empty() {
-                    ui.separator();
-                    ui.label(format!("{} results:", self.search_results.len()));
-                    let mut jump_to = None;
-                    egui::ScrollArea::vertical()
-                        .max_height(200.0)
-                        .show(ui, |ui| {
-                            for (addr, desc) in &self.search_results {
-                                if ui
-                                    .horizontal(|ui| {
-                                        ui.monospace(
-                                            egui::RichText::new(format!("{:08X}", addr))
-                                                .color(self.syntax.link),
-                                        );
-                                        ui.label(desc);
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .clicked()
-                                {
-                                    jump_to = Some(*addr);
-                                }
-                            }
-                        });
-                    if let Some(addr) = jump_to {
-                        self.jump_to(addr);
-                    }
-                }
-                if ui.button("Close").clicked() {
-                    self.search_active = false;
-                }
-            });
     }
 
     fn show_reanalyze_dialog(&mut self, ctx: &egui::Context) {
