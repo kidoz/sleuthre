@@ -10,7 +10,7 @@ state with instructions.
 
 | Window | Purpose |
 |---|---|
-| **Disassembly** | Address, bytes, mnemonic, operands, and inline comments |
+| **Disassembly** | Instructions, resolved targets, clickable reference counts and editable comments |
 | **Graph** | Control-flow graph with selectable instructions and highlighted back edges |
 | **Pseudocode** | Decompiled C-like output for the selected function |
 | **Hex View** | Hex and ASCII dump of mapped memory |
@@ -49,11 +49,26 @@ Analysis and Entropy.
 It starts hidden and automatically yields space on narrow windows. **View → Compact rows**
 reduces the function row height. Sleuthre remembers both choices and your theme.
 
-On narrow panels, **Disassembly** hides the byte column to keep operands visible.
-Hover over an instruction for its bytes and full text. When the instruction has
-one mapped target, hover to preview the destination or double-click to follow it.
-**Alt+Left** returns to the source instruction. The **Inspector** also links to the
-target. Click the address above the listing to copy it.
+### Reading and annotating disassembly
+
+![An instruction with a string preview, a comment and two outgoing reference records](../screenshots/disassembly-references.png)
+
+Disassembly and Graph use the same colors for registers, numbers and memory size
+qualifiers. Narrow panes hide the byte column. Hover over an instruction for the full
+text and bytes. If it has one mapped destination, the preview can also show the
+symbol, import library, string, comment and nearby code or data. Double-click to
+follow that destination. **Alt+Left** returns to the source instruction.
+
+- Click **in** or **out** beside an instruction, or press **X**, to see incoming and
+  outgoing references at its address. In narrow panes, **X** shows the combined count.
+  Counts include each reference type, so a read of a string can appear twice.
+  Hover over a reference to preview it or click a mapped row to navigate.
+- Press **;** or click the comment beside an instruction to edit it above the listing.
+  **Enter** saves and **Escape** cancels. Clear the text and save to remove a comment.
+  Changes support undo and redo. Compact panes show a semicolon in place of the comment.
+- Click the address above the listing to copy it.
+
+### Browsing data
 
 In **Strings**, click an address or value to open **Hex View**, or click the reference
 count to inspect its cross-references. Click an import or export name to jump to its address.
@@ -212,7 +227,7 @@ while a text field has focus.
 | `G` | Open the command bar in a loaded project |
 | `N` | Rename the selected function |
 | `;` | Comment at the selected address |
-| `X` | Show cross-references to the selected address |
+| `X` | Show incoming and outgoing references at the selected address |
 | `Ctrl+G` / `Cmd+G` | Go to address |
 | `Ctrl+P` / `Cmd+P` | Command palette |
 | `Ctrl+F` / `Cmd+F` | Search |
