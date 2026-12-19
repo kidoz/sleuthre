@@ -18,7 +18,7 @@ state with instructions.
 | **Strings** | Sortable string results, text and encoding filters, previews and incoming references |
 | **Imports** | Imported symbols, libraries and incoming references |
 | **Exports** | Exported symbols, mapped sections and incoming references |
-| **Structures** | User-defined structs and enums, fields, and struct overlays |
+| **Structures** | [Browse type layouts, preview fields and edit definitions](#structures-and-data-types) |
 | **Call Graph** | Callers and callees around the current function |
 | **Cross References** | Incoming and outgoing references for a function or exact address, with source instructions |
 | **Entropy** | Per-region entropy visualization and interpretation |
@@ -222,6 +222,34 @@ with navigation disabled.
 
 The [Imports panel example](../screenshots/symbol-browser.png) includes synthetic entries
 to illustrate library grouping.
+
+### Structures and data types
+
+Open **Windows → Data → Structures**. Filter the type list by kind or search
+for a type name, field name, field type, enum variant, decimal enum value or
+hexadecimal offset such as `+0x0004`. When a field or variant matches, the
+browser expands it in the layout. In narrow panes the layout sits below the list.
+
+![The Structures tab showing sample types and a field preview at an overlay address](../screenshots/structures.png)
+
+The screenshot uses sample definitions and an illustrative overlay.
+
+- Use **↑** and **↓** in the search box to select a type. Press **Enter** to
+  move into its layout. Click a field or use the arrow keys to preview it.
+  **Enter** collapses or expands the selection. **Show** opens a referenced
+  type definition.
+- The byte preview uses the first matching overlay, or the current workspace
+  address when there is no overlay, plus the field offset. It shows up to 16
+  bytes. Click the address to open Hex View. **Back** returns to the previous
+  address.
+- Double-click a field or variant, or press **F2** while it is expanded, to
+  edit it inline. **Enter** saves and **Escape** cancels. Offsets accept decimal
+  or `0x` hexadecimal. Field types include named types, pointers and arrays
+  such as `char[16]`. Enum values use signed decimal integers.
+- **+ New Struct** and **+ New Enum** create definitions. **+ Add Field** starts
+  at the declared struct size or offset zero for a union. Edits can increase
+  the declared size. Moving or removing a field preserves trailing padding.
+  Type edits do not use the project undo stack. Removal requires confirmation.
 
 ### Hex View
 
