@@ -33,14 +33,36 @@ state with instructions.
 | **Debugger** | GDB Remote connection, stepping, registers, memory, breakpoints |
 | **Inference Evidence** | Struct-inference candidates with evidence; accept, reject, or reset |
 
+## Navigating the workspace
+
+![The selected call to OutputDebugStringA and its target in Inspector](../screenshots/navigation.png)
+
 Click anywhere on a **Functions** row to navigate. Drag the column dividers to resize
 the address, size and reference columns. The name column fills the remaining width.
-The filter supports function names, type (`All`, `User`, `Lib`) and tags. Use the dropdown
-beside the navigation band to switch between Segments, Functions, Analysis and Entropy.
+Filter by name, type (`All`, `User`, `Lib`) or tag. Jumping to a function scrolls it into
+view if it matches the current filters. Choose **Clear filters** to see all functions.
+
+Use the dropdown beside the navigation band to switch between Segments, Functions,
+Analysis and Entropy.
 
 **View → Inspector** shows the selected address, function, references, comment and bookmark.
 It starts hidden and automatically yields space on narrow windows. **View → Compact rows**
 reduces the function row height. Sleuthre remembers both choices and your theme.
+
+On narrow panels, **Disassembly** hides the byte column to keep operands visible.
+Hover over an instruction for its bytes and full text. When the instruction has
+one mapped target, hover to preview the destination or double-click to follow it.
+**Alt+Left** returns to the source instruction. The **Inspector** also links to the
+target. Click the address above the listing to copy it.
+
+The graph minimap moves to a free corner or hides when it would cover code.
+
+In **Strings**, click an address or value to open **Hex View**, or click the reference
+count to inspect its cross-references. Click an import or export name to jump to its address.
+
+**Hex View** fits 16, 8 or 4 bytes per row alongside the ASCII preview. Click a byte
+to select its current value, type a hexadecimal replacement and press Enter to apply.
+Escape cancels the edit. Use `Ctrl+Z` / `Cmd+Z` to revert an applied change.
 
 ## Opening and saving work
 
@@ -135,7 +157,9 @@ while a text field has focus.
 | `Ctrl+S` / `Cmd+S` | Save project |
 | `Ctrl+Shift+S` / `Cmd+Shift+S` | Save project as |
 | `F5` | Decompile the selected function |
-| `Space` | Open the Graph view for the selected function |
+| `Space` | Switch between Disassembly and Graph at the selected instruction |
+| `Enter` | Follow the selected instruction’s target in Disassembly |
+| `G` | Open the command bar in a loaded project |
 | `N` | Rename the selected function |
 | `;` | Comment at the selected address |
 | `X` | Show cross-references to the selected address |
@@ -152,9 +176,13 @@ On macOS, egui maps the command modifier to `Cmd`; on Windows and Linux it maps 
 
 ## Command bar
 
-`Ctrl+G` / `Cmd+G` opens the command bar. It matches function names and addresses. Prefix a query
-with `>` for commands (open, save, search, decompile, toggle output, show findings) or `@` / `view`
-for view names.
+Press `G` in a project or `Ctrl+G` / `Cmd+G` to open the command bar. Search by
+hexadecimal address, function, import, export, or string. Use `↑` and `↓` or move
+the pointer over a result to preview its location without changing the selection.
+Press `Enter` or click to navigate. Press `Esc` to cancel.
+
+Use `#string:` or `#import:` to limit the results. String results open in **Hex View**.
+Use `>` for commands or `@` for views. For example, `@graph` and `view graph` find graph views.
 
 ## Output panel and console
 
