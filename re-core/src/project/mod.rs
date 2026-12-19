@@ -224,6 +224,7 @@ pub struct Project {
     pub review_history: Vec<ReviewedAction>,
     db: Option<Database>,
     saved_revision: Option<String>,
+    edit_generation: u64,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub symbols: Vec<Symbol>,
@@ -415,6 +416,7 @@ impl Project {
             review_history: Vec::new(),
             db: None,
             saved_revision: None,
+            edit_generation: 0,
             imports: Vec::new(),
             exports: Vec::new(),
             symbols: Vec::new(),
@@ -473,6 +475,16 @@ impl Project {
         }
     }
 
+    /// In-memory change counter for editors. Navigation and cache fills are not edits.
+    pub fn edit_generation(&self) -> u64 {
+        self.edit_generation
+    }
+
+    /// Record a persistent edit made outside the undo command path.
+    pub fn mark_edited(&mut self) {
+        self.edit_generation = self.edit_generation.wrapping_add(1);
+    }
+
     /// Execute a command and push it onto the undo stack, clearing redo.
     /// Returns a description for the output log.
     pub fn execute(&mut self, cmd: UndoCommand) -> String {
@@ -508,6 +520,7 @@ impl Project {
 
     /// Apply a command forward (undo=false) or in reverse (undo=true).
     fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> String {
+        self.mark_edited();
         match cmd {
             UndoCommand::Rename {
                 address,
@@ -763,6 +776,7 @@ impl Project {
 
     /// Add a struct overlay and make it visible to analysis.
     pub fn add_struct_overlay(&mut self, overlay: StructOverlay) {
+        self.mark_edited();
         self.struct_overlays.push(overlay);
         self.sync_overlay_globals();
     }
@@ -771,6 +785,7 @@ impl Project {
     /// derived globals.
     pub fn remove_struct_overlay(&mut self, index: usize) {
         if index < self.struct_overlays.len() {
+            self.mark_edited();
             self.struct_overlays.remove(index);
             self.sync_overlay_globals();
         }
@@ -1015,6 +1030,8 @@ impl Project {
                 Some(db.write_revision(self.saved_revision.as_deref(), || {
                     db.save_debug_profile(&profile)
                 })?);
+        } else {
+            self.mark_edited();
         }
         self.debug_profiles.retain(|p| p.name != profile.name);
         self.debug_profiles.push(profile);
@@ -1030,6 +1047,8 @@ impl Project {
                 Some(db.write_revision(self.saved_revision.as_deref(), || {
                     db.delete_debug_profile(name)
                 })?);
+        } else {
+            self.mark_edited();
         }
         self.debug_profiles.retain(|p| p.name != name);
         Ok(true)

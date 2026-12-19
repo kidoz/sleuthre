@@ -52,6 +52,7 @@ impl Project {
             return Err(Error::Analysis("Duplicate proposal identifier".into()));
         }
         self.pending_actions.push(proposal);
+        self.mark_edited();
         Ok(())
     }
 
@@ -112,6 +113,7 @@ impl Project {
             ReviewDecision::Rejected => ("Proposal rejected".into(), None),
         };
         let proposal = self.pending_actions.remove(index);
+        self.mark_edited();
         self.review_history.push(ReviewedAction {
             proposal,
             decision,

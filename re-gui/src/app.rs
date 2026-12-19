@@ -1020,7 +1020,9 @@ impl SleuthreApp {
                     self.load_stage = Some(s);
                 }
                 ReanalysisProgress::Done { project, findings } => {
-                    self.project = Some(*project);
+                    let mut project = *project;
+                    project.mark_edited();
+                    self.project = Some(project);
                     self.disasm = self
                         .project
                         .as_ref()

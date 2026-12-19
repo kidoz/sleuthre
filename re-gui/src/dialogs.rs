@@ -141,6 +141,7 @@ fn apply_symbol_renames(project: &mut Project, symbols: &[ImportedSymbol]) -> us
                 applied += 1;
             }
             None => {
+                project.mark_edited();
                 project.symbols.push(re_core::loader::Symbol {
                     name: sym.name.clone(),
                     address: sym.address,
@@ -307,6 +308,7 @@ impl SleuthreApp {
                                 },
                                 vtable_address: addr,
                             };
+                            project.mark_edited();
                             project.types.classes.insert(type_name.clone(), info);
                             project.decompilation_cache.clear();
                         }
@@ -314,6 +316,7 @@ impl SleuthreApp {
                     }
                     if ui.button("Remove Class Metadata").clicked() {
                         if let Some(ref mut project) = self.project {
+                            project.mark_edited();
                             project.types.classes.remove(&type_name);
                         }
                         self.class_edit_active = false;
@@ -485,6 +488,7 @@ impl SleuthreApp {
                             ),
                         };
 
+                        project.mark_edited();
                         project.types.add_struct_field(
                             &struct_name,
                             re_core::types::StructField {
@@ -522,6 +526,7 @@ impl SleuthreApp {
             ui.horizontal(|ui| {
                 if ui.button("Create").clicked() {
                     if let Some(ref mut project) = self.project {
+                        project.mark_edited();
                         let name = self.new_struct_name.clone();
                         project
                             .types

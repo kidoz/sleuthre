@@ -258,15 +258,23 @@ impl SignatureDatabase {
         functions: &mut FunctionManager,
     ) -> Vec<SignatureMatch> {
         let matches = self.scan(memory);
-        for m in &matches {
-            if let Some(func) = functions.functions.get_mut(&m.address) {
-                // Only rename auto-generated names (sub_XXXX)
-                if func.name.starts_with("sub_") || func.name.starts_with("fcn_") {
-                    func.name = m.signature_name.clone();
-                }
+        Self::apply_matches(&matches, functions);
+        matches
+    }
+
+    /// Apply matches to automatically named functions and count actual renames.
+    pub fn apply_matches(matches: &[SignatureMatch], functions: &mut FunctionManager) -> usize {
+        let mut renamed = 0;
+        for m in matches {
+            if let Some(func) = functions.functions.get_mut(&m.address)
+                && (func.name.starts_with("sub_") || func.name.starts_with("fcn_"))
+                && func.name != m.signature_name
+            {
+                func.name.clone_from(&m.signature_name);
+                renamed += 1;
             }
         }
-        matches
+        renamed
     }
 
     pub fn builtin(arch: crate::arch::Architecture) -> Self {

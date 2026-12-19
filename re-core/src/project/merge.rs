@@ -317,6 +317,7 @@ impl MergeReview {
                 project.decompilation_cache.clear();
                 project.cache_deps = Default::default();
             }
+            project.mark_edited();
         }
         Ok(changed)
     }

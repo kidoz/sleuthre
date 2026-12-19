@@ -8,6 +8,7 @@ use crate::app::SleuthreApp;
 /// records as referencing this type. Falls back to a full clear if the graph
 /// has no entry — that case is conservative and matches the legacy behavior.
 fn invalidate_type(project: &mut Project, type_name: &str) {
+    project.mark_edited();
     let dependents = project.cache_deps.dependents_of_type(type_name);
     if dependents.is_empty() {
         project.decompilation_cache.clear();
@@ -340,6 +341,7 @@ impl SleuthreApp {
                                 fields[self.edit_field_index].type_ref =
                                     parse_type_str(&self.edit_field_type);
                             }
+                            project.mark_edited();
                             project.decompilation_cache.clear();
                         }
                         self.edit_field_active = false;
@@ -381,6 +383,7 @@ impl SleuthreApp {
                                 }
                             }
                             project.types.add_type(ty);
+                            project.mark_edited();
                             project.decompilation_cache.clear();
                         }
                         self.rename_type_active = false;
@@ -439,6 +442,7 @@ impl SleuthreApp {
                                 size: 4,
                             };
                             if let Some(ref mut project) = self.project {
+                                project.mark_edited();
                                 project.types.add_type(ty);
                             }
                         }
