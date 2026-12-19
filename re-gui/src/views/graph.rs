@@ -16,22 +16,26 @@ impl SleuthreApp {
         };
 
         // Layout controls
-        ui.horizontal(|ui| {
-            ui.label("Layout:");
-            ui.selectable_value(
-                &mut self.graph_options.layout_mode,
-                GraphLayoutMode::Hierarchical,
-                "Hierarchical",
-            );
-            ui.selectable_value(
-                &mut self.graph_options.layout_mode,
-                GraphLayoutMode::Compact,
-                "Compact",
-            );
-            ui.separator();
-            ui.checkbox(&mut self.graph_options.show_edge_labels, "Edge labels");
-            ui.checkbox(&mut self.graph_options.show_minimap, "Minimap");
-        });
+        let fit = ui
+            .horizontal_wrapped(|ui| {
+                ui.label("Layout:");
+                ui.selectable_value(
+                    &mut self.graph_options.layout_mode,
+                    GraphLayoutMode::Hierarchical,
+                    "Hierarchical",
+                );
+                ui.selectable_value(
+                    &mut self.graph_options.layout_mode,
+                    GraphLayoutMode::Compact,
+                    "Compact",
+                );
+                ui.separator();
+                ui.checkbox(&mut self.graph_options.show_edge_labels, "Edge labels");
+                ui.checkbox(&mut self.graph_options.show_minimap, "Minimap");
+                ui.separator();
+                GenericGraph::zoom_controls(ui, &mut self.graph_zoom)
+            })
+            .inner;
         ui.separator();
 
         let mut gg = GenericGraph::new();
@@ -84,6 +88,7 @@ impl SleuthreApp {
                 },
             );
         }
+
         gg.entry_node = cfg
             .addr_to_node
             .get(&self.cfg_target.unwrap_or(self.current_address))
@@ -97,6 +102,9 @@ impl SleuthreApp {
             &self.syntax,
             cursor,
             &self.graph_options,
+            fit,
         ) {
             self.jump_to(addr);
         }
+    }
+}

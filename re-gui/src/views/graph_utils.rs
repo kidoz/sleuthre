@@ -36,6 +36,8 @@ impl GenericGraph {
         syntax: &crate::theme::SyntaxColors,
         current_addr: u64,
     ) -> Option<u64> {
+        let fit = ui.horizontal(|ui| Self::zoom_controls(ui, zoom)).inner;
+        ui.separator();
         self.show_with_options(
             ui,
             zoom,
@@ -46,7 +48,24 @@ impl GenericGraph {
                 show_edge_labels: true,
                 show_minimap: true,
             },
+            fit,
         )
+    }
+
+    pub fn zoom_controls(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
+        if ui.button("−").on_hover_text("Zoom out").clicked() {
+            *zoom = (*zoom - 0.1).max(0.3);
+        }
+        ui.label(format!("{:.0}%", *zoom * 100.0));
+        if ui.button("+").on_hover_text("Zoom in").clicked() {
+            *zoom = (*zoom + 0.1).min(3.0);
+        }
+        if ui.button("Reset").clicked() {
+            *zoom = 1.0;
+        }
+        ui.button("Fit")
+            .on_hover_text("Fit graph to viewport")
+            .clicked()
     }
 
     pub fn show_with_options(
@@ -56,6 +75,7 @@ impl GenericGraph {
         syntax: &crate::theme::SyntaxColors,
         current_addr: u64,
         options: &crate::app::GraphOptions,
+        fit: bool,
     ) -> Option<u64> {
         let mut jump_to = None;
 
@@ -64,35 +84,8 @@ impl GenericGraph {
             return None;
         }
 
-        // --- Zoom controls ---
         let available_size = ui.available_size();
-        ui.horizontal(|ui| {
-            if ui.button("-").clicked() {
-                *zoom = (*zoom - 0.1).max(0.3);
-            }
-            ui.label(format!("{:.0}%", *zoom * 100.0));
-            if ui.button("+").clicked() {
-                *zoom = (*zoom + 0.1).min(3.0);
-            }
-            if ui.button("Reset").clicked() {
-                *zoom = 1.0;
-            }
-            if ui.button("Fit").clicked() {
-                // Calculate zoom to fit graph in available area
-                // We need to estimate the graph size at zoom=1.0
-                let est_max_layer = self.graph.node_count();
-                let est_width = 400.0; // rough estimate
-                let est_height = est_max_layer as f32 * 100.0;
-                if est_width > 0.0 && est_height > 0.0 {
-                    let zoom_w = available_size.x / est_width;
-                    let zoom_h = available_size.y / est_height;
-                    *zoom = zoom_w.min(zoom_h).clamp(0.3, 3.0);
-                }
-            }
-        });
-        ui.separator();
-
-        let zoom_val = *zoom;
+        let zoom_val = if fit { 1.0 } else { *zoom };
 
         // --- Layout Calculation ---
         let entry = self
@@ -134,7 +127,11 @@ impl GenericGraph {
         // --- Compute sizes and positions ---
         let is_compact = options.layout_mode == crate::app::GraphLayoutMode::Compact;
         let min_node_width: f32 = if is_compact { 140.0 } else { 180.0 };
-        let char_width: f32 = 7.0; // approximate monospace char width at base size
+        let char_width = ui
+            .painter()
+            .layout_no_wrap("0".into(), egui::FontId::monospace(13.0), syntax.text)
+            .size()
+            .x;
         let node_padding: f32 = 16.0; // horizontal padding inside node
 
         let mut node_sizes: HashMap<NodeIndex, egui::Vec2> = HashMap::new();
@@ -146,7 +143,7 @@ impl GenericGraph {
                 .max(node.lines.iter().map(|l| l.len()).max().unwrap_or(0));
             let content_w = max_chars as f32 * char_width + node_padding;
             let w = content_w.max(min_node_width) * zoom_val;
-            let h = (node.lines.len() as f32 * 16.0 * zoom_val) + 28.0 * zoom_val;
+            let h = (node.lines.len() as f32 * 19.0 * zoom_val) + 28.0 * zoom_val;
             node_sizes.insert(node_idx, egui::vec2(w, h));
         }
 
@@ -170,6 +167,28 @@ impl GenericGraph {
             layer_heights[i] = max_h;
         }
 
+        let bounds = egui::vec2(
+            layer_widths.iter().copied().fold(0.0f32, f32::max) + padding * 2.0,
+            layer_heights.iter().sum::<f32>()
+                + v_gap * layers.len().saturating_sub(1) as f32
+                + 2.0 * padding,
+        );
+        let factor = if fit {
+            *zoom = ((available_size.x - 4.0) / bounds.x)
+                .min((available_size.y - 4.0) / bounds.y)
+                .clamp(0.3, 3.0);
+            for size in node_sizes.values_mut() {
+                *size *= *zoom;
+            }
+            for dim in layer_widths.iter_mut().chain(layer_heights.iter_mut()) {
+                *dim *= *zoom;
+            }
+            *zoom
+        } else {
+            1.0
+        };
+        let zoom_val = zoom_val * factor;
+        let (padding, h_gap, v_gap) = (padding * factor, h_gap * factor, v_gap * factor);
         let canvas_width = (layer_widths.iter().copied().fold(0.0f32, f32::max) + padding * 2.0)
             .max(available_size.x);
         let mut node_pos: HashMap<NodeIndex, egui::Pos2> = HashMap::new();
@@ -185,10 +204,14 @@ impl GenericGraph {
             current_y += layer_heights[i] + v_gap;
         }
 
-        let canvas_height = current_y + padding;
+        let canvas_height = bounds.y * factor;
 
         // --- Rendering ---
-        egui::ScrollArea::both().show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::both();
+        if fit {
+            scroll = scroll.scroll_offset(egui::Vec2::ZERO);
+        }
+        scroll.show(ui, |ui| {
             let (canvas_rect, response) = ui.allocate_exact_size(
                 egui::vec2(canvas_width, canvas_height),
                 egui::Sense::hover(),
@@ -490,11 +513,11 @@ impl GenericGraph {
                         rect.min
                             + egui::vec2(
                                 4.0 * zoom_val,
-                                22.0 * zoom_val + i as f32 * 16.0 * zoom_val,
+                                22.0 * zoom_val + i as f32 * 19.0 * zoom_val,
                             ),
                         egui::Align2::LEFT_TOP,
                         line,
-                        egui::FontId::monospace(11.0 * zoom_val),
+                        egui::FontId::monospace(13.0 * zoom_val),
                         if is_dimmed {
                             syntax.text_dim
                         } else {
