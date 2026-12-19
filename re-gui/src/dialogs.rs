@@ -1,3 +1,5 @@
+mod browser;
+pub(crate) mod locations;
 pub(crate) mod merge;
 pub(crate) mod raw_image;
 pub(crate) mod search;
@@ -194,7 +196,11 @@ impl SleuthreApp {
         self.show_xref_dialog(ctx);
         self.show_approval_queue(ctx);
         self.show_goto_dialog(ctx);
-        self.show_bookmark_dialog(ctx);
+        if self.bookmark_address.is_some() {
+            self.show_bookmark_dialog(ctx);
+        } else {
+            self.show_locations(ctx);
+        }
         self.show_tag_dialog(ctx);
         self.show_search_dialog(ctx);
         self.show_findings_window(ctx);
@@ -785,8 +791,26 @@ impl SleuthreApp {
             return;
         };
         let modal = egui::Modal::new(egui::Id::unique("bookmark_address")).show(ctx, |ui| {
-            ui.heading("Bookmark");
+            let saved = self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.bookmarks.contains_key(&address));
+            ui.set_width((ctx.content_rect().width() - 52.0).clamp(240.0, 360.0));
+            ui.heading(if saved {
+                "Edit bookmark"
+            } else {
+                "New bookmark"
+            });
             ui.monospace(format!("Address {address:08X}"));
+            if let Some(name) = self
+                .project
+                .as_ref()
+                .and_then(|p| self.address_index.location(p, address))
+            {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(name).color(self.syntax.label)).truncate(),
+                );
+            }
             ui.label("Note");
             let enter = edit_text(ui, &mut self.bookmark_input, &mut self.edit_focus);
             ui.horizontal(|ui| {

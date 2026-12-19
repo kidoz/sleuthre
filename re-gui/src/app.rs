@@ -62,6 +62,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) bookmark_input: String,
 
     pub(crate) search: crate::dialogs::search::Search,
+    pub(crate) locations: crate::dialogs::locations::Locations,
 
     pub(crate) structure_filter: String,
     pub(crate) call_graph_filter: String,
@@ -506,6 +507,8 @@ pub(crate) enum CommandAction {
     OpenRawImage,
     SaveProject,
     Search,
+    Bookmarks,
+    History,
     Reanalyze,
     Decompile,
     CompareCode,
@@ -594,6 +597,7 @@ impl Default for SleuthreApp {
             bookmark_address: None,
             bookmark_input: String::new(),
             search: Default::default(),
+            locations: Default::default(),
             structure_filter: String::new(),
             call_graph_filter: String::new(),
             xref_browser: Default::default(),
@@ -993,6 +997,7 @@ impl SleuthreApp {
                     self.export_browser = Default::default();
                     self.hex_view = Default::default();
                     self.search = Default::default();
+                    self.locations = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
@@ -1167,6 +1172,7 @@ impl SleuthreApp {
         self.export_browser = Default::default();
         self.hex_view = Default::default();
         self.search = Default::default();
+        self.locations = Default::default();
         self.reset_navigation_views();
     }
 
@@ -1480,6 +1486,7 @@ impl SleuthreApp {
             || self.goto_active
             || self.bookmark_address.is_some()
             || self.search.active
+            || self.locations.active
             || self.tag_address.is_some()
     }
 
@@ -2483,6 +2490,189 @@ mod tests {
             assert_eq!(app.tag_address.is_some(), duplicate);
             assert_eq!(app.cursor(), address + 4);
         }
+    }
+
+    fn location_shortcut(key: egui::Key) -> egui::Event {
+        let mut event = press(key);
+        if let egui::Event::Key { modifiers, .. } = &mut event {
+            *modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        }
+        event
+    }
+
+    #[test]
+    fn locations_history_revisits_the_selected_occurrence_and_keeps_forward_entries() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        for address in [0x14000100b, 0x140002000, 0x14000100b, 0x140001020] {
+            app.jump_to(address);
+        }
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![location_shortcut(egui::Key::H)],
+        );
+        assert!(app.locations.active);
+        let frame = draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![egui::Event::Text("0X14000100B".into())],
+        );
+        assert!(graph_text(&frame, "2 of 5 visits").is_some());
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::ArrowDown)]);
+        assert_eq!(app.cursor(), 0x140001020);
+        assert_eq!(app.project.as_ref().unwrap().nav_position, 5);
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        assert!(!app.locations.active);
+        assert_eq!(app.cursor(), 0x14000100b);
+        assert_eq!(app.project.as_ref().unwrap().nav_position, 2);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+        click(&mut app, &ctx, "→");
+        assert_eq!(app.cursor(), 0x140002000);
+        click(&mut app, &ctx, "←");
+        assert_eq!(app.cursor(), 0x14000100b);
+    }
+
+    #[test]
+    fn locations_editing_a_bookmark_preserves_the_filter_and_undo_restores_the_note() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        let address = 0x140002000;
+        app.project
+            .as_mut()
+            .unwrap()
+            .bookmarks
+            .extend([(origin, "Start".into()), (address, "Banner title".into())]);
+        click(&mut app, &ctx, "Browse…");
+        let filtered = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("bAnNeR".into())],
+        );
+        assert!(graph_text(&filtered, "1 of 2 bookmarks").is_some());
+        click(&mut app, &ctx, "Edit note");
+        assert_eq!(app.bookmark_address, Some(address));
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Banner updated".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.bookmark_address.is_none());
+        let resumed = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&resumed, "1 of 2 bookmarks").is_some());
+        assert_eq!(
+            app.project.as_ref().unwrap().bookmarks[&address],
+            "Banner updated"
+        );
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.locations.active);
+        let p = app.project.as_mut().unwrap();
+        p.undo().unwrap();
+        assert_eq!(p.bookmarks[&address], "Banner title");
+    }
+
+    #[test]
+    fn locations_history_can_bookmark_a_preview_without_navigating() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.jump_to(0x140002000);
+        app.locations.open(crate::dialogs::locations::List::History);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        click(&mut app, &ctx, "Bookmark…");
+        assert_eq!(app.bookmark_address, Some(origin));
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Saved visit".into())],
+        );
+        // The toolbar also has a Save button. Select the one in the topmost dialog.
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        let save = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Save" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, 800.0, save);
+        assert!(app.bookmark_address.is_none());
+        assert_eq!(
+            app.project.as_ref().unwrap().bookmarks[&origin],
+            "Saved visit"
+        );
+        click(&mut app, &ctx, "Edit note");
+        click(&mut app, &ctx, "Remove");
+        assert_eq!(app.cursor(), 0x140002000);
+        let p = app.project.as_mut().unwrap();
+        assert!(!p.bookmarks.contains_key(&origin));
+        assert_eq!(p.nav_history, [origin, 0x140002000]);
+        p.undo().unwrap();
+        assert_eq!(p.bookmarks[&origin], "Saved visit");
+    }
+
+    #[test]
+    fn locations_search_supports_sections_symbols_and_unmapped_notes() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let start = app.cursor();
+        app.project.as_mut().unwrap().bookmarks.extend([
+            (start, String::new()),
+            (0x140003038, "Output".into()),
+            (u64::MAX, "Unavailable".into()),
+        ]);
+        draw(&mut app, &ctx, 650.0, vec![location_shortcut(egui::Key::D)]);
+        assert!(app.locations.active);
+        assert!(app.bookmark_address.is_none());
+        let miss = draw(
+            &mut app,
+            &ctx,
+            650.0,
+            vec![egui::Event::Text("Unavailable".into())],
+        );
+        assert!(
+            graph_text(&miss, "Unmapped address").is_some()
+                || graph_text(&miss, "FFFFFFFFFFFFFFFF  ·  Unmapped").is_some()
+        );
+        draw(&mut app, &ctx, 650.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), start);
+        assert!(app.locations.active);
+        click(&mut app, &ctx, "Clear");
+        let found = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("debugstring".into())],
+        );
+        assert!(graph_text(&found, "1 of 3 bookmarks").is_some());
+        click(&mut app, &ctx, "Clear");
+        let found = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text(".idata".into())],
+        );
+        assert!(graph_text(&found, "1 of 3 bookmarks").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x140003038);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(start));
     }
 
     #[test]

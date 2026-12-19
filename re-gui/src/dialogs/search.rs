@@ -86,31 +86,8 @@ impl Search {
                 ui.selectable_value(&mut self.scope, scope, scope.title());
             }
         });
-        let changed_scope = previous != self.scope;
-        let mut reset = self.opening || changed_scope;
-        ui.horizontal(|ui| {
-            let mut field = egui::TextEdit::singleline(&mut self.query)
-                .id(ui.scope_id().with("project_query"))
-                .hint_text(self.scope.hint())
-                .char_limit(256)
-                .desired_width((ui.available_width() - 68.0).max(64.0))
-                .show(ui);
-            let clear = ui
-                .add_enabled(!self.query.is_empty(), egui::Button::new("Clear"))
-                .clicked();
-            if reset || clear {
-                field.response.request_focus();
-                field
-                    .state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::select_all(&field.galley)));
-                field.state.store(ui.ctx(), field.response.id);
-            }
-            if clear {
-                self.query.clear();
-            }
-            reset |= clear || field.response.changed();
-        });
+        let mut reset = self.opening || previous != self.scope;
+        reset |= super::browser::query_field(ui, &mut self.query, self.scope.hint(), reset);
         if reset {
             self.results = Results::new(project, self.scope, &self.query);
             self.selected = 0;
@@ -301,20 +278,12 @@ impl SleuthreApp {
             self.search = Default::default();
             return;
         };
-        let key =
-            |k| !self.search.opening && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
-        let up = key(egui::Key::ArrowUp);
-        let down = key(egui::Key::ArrowDown);
-        let page_up = key(egui::Key::PageUp);
-        let page_down = key(egui::Key::PageDown);
-        let mut open = key(egui::Key::Enter);
+        let mut open = false;
         let mut references = false;
         let modal = egui::Modal::new(egui::Id::unique("project_search")).show(ctx, |ui| {
             let project = self.project.as_ref()?;
-            let screen = ctx.content_rect();
-            let width = (screen.width() - 52.0).clamp(260.0, 880.0);
-            let height = (screen.height() - 216.0).clamp(96.0, 368.0);
-            ui.set_width(width);
+            let browser = super::browser::Browser::new(ui, self.search.opening);
+            open = browser.enter;
             let mut reset = self.search.controls(ui, project);
             self.search.results.advance(project);
             if self.search.results.busy() {
@@ -322,89 +291,36 @@ impl SleuthreApp {
             }
             reset |= self.search.status(ui, project);
             let previous = self.search.selected;
-            ui.separator();
-            let split = width >= 660.0;
-            let list_width = if split { width * 0.56 } else { width };
-            let list_height = if split || height < 215.0 {
-                height
-            } else {
-                height * 0.55
-            };
-            let lines = (list_height / (24.0 + ui.spacing().item_spacing.y)).floor() as usize;
-            let step = if page_up || page_down {
-                lines.max(1)
-            } else {
-                1
-            };
-            if up || page_up {
-                self.search.selected = previous.saturating_sub(step);
-            } else if down || page_down {
-                self.search.selected =
-                    (previous + step).min(self.search.results.hits.len().saturating_sub(1));
-            }
-            let preview = |ui: &mut egui::Ui, search: &Search, max_height: f32| {
-                let mut scroll = egui::ScrollArea::vertical()
-                    .id_salt("location")
-                    .max_height(max_height)
-                    .auto_shrink([false, false]);
-                if reset || search.selected != previous {
-                    scroll = scroll.vertical_scroll_offset(0.0);
-                }
-                scroll.show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        search.preview(
-                            ui,
-                            project,
-                            &self.address_index,
-                            self.disasm.as_ref(),
-                            &self.syntax,
-                        )
-                    })
-                });
-            };
-            let list_size = egui::vec2(list_width, list_height);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, list_height),
-                egui::Layout::left_to_right(egui::Align::Min),
-                |ui| {
-                    ui.set_height(list_height);
-                    ui.allocate_ui_with_layout(
-                        list_size,
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(list_width);
-                            ui.set_height(list_height);
-                            if self.search.query.trim().is_empty() {
-                                ui.strong("In this project");
-                                for (scope, count) in [
-                                    (Scope::Functions, project.functions.functions.len()),
-                                    (Scope::Imports, project.imports.len()),
-                                    (Scope::Exports, project.exports.len()),
-                                    (Scope::Strings, project.strings.strings.len()),
-                                ] {
-                                    ui.weak(format!("{}    {count}", scope.title()));
-                                }
-                            } else {
-                                open |= self.search.list(
-                                    ui,
-                                    &self.syntax,
-                                    reset,
-                                    self.search.selected != previous,
-                                );
-                            }
-                        },
-                    );
-                    if split {
-                        ui.separator();
-                        preview(ui, &self.search, height);
+            browser.move_selection(&mut self.search.selected, self.search.results.hits.len());
+            browser.panes(
+                ui,
+                &mut self.search,
+                |ui, search| {
+                    if search.query.trim().is_empty() {
+                        ui.strong("In this project");
+                        for (scope, count) in [
+                            (Scope::Functions, project.functions.functions.len()),
+                            (Scope::Imports, project.imports.len()),
+                            (Scope::Exports, project.exports.len()),
+                            (Scope::Strings, project.strings.strings.len()),
+                        ] {
+                            ui.weak(format!("{}    {count}", scope.title()));
+                        }
+                    } else {
+                        open |= search.list(ui, &self.syntax, reset, search.selected != previous);
                     }
+                    reset || search.selected != previous
+                },
+                |ui, search| {
+                    search.preview(
+                        ui,
+                        project,
+                        &self.address_index,
+                        self.disasm.as_ref(),
+                        &self.syntax,
+                    )
                 },
             );
-            if !split && height > list_height {
-                ui.separator();
-                preview(ui, &self.search, height - list_height);
-            }
-            ui.separator();
             let destination = self
                 .search
                 .results

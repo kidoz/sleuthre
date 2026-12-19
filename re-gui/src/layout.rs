@@ -5,6 +5,7 @@ use crate::app::{
     CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, NavBandLayer,
     SleuthreApp, Tab,
 };
+use crate::dialogs::locations::List;
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
 use crate::views::functions::{Category, FunctionOptions, Sort};
 use crate::views::preview;
@@ -27,6 +28,14 @@ const PALETTE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
 const SEARCH_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+const BOOKMARKS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::D,
+);
+const HISTORY_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::H,
+);
 const BOOKMARK_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D);
 const UNDO_SHORTCUT: egui::KeyboardShortcut =
@@ -204,6 +213,14 @@ impl eframe::App for SleuthreApp {
                 && ctx.input_mut(|i| i.consume_shortcut(&SEARCH_SHORTCUT))
             {
                 self.search.open();
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&BOOKMARKS_SHORTCUT))
+            {
+                self.locations.open(List::Bookmarks);
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&HISTORY_SHORTCUT))
+            {
+                self.locations.open(List::History);
             } else if ctx.input_mut(|i| i.consume_shortcut(&BOOKMARK_SHORTCUT)) {
                 self.open_bookmark();
             }
@@ -642,6 +659,17 @@ impl SleuthreApp {
                     self.current_address = addr;
                     self.reset_navigation_views();
                 }
+                if has_project
+                    && ui
+                        .add(egui::Button::new(if wide { "History" } else { "▼" }))
+                        .on_hover_text(format!(
+                            "Navigation history · {}",
+                            ctx.format_shortcut(&HISTORY_SHORTCUT)
+                        ))
+                        .clicked()
+                {
+                    self.locations.open(List::History);
+                }
                 ui.separator();
 
                 // Command bar (replaces static address display and Goto button)
@@ -688,7 +716,7 @@ impl SleuthreApp {
         self.open_bookmark_at(address);
     }
 
-    fn open_bookmark_at(&mut self, address: u64) {
+    pub(crate) fn open_bookmark_at(&mut self, address: u64) {
         self.bookmark_address = Some(address);
         self.edit_focus = true;
         self.bookmark_input = self
@@ -1013,6 +1041,8 @@ impl SleuthreApp {
             CommandAction::Search => {
                 self.search.open();
             }
+            CommandAction::Bookmarks => self.locations.open(List::Bookmarks),
+            CommandAction::History => self.locations.open(List::History),
             CommandAction::Reanalyze => {
                 self.reanalyze_active = true;
             }
@@ -1042,6 +1072,8 @@ impl SleuthreApp {
             ("Open Raw Image", CommandAction::OpenRawImage, false),
             ("Save Project", CommandAction::SaveProject, true),
             ("Search", CommandAction::Search, true),
+            ("Browse Bookmarks", CommandAction::Bookmarks, true),
+            ("Navigation History", CommandAction::History, true),
             ("Re-Analyze", CommandAction::Reanalyze, true),
             ("Decompile Current Function", CommandAction::Decompile, true),
             (COMPARE_LABEL, CommandAction::CompareCode, true),
@@ -1222,6 +1254,21 @@ impl SleuthreApp {
                 {
                     self.open_bookmark();
                     ui.close();
+                }
+                for (list, title, shortcut) in [
+                    (List::Bookmarks, "Browse Bookmarks…", BOOKMARKS_SHORTCUT),
+                    (List::History, "Navigation History…", HISTORY_SHORTCUT),
+                ] {
+                    if ui
+                        .add_enabled(
+                            self.project.is_some(),
+                            egui::Button::new(title).shortcut_text(ctx.format_shortcut(&shortcut)),
+                        )
+                        .clicked()
+                    {
+                        self.locations.open(list);
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("Search", |ui| {
@@ -1509,6 +1556,8 @@ impl SleuthreApp {
                         (GOTO_SHORTCUT, "Go to address or symbol"),
                         (PALETTE_SHORTCUT, "Command palette"),
                         (BOOKMARK_SHORTCUT, "Bookmark"),
+                        (BOOKMARKS_SHORTCUT, "Browse bookmarks"),
+                        (HISTORY_SHORTCUT, "Navigation history"),
                         (SEARCH_SHORTCUT, "Search"),
                         (COMPARE_SHORTCUT, COMPARE_LABEL),
                         (UNDO_SHORTCUT, "Undo"),
@@ -2582,7 +2631,7 @@ impl SleuthreApp {
     }
 
     fn show_bookmarks(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         row_height: f32,
         jump: &mut Option<u64>,
@@ -2592,6 +2641,18 @@ impl SleuthreApp {
         ui.horizontal(|ui| {
             ui.strong("Bookmarks");
             ui.weak(self.cached_bookmarks.len().to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Browse…")
+                    .on_hover_text(format!(
+                        "Browse bookmarks · {}",
+                        ui.ctx().format_shortcut(&BOOKMARKS_SHORTCUT)
+                    ))
+                    .clicked()
+                {
+                    self.locations.open(List::Bookmarks);
+                }
+            });
         });
         if let Some(project) = &self.project {
             if self.cached_bookmarks.is_empty() {
