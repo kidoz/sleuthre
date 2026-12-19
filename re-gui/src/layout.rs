@@ -2,10 +2,11 @@ use eframe::egui;
 use egui_dock::TabViewer;
 
 use crate::app::{
-    CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, FunctionSortColumn,
-    FunctionTypeFilter, NavBandLayer, SleuthreApp, Tab,
+    CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, NavBandLayer,
+    SleuthreApp, Tab,
 };
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
+use crate::views::functions::{Category, FunctionOptions, Sort};
 use crate::views::preview;
 
 const COMPARE_SHORTCUT: egui::KeyboardShortcut =
@@ -675,6 +676,10 @@ impl SleuthreApp {
         let Some(address) = self.selected_address() else {
             return;
         };
+        self.open_bookmark_at(address);
+    }
+
+    fn open_bookmark_at(&mut self, address: u64) {
         self.bookmark_address = Some(address);
         self.edit_focus = true;
         self.bookmark_input = self
@@ -2392,381 +2397,236 @@ impl SleuthreApp {
     }
 
     fn show_left_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(project) = &self.project else { return };
+        let count = project.functions.functions.len();
+        if self.cached_func_list_dirty || self.cached_func_count != count {
+            self.cached_function_tags = project.all_tags();
+            self.cached_bookmarks = project.bookmarks.keys().copied().collect();
+            if let Some(tag) = &self.function_options.tag
+                && self.cached_function_tags.binary_search(tag).is_err()
+            {
+                self.function_options.tag = None;
+            }
+        }
+        let old_widths = self.function_widths;
+        let mut changed = false;
         egui::Panel::left("left_panel")
             .resizable(true)
             .default_size(350.0)
             .min_size(250.0)
             .max_size((ui.available_width() - 440.0).max(250.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Functions");
-                    if let Some(project) = &self.project {
-                        ui.label(
-                            egui::RichText::new(project.functions.functions.len().to_string())
-                                .color(self.syntax.text_dim),
-                        );
-                    }
-                    if !self.function_filter.is_empty()
-                        || self.func_type_filter != FunctionTypeFilter::All
-                        || self.func_tag_filter.is_some()
-                    {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.link("Clear filters").clicked() {
-                                self.function_filter.clear();
-                                self.func_type_filter = FunctionTypeFilter::All;
-                                self.func_tag_filter = None;
-                            }
-                        });
-                    }
-                });
-                let all_tags = self
-                    .project
-                    .as_ref()
-                    .map(|p| p.all_tags())
-                    .unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    let reserve = if all_tags.is_empty() { 70.0 } else { 142.0 };
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.function_filter)
-                            .hint_text("Filter functions…")
-                            .desired_width((ui.available_width() - reserve).max(80.0)),
-                    );
-                    egui::ComboBox::from_id_salt("func_type_filter")
-                        .selected_text(match self.func_type_filter {
-                            FunctionTypeFilter::All => "All",
-                            FunctionTypeFilter::User => "User",
-                            FunctionTypeFilter::Library => "Lib",
-                        })
-                        .width(50.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.func_type_filter,
-                                FunctionTypeFilter::All,
-                                "All",
-                            );
-                            ui.selectable_value(
-                                &mut self.func_type_filter,
-                                FunctionTypeFilter::User,
-                                "User",
-                            );
-                            ui.selectable_value(
-                                &mut self.func_type_filter,
-                                FunctionTypeFilter::Library,
-                                "Library",
-                            );
-                        });
-                    if !all_tags.is_empty() {
-                        let tag_label = self.func_tag_filter.as_deref().unwrap_or("Tag");
-                        egui::ComboBox::from_id_salt("func_tag_filter")
-                            .selected_text(tag_label)
-                            .width(60.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(self.func_tag_filter.is_none(), "All")
-                                    .clicked()
-                                {
-                                    self.func_tag_filter = None;
-                                }
-                                for tag in &all_tags {
-                                    if ui
-                                        .selectable_label(
-                                            self.func_tag_filter.as_deref() == Some(tag.as_str()),
-                                            tag,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.func_tag_filter = Some(tag.clone());
-                                    }
-                                }
-                            });
-                    }
-                });
-                ui.separator();
-
-                let width = (ui.available_width() - 10.0).max(200.0);
-                let [address, size, refs] = self.function_widths;
-                let scale = ((width - 100.0) / (address + size + refs)).min(1.0);
-                let columns = [
-                    address * scale,
-                    width - (address + size + refs) * scale,
-                    size * scale,
-                    refs * scale,
-                ];
+                let options = &mut self.function_options;
+                let enter = function_filters(ui, options, &self.cached_function_tags, count);
+                let columns = function_columns(ui, options, &mut self.function_widths);
                 let row_height = if self.workspace.compact { 18.0 } else { 23.0 };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (i, (label, sort)) in [
-                        ("Address", FunctionSortColumn::Address),
-                        ("Name", FunctionSortColumn::Name),
-                        ("Size", FunctionSortColumn::Size),
-                        ("Xrefs", FunctionSortColumn::XrefsIn),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let arrow = if self.func_sort_column != sort {
-                            ""
-                        } else if self.func_sort_ascending {
-                            " ↑"
-                        } else {
-                            " ↓"
-                        };
-                        let response = ui.add_sized(
-                            [columns[i], 22.0],
-                            egui::Button::new(
-                                egui::RichText::new(format!("{label}{arrow}"))
-                                    .size(12.0)
-                                    .strong(),
-                            )
-                            .frame(false)
-                            .truncate(),
-                        );
-                        if response.clicked() {
-                            self.func_sort_ascending =
-                                self.func_sort_column != sort || !self.func_sort_ascending;
-                            self.func_sort_column = sort;
-                        }
-                        if i < 3 {
-                            let rect = response.rect;
-                            ui.painter().vline(
-                                rect.right(),
-                                rect.y_range(),
-                                ui.visuals().widgets.noninteractive.bg_stroke,
-                            );
-                            let handle = ui
-                                .interact(
-                                    egui::Rect::from_center_size(
-                                        rect.right_center(),
-                                        egui::vec2(8.0, rect.height()),
-                                    ),
-                                    ui.scope_id().with(("column", i)),
-                                    egui::Sense::drag(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                                .on_hover_text("Drag to resize column");
-                            if handle.dragged() {
-                                let delta = handle.drag_delta().x * if i == 0 { 1.0 } else { -1.0 };
-                                self.function_widths[i] = (self.function_widths[i] + delta)
-                                    .clamp(if i == 0 { 68.0 } else { 38.0 }, 170.0);
-                            }
-                        }
-                    }
-                });
-                ui.separator();
-
-                // Rebuild cached function list only when inputs change
                 let mut jump = None;
-
+                let mut toggle_bookmark = None;
+                let mut edit_bookmark = None;
+                let mut remove_tag = None;
                 if let Some(project) = &self.project {
-                    let func_count = project.functions.functions.len();
-                    let needs_rebuild = self.cached_func_list_dirty
-                        || self.cached_func_filter != self.function_filter
-                        || self.cached_func_sort_col != self.func_sort_column
-                        || self.cached_func_sort_asc != self.func_sort_ascending
-                        || self.cached_func_type_filter != self.func_type_filter
-                        || self.cached_func_tag_filter != self.func_tag_filter
-                        || self.cached_func_count != func_count;
-
+                    changed = self.cached_function_options != *options;
+                    let needs_rebuild =
+                        self.cached_func_list_dirty || changed || self.cached_func_count != count;
                     if needs_rebuild {
-                        let filter_lower = self.function_filter.to_lowercase();
-
-                        let mut funcs: Vec<_> = project
-                            .functions
-                            .functions
-                            .values()
-                            .filter(|func| {
-                                if !filter_lower.is_empty()
-                                    && !fuzzy_match(&func.name, &filter_lower)
-                                {
-                                    return false;
-                                }
-                                let type_ok = match self.func_type_filter {
-                                    FunctionTypeFilter::All => true,
-                                    FunctionTypeFilter::Library => {
-                                        self.address_index.imports.contains_key(&func.start_address)
-                                    }
-                                    FunctionTypeFilter::User => !self
-                                        .address_index
-                                        .imports
-                                        .contains_key(&func.start_address),
-                                };
-                                if !type_ok {
-                                    return false;
-                                }
-                                if let Some(ref tag_filter) = self.func_tag_filter {
-                                    project
-                                        .tags
-                                        .get(&func.start_address)
-                                        .map(|tags| tags.contains(tag_filter))
-                                        .unwrap_or(false)
-                                } else {
-                                    true
-                                }
-                            })
-                            .collect();
-
-                        let xref_counts = &project.xrefs.to_address_xrefs;
-                        match self.func_sort_column {
-                            FunctionSortColumn::Address => {
-                                funcs.sort_by_key(|f| f.start_address);
-                            }
-                            FunctionSortColumn::Name => {
-                                funcs.sort_by(|a, b| {
-                                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                                });
-                            }
-                            FunctionSortColumn::Size => {
-                                funcs.sort_by_key(|f| {
-                                    f.end_address
-                                        .unwrap_or(f.start_address)
-                                        .saturating_sub(f.start_address)
-                                });
-                            }
-                            FunctionSortColumn::XrefsIn => {
-                                funcs.sort_by_key(|f| {
-                                    xref_counts.get(&f.start_address).map_or(0, Vec::len)
-                                });
-                            }
-                        }
-                        if !self.func_sort_ascending {
-                            funcs.reverse();
-                        }
-
-                        self.cached_func_list = funcs.iter().map(|f| f.start_address).collect();
-                        self.cached_func_filter = self.function_filter.clone();
-                        self.cached_func_sort_col = self.func_sort_column;
-                        self.cached_func_sort_asc = self.func_sort_ascending;
-                        self.cached_func_type_filter = self.func_type_filter;
-                        self.cached_func_tag_filter = self.func_tag_filter.clone();
-                        self.cached_func_count = func_count;
+                        self.cached_func_list = options.rows(project, &self.address_index);
+                        self.cached_function_options.clone_from(options);
+                        self.cached_func_count = count;
                         self.cached_func_list_dirty = false;
                     }
-
-                    if func_count == 0 {
-                        ui.label("No functions identified.");
-                    } else if self.cached_func_list.is_empty() {
-                        ui.label("No matching functions.");
-                    } else if self.cached_func_list.len() != func_count {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Showing {} of {func_count}",
-                                self.cached_func_list.len()
-                            ))
-                            .color(self.syntax.text_dim)
-                            .size(12.0),
-                        );
+                    if count == 0 {
+                        ui.weak("No functions identified.");
+                    } else if options.filtered() {
+                        ui.horizontal_wrapped(|ui| {
+                            if self.cached_func_list.is_empty() {
+                                ui.weak("No matching functions.");
+                            } else {
+                                ui.weak(format!("{} of {count}", self.cached_func_list.len()));
+                            }
+                            if !options.query.trim().is_empty() {
+                                if options.sort.is_none() {
+                                    ui.weak("Best match");
+                                } else if ui
+                                    .link("Best match")
+                                    .on_hover_text("Rank by search relevance")
+                                    .clicked()
+                                {
+                                    options.sort = None;
+                                    options.ascending = true;
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    if enter {
+                        jump = self.cached_func_list.first().copied();
                     }
                     let selected_function = self.function_at_cursor();
                     // Reveal a changed location once, then leave manual scrolling alone.
-                    let reveal = needs_rebuild || selected_function != self.revealed_function;
+                    let reveal = !changed && selected_function != self.revealed_function;
                     self.revealed_function = selected_function;
                     let total = self.cached_func_list.len();
-                    egui::ScrollArea::vertical()
+                    let reserved = 40.0 + 26.0 * self.cached_bookmarks.len().clamp(1, 5) as f32;
+                    let mut list = egui::ScrollArea::vertical()
                         .id_salt("func_scroll")
-                        .max_height((ui.available_height() - 74.0).max(60.0))
-                        .show_rows(ui, row_height, total, |ui, range| {
-                            if reveal
-                                && let Some(address) = selected_function
-                                && let Some(index) =
-                                    self.cached_func_list.iter().position(|&a| a == address)
-                            {
-                                let step = row_height + ui.spacing().item_spacing.y;
-                                let y = ui.max_rect().top()
-                                    + (index as f32 - range.start as f32) * step;
-                                let rect = egui::Rect::from_min_size(
-                                    egui::pos2(ui.max_rect().left(), y),
-                                    egui::vec2(1.0, row_height),
-                                );
-                                if !ui.clip_rect().y_range().contains(rect.center().y) {
-                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                                }
+                        .max_height((ui.available_height() - reserved).max(60.0));
+                    if changed {
+                        list = list.vertical_scroll_offset(0.0);
+                    }
+                    list.show_rows(ui, row_height, total, |ui, range| {
+                        if reveal
+                            && let Some(address) = selected_function
+                            && let Some(index) =
+                                self.cached_func_list.iter().position(|&a| a == address)
+                        {
+                            let step = row_height + ui.spacing().item_spacing.y;
+                            let y =
+                                ui.max_rect().top() + (index as f32 - range.start as f32) * step;
+                            let rect = egui::Rect::from_min_size(
+                                egui::pos2(ui.max_rect().left(), y),
+                                egui::vec2(1.0, row_height),
+                            );
+                            if !ui.clip_rect().y_range().contains(rect.center().y) {
+                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
                             }
-                            for &addr in &self.cached_func_list[range] {
-                                let func = match project.functions.functions.get(&addr) {
-                                    Some(f) => f,
-                                    None => continue,
+                        }
+                        for &addr in &self.cached_func_list[range] {
+                            let func = match project.functions.functions.get(&addr) {
+                                Some(f) => f,
+                                None => continue,
+                            };
+                            let selected = selected_function == Some(addr);
+                            let (name_resp, toggle) = function_row(
+                                ui,
+                                project,
+                                func,
+                                &self.syntax,
+                                &columns,
+                                row_height,
+                                (selected, self.address_index.imports.contains_key(&addr)),
+                            );
+                            if toggle {
+                                toggle_bookmark = Some(addr);
+                            }
+                            if name_resp.clicked() {
+                                jump = Some(addr);
+                            }
+                            name_resp.context_menu(|ui| {
+                                let label = if project.bookmarks.contains_key(&addr) {
+                                    "Edit bookmark…"
+                                } else {
+                                    "Bookmark with note…"
                                 };
-                                let selected = selected_function == Some(addr);
-                                let name_resp = function_row(
-                                    ui,
-                                    project,
-                                    func,
-                                    &self.syntax,
-                                    &columns,
-                                    row_height,
-                                    (selected, self.address_index.imports.contains_key(&addr)),
-                                );
-                                if name_resp.clicked() {
-                                    jump = Some(addr);
+                                if ui.button(label).clicked() {
+                                    edit_bookmark = Some(addr);
+                                    ui.close();
                                 }
-                                name_resp.context_menu(|ui| {
-                                    if ui.button("Add Tag...").clicked() {
-                                        self.focused_address = Some(addr);
-                                        self.tag_active = true;
-                                        self.tag_input.clear();
-                                        ui.close();
-                                    }
-                                    // Show existing tags with remove option
-                                    if let Some(project) = &self.project
-                                        && let Some(tags) = project.tags.get(&addr)
-                                        && !tags.is_empty()
-                                    {
-                                        ui.separator();
-                                        ui.label(egui::RichText::new("Tags:").strong());
-                                        for tag in tags {
-                                            if ui.button(format!("  x  {}", tag)).clicked() {
-                                                // Will be handled below
-                                                self.focused_address = Some(addr);
-                                                self.tag_input = format!("__remove__{}", tag);
-                                                ui.close();
-                                            }
+                                if ui.button("Add tag…").clicked() {
+                                    self.tag_address = Some(addr);
+                                    self.edit_focus = true;
+                                    self.tag_input.clear();
+                                    ui.close();
+                                }
+                                // Show existing tags with remove option
+                                if let Some(tags) = project.tags.get(&addr)
+                                    && !tags.is_empty()
+                                {
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Tags:").strong());
+                                    for tag in tags {
+                                        if ui.button(format!("  x  {}", tag)).clicked() {
+                                            remove_tag = Some((addr, tag.clone()));
+                                            ui.close();
                                         }
                                     }
-                                });
-                            }
-                        });
+                                }
+                            });
+                        }
+                    });
                 }
 
+                if let Some(project) = &mut self.project {
+                    use re_core::project::UndoCommand;
+                    if let Some(address) = toggle_bookmark {
+                        let before = project.bookmarks.get(&address).cloned();
+                        let after = before.is_none().then(String::new);
+                        project.execute(UndoCommand::SetBookmark {
+                            address,
+                            before,
+                            after,
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some((address, tag)) = remove_tag {
+                        project.execute(UndoCommand::RemoveTag { address, tag });
+                    }
+                }
+                self.show_bookmarks(ui, row_height, &mut jump, &mut edit_bookmark);
+                if let Some(addr) = edit_bookmark {
+                    self.open_bookmark_at(addr);
+                }
                 if let Some(addr) = jump {
                     self.jump_to(addr);
                 }
-
-                // Bookmarks section
-                ui.separator();
-                ui.strong("Bookmarks");
-                let mut bookmark_jump = None;
-                if let Some(project) = &self.project {
-                    if project.bookmarks.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "No bookmarks. {} to add.",
-                                ui.ctx().format_shortcut(&BOOKMARK_SHORTCUT)
-                            ))
-                            .color(self.syntax.text_dim)
-                            .size(12.0),
-                        );
-                    }
-                    for (&addr, note) in &project.bookmarks {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(" B ")
-                                    .background_color(self.syntax.bookmark_badge_bg),
-                            );
-                            let label = if note.is_empty() {
-                                format!("{:08X}", addr)
-                            } else {
-                                format!("{:08X} - {}", addr, note)
-                            };
-                            if ui.selectable_label(self.cursor() == addr, label).clicked() {
-                                bookmark_jump = Some(addr);
-                            }
-                        });
-                    }
-                }
-                if let Some(addr) = bookmark_jump {
-                    self.jump_to(addr);
-                }
             });
+        self.update_function_preferences(ui.ctx(), changed || old_widths != self.function_widths);
+    }
+
+    fn show_bookmarks(
+        &self,
+        ui: &mut egui::Ui,
+        row_height: f32,
+        jump: &mut Option<u64>,
+        edit_bookmark: &mut Option<u64>,
+    ) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Bookmarks");
+            ui.weak(self.cached_bookmarks.len().to_string());
+        });
+        if let Some(project) = &self.project {
+            if self.cached_bookmarks.is_empty() {
+                ui.weak(format!(
+                    "No bookmarks. {} to add.",
+                    ui.ctx().format_shortcut(&BOOKMARK_SHORTCUT)
+                ));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("bookmark_scroll")
+                    .show_rows(ui, row_height, self.cached_bookmarks.len(), |ui, range| {
+                        for &addr in &self.cached_bookmarks[range] {
+                            let Some(note) = project.bookmarks.get(&addr) else {
+                                continue;
+                            };
+                            let name = self
+                                .address_index
+                                .location(project, addr)
+                                .unwrap_or_default();
+                            let text = if note.is_empty() { &name } else { note };
+                            let label = format!(
+                                "{addr:08X}   {}",
+                                truncate_str(text, 80).replace(['\n', '\r'], " ")
+                            );
+                            let row = ui
+                                .add(
+                                    egui::Button::selectable(
+                                        self.cursor() == addr,
+                                        (label, egui::Atom::grow()),
+                                    )
+                                    .min_size(egui::vec2(ui.available_width(), row_height))
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!("{addr:08X}  {name}\n{note}"));
+                            if row.clicked() {
+                                *jump = Some(addr);
+                            }
+                            if row.secondary_clicked() {
+                                *edit_bookmark = Some(addr);
+                            }
+                        }
+                    });
+            }
+        }
     }
 
     fn can_compare_code(&self) -> bool {
@@ -2880,6 +2740,162 @@ impl SleuthreApp {
     }
 }
 
+fn function_filters(
+    ui: &mut egui::Ui,
+    options: &mut FunctionOptions,
+    tags: &[String],
+    count: usize,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.strong("Functions");
+        ui.weak(count.to_string());
+        if options.filtered() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.link("Clear filters").clicked() {
+                    options.clear_filters();
+                }
+            });
+        }
+    });
+    let search = ui.add(
+        egui::TextEdit::singleline(&mut options.query)
+            .hint_text("Search name or hex address…")
+            .char_limit(256)
+            .desired_width(f32::INFINITY),
+    ).on_hover_text("Type part of a name or address. Enter opens the first result. Escape clears the search.");
+    let enter = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        options.query.clear();
+    }
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("func_type_filter")
+            .selected_text(options.category.label())
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                for category in Category::ALL {
+                    ui.selectable_value(&mut options.category, category, category.label());
+                }
+            });
+        if !tags.is_empty() {
+            egui::ComboBox::from_id_salt("func_tag_filter")
+                .selected_text(options.tag.as_deref().unwrap_or("All tags"))
+                .width(78.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut options.tag, None, "All tags");
+                    for tag in tags {
+                        if ui
+                            .selectable_label(
+                                options.tag.as_ref() == Some(tag),
+                                truncate_str(tag, 48),
+                            )
+                            .clicked()
+                        {
+                            options.tag = Some(tag.clone());
+                        }
+                    }
+                });
+        }
+        ui.toggle_value(&mut options.bookmarked, "Bookmarked")
+            .on_hover_text("Only functions bookmarked at their entry address");
+    });
+    ui.separator();
+
+    enter
+}
+
+fn function_columns(
+    ui: &mut egui::Ui,
+    options: &mut FunctionOptions,
+    widths: &mut [f32; 3],
+) -> [f32; 4] {
+    let width = (ui.available_width() - 10.0 - BOOKMARK_WIDTH).max(186.0);
+    let [address, size, refs] = *widths;
+    // Give the address enough room even when the sidebar is narrow.
+    let name_min = (width - 150.0).clamp(52.0, 78.0);
+    let scale = ((width - name_min) / (address + size + refs)).min(1.0);
+    let columns = [
+        address * scale,
+        width - (address + size + refs) * scale,
+        size * scale,
+        refs * scale,
+    ];
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(BOOKMARK_WIDTH);
+        for (i, (label, sort)) in [
+            ("Address", Sort::Address),
+            ("Name", Sort::Name),
+            ("Size", Sort::Size),
+            ("Xrefs", Sort::XrefsIn),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let arrow = if options.column() != Some(sort) {
+                ""
+            } else if options.ascending {
+                " ↑"
+            } else {
+                " ↓"
+            };
+            let heading = match sort {
+                Sort::Address if columns[i] < 72.0 => "Addr",
+                Sort::XrefsIn if columns[i] < 42.0 => "Refs",
+                _ => label,
+            };
+            let response = ui.add_sized(
+                [columns[i], 22.0],
+                egui::Button::new(
+                    egui::RichText::new(format!("{heading}{arrow}"))
+                        .size(12.0)
+                        .strong(),
+                )
+                .frame(false)
+                .truncate(),
+            );
+            let response = response.on_hover_text(match sort {
+                Sort::Address => "Sort by entry address",
+                Sort::Name => "Sort by function name",
+                Sort::Size => "Sort by size in bytes (hex)",
+                Sort::XrefsIn => "Sort by incoming reference count",
+            });
+            if response.clicked() {
+                options.select_column(sort);
+            }
+            if i < 3 {
+                let rect = response.rect;
+                ui.painter().vline(
+                    rect.right(),
+                    rect.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                let handle = ui
+                    .interact(
+                        egui::Rect::from_center_size(
+                            rect.right_center(),
+                            egui::vec2(8.0, rect.height()),
+                        ),
+                        ui.scope_id().with(("column", i)),
+                        egui::Sense::drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text("Drag to resize column");
+                if handle.dragged() {
+                    let delta = handle.drag_delta().x * if i == 0 { 1.0 } else { -1.0 };
+                    widths[i] = (widths[i] + delta).clamp(if i == 0 { 68.0 } else { 38.0 }, 170.0);
+                }
+            }
+        }
+    });
+    ui.separator();
+
+    columns
+}
+
+const BOOKMARK_WIDTH: f32 = 22.0;
+
 fn function_row(
     ui: &mut egui::Ui,
     project: &re_core::project::Project,
@@ -2888,7 +2904,7 @@ fn function_row(
     columns: &[f32; 4],
     row_height: f32,
     (selected, library): (bool, bool),
-) -> egui::Response {
+) -> (egui::Response, bool) {
     let addr = func.start_address;
     let width: f32 = columns.iter().sum();
     let addr_label = format!("{addr:08X}");
@@ -2912,9 +2928,70 @@ fn function_row(
     } else {
         format!("{} · {tags}", func.name)
     };
-    let name_resp = ui.add_sized(
-        [width, row_height],
-        egui::Button::selectable(selected, egui::Atom::grow()).frame_when_inactive(selected),
+    let (mut slot, _) = ui.allocate_exact_size(
+        egui::vec2(width + BOOKMARK_WIDTH, row_height),
+        egui::Sense::hover(),
+    );
+    let icon = egui::Rect::from_min_size(slot.min, egui::vec2(BOOKMARK_WIDTH, row_height));
+    let marked = project.bookmarks.contains_key(&addr);
+    let hint = if marked {
+        "Remove function bookmark and note (Undo restores both)"
+    } else {
+        "Bookmark function"
+    };
+    let bookmark = ui
+        .interact(
+            icon,
+            ui.scope_id().with(("bookmark", addr)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    bookmark.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            marked,
+            format!("{hint} {addr_label}"),
+        )
+    });
+    let color = if marked {
+        syntax.label
+    } else if bookmark.hovered() {
+        syntax.link
+    } else {
+        syntax.text_dim.gamma_multiply(0.65)
+    };
+    let points = [
+        (-4.5, 6.0),
+        (-4.5, -6.0),
+        (4.5, -6.0),
+        (4.5, 6.0),
+        (0.0, 2.5),
+    ]
+    .map(|(x, y)| icon.center() + egui::vec2(x, y));
+    if marked {
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![points[0], points[1], points[2], points[4]],
+            color,
+            egui::Stroke::NONE,
+        ));
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![points[2], points[3], points[4]],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+    ui.painter().add(egui::Shape::closed_line(
+        points.to_vec(),
+        egui::Stroke::new(1.2, color),
+    ));
+    slot.min.x = icon.right();
+    let name_resp = ui.place(
+        slot,
+        egui::Button::selectable(selected, egui::Atom::grow())
+            .min_size(slot.size())
+            .frame_when_inactive(selected),
     );
     name_resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2946,28 +3023,24 @@ fn function_row(
         let painter = ui
             .painter()
             .with_clip_rect(cell.shrink2(egui::vec2(3.0, 0.0)));
-        if i >= 2 {
-            painter.text(
-                cell.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font,
-                color,
-            );
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, color);
+        job.wrap.max_width = (cell.width() - 8.0).max(1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        let left = if i >= 2 {
+            cell.center().x - galley.size().x * 0.5
         } else {
-            painter.text(
-                cell.left_center() + egui::vec2(5.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                label,
-                font,
-                color,
-            );
-        }
+            cell.left() + 5.0
+        };
+        let top = cell.center().y - galley.size().y * 0.5;
+        painter.galley(egui::pos2(left, top), galley, color);
         x += columns[i];
     }
-    name_resp.on_hover_text(format!(
+    let response = name_resp.on_hover_text(format!(
         "{addr_label}  {name}\nSize {size_label} · {count} incoming references"
-    ))
+    ));
+    (response, bookmark.clicked())
 }
 
 /// Case-insensitive subsequence match

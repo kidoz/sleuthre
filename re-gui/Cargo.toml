@@ -9,6 +9,7 @@ re-core = { workspace = true }
 eframe = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 rfd = { workspace = true }
 uuid = { workspace = true }

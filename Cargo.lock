@@ -3209,6 +3209,7 @@ dependencies = [
  "re-core",
  "rfd",
  "rhai",
+ "serde",
  "serde_json",
  "tempfile",
  "uuid",

@@ -6,6 +6,8 @@ use re_core::analysis::{pipeline::AnalysisResult, triage::TriageReport};
 
 use crate::app::{SleuthreApp, ToastKind};
 use crate::theme::ThemeMode;
+use crate::views::functions::FunctionOptions;
+use re_core::project::Project;
 
 pub(crate) enum Transition {
     Quit,
@@ -27,6 +29,8 @@ pub(crate) struct Workspace {
     pub title: String,
     pub settings: Option<PathBuf>,
     pub show_shortcuts: bool,
+    function_views: Vec<(PathBuf, FunctionOptions)>,
+    preferences_due: Option<f64>,
 }
 
 impl Workspace {
@@ -41,7 +45,7 @@ impl Workspace {
         list.truncate(8);
     }
 
-    fn write(&self, theme: ThemeMode) -> io::Result<()> {
+    fn write(&self, theme: ThemeMode, widths: [f32; 3]) -> io::Result<()> {
         let Some(path) = &self.settings else {
             return Ok(());
         };
@@ -52,6 +56,8 @@ impl Workspace {
             "theme": format!("{theme:?}"),
             "inspector": self.inspector,
             "compact": self.compact,
+            "function_views": self.function_views,
+            "function_widths": widths,
             "recent": self.recent.iter().filter_map(|p| p.to_str()).collect::<Vec<_>>(),
             "recovery": self.recovery.iter().filter_map(|p| p.to_str()).collect::<Vec<_>>(),
         });
@@ -68,7 +74,7 @@ impl SleuthreApp {
         let Ok(file) = std::fs::File::open(path) else {
             return;
         };
-        let Ok(value) =
+        let Ok(mut value) =
             serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(file, 128 * 1024))
         else {
             return;
@@ -88,6 +94,22 @@ impl SleuthreApp {
         self.workspace.recovery = paths("recovery");
         self.workspace.inspector = value["inspector"].as_bool().unwrap_or_default();
         self.workspace.compact = value["compact"].as_bool().unwrap_or_default();
+        if let Ok(widths) = serde_json::from_value::<[f32; 3]>(value["function_widths"].take())
+            && widths.iter().all(|w| w.is_finite())
+        {
+            self.function_widths = [
+                widths[0].clamp(68.0, 170.0),
+                widths[1].clamp(38.0, 170.0),
+                widths[2].clamp(38.0, 170.0),
+            ];
+        }
+        self.workspace.function_views = value["function_views"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .take(16)
+            .collect();
         self.theme_mode = match value["theme"].as_str() {
             Some("Light") => ThemeMode::Light,
             Some("Solarized") => ThemeMode::Solarized,
@@ -96,8 +118,60 @@ impl SleuthreApp {
         self.theme_changed = true;
     }
 
+    pub(crate) fn restore_function_options(&mut self, project: &Project) {
+        if self.workspace.preferences_due.is_some() {
+            self.store_workspace();
+        }
+        let key = project.database_path().unwrap_or(&project.path);
+        self.function_options = self
+            .workspace
+            .function_views
+            .iter()
+            .find(|(path, _)| path == key)
+            .map(|(_, options)| options.clone())
+            .unwrap_or_default();
+        self.cached_function_options
+            .clone_from(&self.function_options);
+    }
+
+    pub(crate) fn update_function_preferences(&mut self, ctx: &egui::Context, changed: bool) {
+        let now = ctx.input(|i| i.time);
+        if changed {
+            self.workspace.preferences_due = Some(now + 0.4);
+        }
+        if let Some(due) = self.workspace.preferences_due {
+            if now >= due {
+                self.store_workspace();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+            }
+        }
+    }
+
     pub(crate) fn store_workspace(&mut self) {
-        if let Err(e) = self.workspace.write(self.theme_mode) {
+        self.workspace.preferences_due = None;
+        if let Some(project) = &self.project {
+            let key = project.database_path().unwrap_or(&project.path);
+            let views = &mut self.workspace.function_views;
+            views.retain(|(path, _)| path != key);
+            // Bound the local history and keep oversized or non-UTF-8 values
+            // from preventing the rest of the workspace settings from loading.
+            if self.function_options != FunctionOptions::default()
+                && key
+                    .to_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 2048)
+                && self.function_options.query.len() <= 1024
+                && self
+                    .function_options
+                    .tag
+                    .as_ref()
+                    .is_none_or(|t| t.len() <= 1024)
+            {
+                views.insert(0, (key.to_owned(), self.function_options.clone()));
+                views.truncate(16);
+            }
+        }
+        if let Err(e) = self.workspace.write(self.theme_mode, self.function_widths) {
             self.add_toast(
                 ToastKind::Warning,
                 format!("Cannot save workspace settings: {e}"),
@@ -190,6 +264,9 @@ impl SleuthreApp {
     pub(crate) fn handle_transition(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.workspace.closing {
             if !self.has_edits() && self.reanalysis_receiver.is_none() {
+                if self.workspace.preferences_due.is_some() {
+                    self.store_workspace();
+                }
                 self.workspace.closing = true;
                 return;
             }
@@ -241,6 +318,9 @@ impl SleuthreApp {
         }
         match self.workspace.pending.take() {
             Some(Transition::Quit) => {
+                if self.workspace.preferences_due.is_some() {
+                    self.store_workspace();
+                }
                 self.workspace.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -273,6 +353,34 @@ mod tests {
         });
         app.project = Some(project);
         app
+    }
+
+    #[test]
+    fn function_filters_follow_each_saved_project_and_widths_follow_the_workspace() {
+        use crate::views::functions::{Category, Sort};
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.slre");
+        let second = dir.path().join("second.slre");
+        let mut app = edited(dir.path());
+        assert!(app.save_to(&second));
+        app.function_options.query = "worker".to_owned();
+        app.function_options.category = Category::Exports;
+        app.function_options.bookmarked = true;
+        app.function_options.select_column(Sort::Size);
+        app.function_widths = [103.0, 53.0, 46.0];
+        assert!(app.save_to(&first));
+        let mut restored = SleuthreApp::default();
+        restored.restore_workspace(dir.path().join("workspace.json"));
+        restored.load_project_from_path(&first);
+        assert!(restored.function_options == app.function_options);
+        assert_eq!(restored.function_widths, app.function_widths);
+        restored.function_options.query = "new search".into();
+        restored.update_function_preferences(&egui::Context::default(), true);
+        restored.load_project_from_path(&second);
+        assert!(restored.function_options == FunctionOptions::default());
+        assert_eq!(restored.function_widths, app.function_widths);
+        restored.load_project_from_path(&first);
+        assert_eq!(restored.function_options.query, "new search");
     }
 
     fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {

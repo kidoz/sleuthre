@@ -10,6 +10,7 @@ mod diff;
 mod disassembly;
 mod entropy;
 mod exports;
+pub(crate) mod functions;
 mod graph;
 pub(crate) mod graph_navigation;
 pub(crate) mod graph_utils;

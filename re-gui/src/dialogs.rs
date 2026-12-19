@@ -195,7 +195,6 @@ impl SleuthreApp {
         self.show_goto_dialog(ctx);
         self.show_bookmark_dialog(ctx);
         self.show_tag_dialog(ctx);
-        self.handle_tag_removal();
         self.show_search_dialog(ctx);
         self.show_findings_window(ctx);
         self.show_create_struct_dialog(ctx);
@@ -793,9 +792,10 @@ impl SleuthreApp {
                 if let Some(p) = &mut self.project {
                     if ui.button("Save").clicked() || enter {
                         if p.bookmarks.get(&address) != Some(&self.bookmark_input) {
-                            p.execute(UndoCommand::AddBookmark {
+                            p.execute(UndoCommand::SetBookmark {
                                 address,
-                                note: self.bookmark_input.clone(),
+                                before: p.bookmarks.get(&address).cloned(),
+                                after: Some(self.bookmark_input.clone()),
                             });
                         }
                         ui.close();
@@ -821,71 +821,59 @@ impl SleuthreApp {
     }
 
     fn show_tag_dialog(&mut self, ctx: &egui::Context) {
-        if !self.tag_active {
-            return;
-        }
-        let addr = self.focused_address.unwrap_or(self.current_address);
-        egui::Window::new("Add Tag")
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label(format!("Address: {:08X}", addr));
-                // Show existing tags
-                if let Some(project) = &self.project
-                    && let Some(tags) = project.tags.get(&addr)
-                    && !tags.is_empty()
-                {
-                    ui.label(format!("Current: {}", tags.join(", ")));
+        let Some(addr) = self.tag_address else { return };
+        let modal = egui::Modal::new(egui::Id::unique("function_tag")).show(ctx, |ui| {
+            ui.heading("Add tag");
+            ui.monospace(format!("Address {addr:08X}"));
+            let Some(project) = &mut self.project else {
+                ui.close();
+                return;
+            };
+            let tags = project.tags.get(&addr);
+            if let Some(tags) = tags
+                && !tags.is_empty()
+            {
+                ui.label(format!("Current tags {}", tags.join(", ")));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for tag in [
+                    "crypto",
+                    "network",
+                    "init",
+                    "suspicious",
+                    "interesting",
+                    "vuln",
+                ] {
+                    if ui.small_button(tag).clicked() {
+                        self.tag_input = tag.to_string();
+                        self.edit_focus = true;
+                    }
                 }
-                // Suggest common tags
-                ui.horizontal(|ui| {
-                    for tag in &[
-                        "crypto",
-                        "network",
-                        "init",
-                        "suspicious",
-                        "interesting",
-                        "vuln",
-                    ] {
-                        if ui.small_button(*tag).clicked() {
-                            self.tag_input = tag.to_string();
-                        }
-                    }
-                });
-                ui.label("Tag:");
-                ui.text_edit_singleline(&mut self.tag_input);
-                ui.horizontal(|ui| {
-                    if ui.button("Add").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        let tag = self.tag_input.trim().to_string();
-                        if !tag.is_empty() {
-                            if let Some(ref mut project) = self.project {
-                                project.execute(UndoCommand::AddTag { address: addr, tag });
-                            }
-                            self.cached_func_list_dirty = true;
-                        }
-                        self.tag_active = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.tag_active = false;
-                    }
-                });
             });
-    }
-
-    fn handle_tag_removal(&mut self) {
-        if !self.tag_input.starts_with("__remove__") {
-            return;
+            let enter = edit_text(ui, &mut self.tag_input, &mut self.edit_focus);
+            let tag = self.tag_input.trim();
+            let duplicate = tags.is_some_and(|tags| tags.iter().any(|t| t == tag));
+            if duplicate {
+                ui.weak("This function already has that tag.");
+            }
+            ui.horizontal(|ui| {
+                let enabled = !tag.is_empty() && !duplicate;
+                if ui.add_enabled(enabled, egui::Button::new("Add")).clicked() || (enabled && enter)
+                {
+                    project.execute(UndoCommand::AddTag {
+                        address: addr,
+                        tag: tag.to_owned(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if modal.should_close() {
+            self.tag_address = None;
         }
-        let tag = self
-            .tag_input
-            .strip_prefix("__remove__")
-            .unwrap()
-            .to_string();
-        let addr = self.focused_address.unwrap_or(self.current_address);
-        if let Some(ref mut project) = self.project {
-            project.execute(UndoCommand::RemoveTag { address: addr, tag });
-        }
-        self.tag_input.clear();
-        self.cached_func_list_dirty = true;
     }
 
     fn show_search_dialog(&mut self, ctx: &egui::Context) {

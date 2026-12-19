@@ -8,6 +8,7 @@ use re_core::project::{ActionKind, PendingAction, Project};
 use uuid::Uuid;
 
 use crate::theme::{SyntaxColors, ThemeMode};
+use crate::views::functions::FunctionOptions;
 use re_core::analysis::passes::{MsvcPatternPass, SuspiciousNamePass};
 
 pub(crate) struct SleuthreApp {
@@ -23,7 +24,6 @@ pub(crate) struct SleuthreApp {
     pub(crate) disasm: Option<Disassembler>,
     pub(crate) current_cfg: Option<ControlFlowGraph>,
     pub(crate) output: String,
-    pub(crate) function_filter: String,
     pub(crate) revealed_function: Option<u64>,
     pub(crate) string_filter: String,
     pub(crate) active_tab: Tab,
@@ -138,29 +138,23 @@ pub(crate) struct SleuthreApp {
     pub(crate) output_panel_visible: bool,
     pub(crate) output_panel_height: f32,
 
-    // Functions list sorting/filtering
-    pub(crate) func_sort_column: FunctionSortColumn,
-    pub(crate) func_sort_ascending: bool,
-    pub(crate) func_type_filter: FunctionTypeFilter,
+    pub(crate) function_options: FunctionOptions,
+    pub(crate) cached_function_options: FunctionOptions,
+    pub(crate) cached_function_tags: Vec<String>,
+    pub(crate) cached_bookmarks: Vec<u64>,
 
     // Navigation band layer
     pub(crate) nav_band_layer: NavBandLayer,
 
     // Tags
-    pub(crate) func_tag_filter: Option<String>,
-    pub(crate) tag_active: bool,
+    pub(crate) tag_address: Option<u64>,
     pub(crate) tag_input: String,
-    pub(crate) cached_func_tag_filter: Option<String>,
 
     // Cached sorted/filtered function list (addresses only).
     // Rebuilt only when filter/sort/type changes or functions are modified.
     pub(crate) cached_func_list: Vec<u64>,
     pub(crate) cached_func_list_dirty: bool,
     // Snapshot of the inputs that produced the cache, for invalidation.
-    pub(crate) cached_func_filter: String,
-    pub(crate) cached_func_sort_col: FunctionSortColumn,
-    pub(crate) cached_func_sort_asc: bool,
-    pub(crate) cached_func_type_filter: FunctionTypeFilter,
     pub(crate) cached_func_count: usize,
 
     // Cached disassembly for the visible window
@@ -470,21 +464,6 @@ pub(crate) enum SearchMode {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-pub(crate) enum FunctionSortColumn {
-    Address,
-    Name,
-    Size,
-    XrefsIn,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-pub(crate) enum FunctionTypeFilter {
-    All,
-    User,
-    Library,
-}
-
-#[derive(PartialEq, Clone, Copy)]
 pub(crate) enum NavBandLayer {
     Segments,
     Functions,
@@ -592,7 +571,6 @@ impl Default for SleuthreApp {
                  Analysis subsystem has been initialized.\n"
             )
             .to_owned(),
-            function_filter: String::new(),
             revealed_function: None,
             string_filter: String::new(),
             active_tab: Tab::Disassembly,
@@ -681,20 +659,15 @@ impl Default for SleuthreApp {
             last_save_time: 0.0,
             output_panel_visible: false,
             output_panel_height: 150.0,
-            func_sort_column: FunctionSortColumn::Address,
-            func_sort_ascending: true,
-            func_type_filter: FunctionTypeFilter::All,
+            function_options: Default::default(),
+            cached_function_options: Default::default(),
+            cached_function_tags: Vec::new(),
+            cached_bookmarks: Vec::new(),
             nav_band_layer: NavBandLayer::Segments,
-            func_tag_filter: None,
-            tag_active: false,
+            tag_address: None,
             tag_input: String::new(),
-            cached_func_tag_filter: None,
             cached_func_list: Vec::new(),
             cached_func_list_dirty: true,
-            cached_func_filter: String::new(),
-            cached_func_sort_col: FunctionSortColumn::Address,
-            cached_func_sort_asc: true,
-            cached_func_type_filter: FunctionTypeFilter::All,
             cached_func_count: 0,
             disasm_cache: Vec::new(),
             disasm_cache_base: u64::MAX,
@@ -1159,13 +1132,12 @@ impl SleuthreApp {
         self.last_edit = project.edit_generation();
         self.last_save_time = 0.0;
         self.approval_queue_open = !project.pending_actions().is_empty();
-        self.function_filter.clear();
-        self.func_tag_filter = None;
-        self.func_type_filter = FunctionTypeFilter::All;
+        self.restore_function_options(&project);
+        self.revealed_function = None;
         self.command_bar_active = false;
         self.command_bar_input.clear();
         self.command_bar_results.clear();
-        self.tag_active = false;
+        self.tag_address = None;
         self.tag_input.clear();
         self.editing_struct = None;
         self.import_symbols_active = false;
@@ -1508,7 +1480,7 @@ impl SleuthreApp {
             || self.goto_active
             || self.bookmark_address.is_some()
             || self.search_active
-            || self.tag_active
+            || self.tag_address.is_some()
     }
 
     pub(crate) fn focus_or_open_tab(&mut self, tab: Tab) {
@@ -1858,6 +1830,114 @@ mod tests {
     }
 
     #[test]
+    fn function_ribbon_toggles_without_jumping_and_updates_filtered_rows() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = 0x140001000;
+        app.focused_address = Some(address + 4);
+        let ribbon = |app: &mut SleuthreApp| {
+            draw(app, &ctx, 800.0, vec![]);
+            let frame = draw(app, &ctx, 800.0, vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(p)
+                        if p.closed && p.points.len() == 5 && p.points[0].x < 32.0 =>
+                    {
+                        Some(egui::Rect::from_points(&p.points).center())
+                    }
+                    _ => None,
+                })
+                .expect("function bookmark ribbon");
+            click_at(app, &ctx, 800.0, pos);
+        };
+        ribbon(&mut app);
+        assert!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .bookmarks
+                .contains_key(&address)
+        );
+        click(&mut app, &ctx, "Bookmarked");
+        assert_eq!(app.cached_func_list, [address]);
+        ribbon(&mut app);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.cached_func_list.is_empty());
+        assert_eq!(app.cursor(), address + 4);
+        app.project.as_mut().unwrap().undo().unwrap();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(app.cached_func_list, [address]);
+        assert_eq!(app.cached_bookmarks, [address]);
+    }
+
+    #[test]
+    fn tag_dialog_keeps_the_row_target_and_rejects_duplicates() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = 0x140001000;
+        app.focused_address = Some(address + 4);
+        for duplicate in [false, true] {
+            app.tag_address = Some(address);
+            app.tag_input = "review".into();
+            app.edit_focus = true;
+            let before = app.project.as_ref().unwrap().edit_generation();
+            draw(&mut app, &ctx, 800.0, vec![]);
+            draw(&mut app, &ctx, 800.0, vec![]);
+            draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+            let project = app.project.as_ref().unwrap();
+            assert_eq!(project.tags[&address], ["review"]);
+            assert_eq!(project.edit_generation() == before, duplicate);
+            assert_eq!(app.tag_address.is_some(), duplicate);
+            assert_eq!(app.cursor(), address + 4);
+        }
+    }
+
+    #[test]
+    fn undoing_a_bookmark_note_edit_restores_the_original_note() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = 0x140001000;
+        app.project
+            .as_mut()
+            .unwrap()
+            .bookmarks
+            .insert(address, "original".into());
+        app.bookmark_address = Some(address);
+        app.bookmark_input = "revised".into();
+        app.edit_focus = true;
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        let project = app.project.as_mut().unwrap();
+        assert_eq!(project.bookmarks[&address], "revised");
+        project.undo().unwrap();
+        assert_eq!(project.bookmarks[&address], "original");
+    }
+
+    #[test]
+    fn function_search_enter_navigates_and_escape_clears() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focused_address = Some(0x140001004);
+        click(&mut app, &ctx, "Search name or hex address…");
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("0x140001000".into())],
+        );
+        assert_eq!(app.cursor(), 0x140001004);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), 0x140001000);
+        click(&mut app, &ctx, "0x140001000");
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.function_options.query.is_empty());
+        assert_eq!(app.cursor(), 0x140001000);
+    }
+
+    #[test]
     fn jumping_reveals_offscreen_function_without_changing_filters() {
         let mut app = fixture();
         let ctx = egui::Context::default();
@@ -1870,7 +1950,7 @@ mod tests {
             f.end_address = Some(f.start_address + 1);
             project.functions.add_function(f);
         }
-        app.function_filter = "worker".to_owned();
+        app.function_options.query = "worker".to_owned();
         draw(&mut app, &ctx, 800.0, vec![]);
         app.jump_to(template.start_address + 84);
         let mut visible = false;
@@ -1883,7 +1963,7 @@ mod tests {
             }
         }
         assert!(visible);
-        assert_eq!(app.function_filter, "worker");
+        assert_eq!(app.function_options.query, "worker");
     }
 
     #[test]
