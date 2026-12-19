@@ -12,8 +12,10 @@ use crate::theme::{SyntaxColors, ThemeMode};
 use re_core::analysis::passes::{MsvcPatternPass, SuspiciousNamePass};
 
 pub(crate) struct SleuthreApp {
+    pub(crate) workspace: crate::workspace::Workspace,
     pub(crate) cfg_target: Option<u64>,
     pub(crate) decompiled_target: Option<u64>,
+    pub(crate) last_edit: u64,
     pub(crate) deferred_tab: Option<Tab>,
     pub(crate) edit_focus: bool,
     pub(crate) disasm_error: Option<String>,
@@ -556,8 +558,10 @@ impl Drop for SleuthreApp {
 impl Default for SleuthreApp {
     fn default() -> Self {
         Self {
+            workspace: Default::default(),
             cfg_target: None,
             decompiled_target: None,
+            last_edit: 0,
             deferred_tab: None,
             edit_focus: false,
             disasm_error: None,
@@ -887,47 +891,11 @@ impl SleuthreApp {
                     self.load_stage = Some(s);
                 }
                 LoadProgress::Done(Ok(result)) => {
-                    let (mut result, report) = *result;
-                    // Create a fresh Disassembler on the main thread
-                    // (Capstone is !Send so it cannot come from the worker)
-                    self.disasm = result.project.disassembler().ok();
-                    self.current_address =
-                        project_start_address(&result.project).unwrap_or(result.entry_point);
-                    self.func_xref_counts = result.func_xref_counts;
-                    if !result.findings.is_empty() {
-                        self.add_toast(
-                            ToastKind::Success,
-                            format!("Analysis found {} items", result.findings.len()),
-                        );
-                    }
-                    self.add_toast(
-                        ToastKind::Success,
-                        format!("Loaded '{}'", result.project.name),
-                    );
-                    self.output.push_str(&result.summary);
-                    self.output.push('\n');
-                    result.project.triage_report = Some(std::sync::Arc::new(report));
-                    self.set_project(result.project);
-                    self.plugin_findings = result.findings;
-                    // Compute entropy map
-                    if let Some(ref project) = self.project {
-                        self.entropy_map = Some(re_core::analysis::entropy::compute_entropy_map(
-                            &project.memory_map,
-                            256,
-                            256,
-                        ));
-                    }
-                    // Build the DWARF stack-unwinder from the binary so the
-                    // debugger panel can walk frames without requiring frame
-                    // pointers. Best-effort: a binary without `.eh_frame`
-                    // simply leaves the option as `None`.
-                    self.debugger_unwinder = None;
-                    if let Some(ref project) = self.project
-                        && project.raw_mapping.is_none()
-                        && let Ok(bytes) = re_core::loader::read_binary(&project.path)
-                    {
-                        self.debugger_unwinder =
-                            re_core::debuginfo::unwind::StackUnwinder::from_bytes(&bytes);
+                    self.raw_dialog = None;
+                    if self.has_edits() {
+                        self.request_transition(crate::workspace::Transition::Replace(result));
+                    } else {
+                        self.install_analysis(*result);
                     }
                     self.load_receiver = None;
                     self.load_stage = None;
@@ -1066,32 +1034,49 @@ impl SleuthreApp {
         self.load_receiver.is_some() || self.reanalysis_receiver.is_some()
     }
 
-    pub(crate) fn save_project(&mut self) {
-        if self.project.is_none() {
-            self.add_toast(ToastKind::Warning, "No project to save.".into());
-            return;
+    pub(crate) fn install_analysis(
+        &mut self,
+        result: (re_core::analysis::pipeline::AnalysisResult, TriageReport),
+    ) {
+        let (mut result, report) = result;
+        // Create a fresh Disassembler on the main thread
+        // (Capstone is !Send so it cannot come from the worker)
+        self.disasm = result.project.disassembler().ok();
+        self.current_address = project_start_address(&result.project).unwrap_or(result.entry_point);
+        self.func_xref_counts = result.func_xref_counts;
+        if !result.findings.is_empty() {
+            self.add_toast(
+                ToastKind::Success,
+                format!("Analysis found {} items", result.findings.len()),
+            );
         }
-
-        let file_dialog = rfd::FileDialog::new().add_filter("Sleuthre Project", &["slre"]);
-        if let Some(path) = file_dialog.save_file() {
-            self.remember_view_address();
-            let Some(project) = &mut self.project else {
-                return;
-            };
-            match project.save(&path) {
-                Ok(()) => {
-                    self.add_toast(
-                        ToastKind::Success,
-                        format!("Project saved to '{}'", path.display()),
-                    );
-                    self.output
-                        .push_str(&format!("Project saved to '{}'.\n", path.display()));
-                }
-                Err(e) => {
-                    self.add_toast(ToastKind::Error, format!("Save error: {}", e));
-                    self.output.push_str(&format!("Save error: {}\n", e));
-                }
-            }
+        self.add_toast(
+            ToastKind::Success,
+            format!("Loaded '{}'", result.project.name),
+        );
+        self.output.push_str(&result.summary);
+        self.output.push('\n');
+        result.project.triage_report = Some(std::sync::Arc::new(report));
+        self.set_project(result.project);
+        self.plugin_findings = result.findings;
+        // Compute entropy map
+        if let Some(ref project) = self.project {
+            self.entropy_map = Some(re_core::analysis::entropy::compute_entropy_map(
+                &project.memory_map,
+                256,
+                256,
+            ));
+        }
+        // Build the DWARF stack-unwinder from the binary so the
+        // debugger panel can walk frames without requiring frame
+        // pointers. Best-effort: a binary without `.eh_frame`
+        // simply leaves the option as `None`.
+        self.debugger_unwinder = None;
+        if let Some(ref project) = self.project
+            && project.raw_mapping.is_none()
+            && let Ok(bytes) = re_core::loader::read_binary(&project.path)
+        {
+            self.debugger_unwinder = re_core::debuginfo::unwind::StackUnwinder::from_bytes(&bytes);
         }
     }
 
@@ -1109,7 +1094,7 @@ impl SleuthreApp {
             .add_filter("Sleuthre Project", &["slre"])
             .pick_file()
         {
-            self.load_project_from_path(&path);
+            self.request_transition(crate::workspace::Transition::Load(path));
         }
     }
 
@@ -1123,9 +1108,10 @@ impl SleuthreApp {
                 self.output
                     .push_str(&format!("Project loaded from '{}'.\n", path.display()));
                 self.disasm = project.disassembler().ok();
-                self.approval_queue_open = !project.pending_actions().is_empty();
                 self.current_address = project_start_address(&project).unwrap_or_default();
+                self.entropy_map = None;
                 self.set_project(project);
+                self.remember_loaded_project(path);
             }
             Err(e) => {
                 self.add_toast(ToastKind::Error, format!("Load error: {}", e));
@@ -1144,7 +1130,32 @@ impl SleuthreApp {
         self.collab_status = None;
         self.collab_dialog_active = false;
         self.last_published_undo_idx = 0;
+        self.workspace.named = project.database_path().is_some();
+        self.workspace.saved_generation = project.edit_generation();
+        self.last_edit = project.edit_generation();
+        self.last_save_time = 0.0;
+        self.approval_queue_open = !project.pending_actions().is_empty();
+        self.function_filter.clear();
+        self.func_tag_filter = None;
+        self.func_type_filter = FunctionTypeFilter::All;
+        self.command_bar_input.clear();
+        self.command_bar_results.clear();
+        self.tag_active = false;
+        self.tag_input.clear();
+        self.editing_struct = None;
+        self.import_symbols_active = false;
+        self.create_struct_active = false;
+        self.create_enum_active = false;
+        self.edit_field_active = false;
+        self.rename_type_active = false;
+        self.class_edit_active = false;
+        self.overlay_add_active = false;
+        self.reanalyze_active = false;
+        self.search_active = false;
         self.project = Some(project);
+        self.debugger_unwinder = None;
+        self.deferred_tab = None;
+        self.focus_or_open_tab(Tab::Disassembly);
         self.merge_dialog = None;
         self.raw_dialog = None;
         self.pending_triage_finding = None;
@@ -1387,7 +1398,20 @@ impl SleuthreApp {
     }
 
     pub(crate) fn any_modal_active(&self) -> bool {
-        self.merge_dialog.is_some()
+        self.workspace.pending.is_some()
+            || self.is_loading()
+            || self.create_struct_active
+            || self.editing_struct.is_some()
+            || self.edit_field_active
+            || self.rename_type_active
+            || self.create_enum_active
+            || self.reanalyze_active
+            || self.overlay_add_active
+            || self.import_symbols_active
+            || self.class_edit_active
+            || self.collab_dialog_active
+            || self.workspace.show_shortcuts
+            || self.merge_dialog.is_some()
             || self.raw_dialog.is_some()
             || self.rename_address.is_some()
             || self.comment_address.is_some()

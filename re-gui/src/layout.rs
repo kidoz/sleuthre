@@ -7,6 +7,14 @@ use crate::app::{
 };
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
 
+const SAVE_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+const SAVE_AS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::S,
+);
+const OPEN_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
 const GOTO_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::G);
 const PALETTE_SHORTCUT: egui::KeyboardShortcut =
@@ -112,31 +120,62 @@ impl eframe::App for SleuthreApp {
             self.last_save_time = now;
         }
 
-        if now - self.last_save_time > 300.0 {
-            // 5 minutes
-            self.remember_view_address();
-            if let Some(ref mut project) = self.project {
-                match project.autosave() {
-                    Ok(path) => self.add_toast(
-                        crate::app::ToastKind::Info,
-                        format!("Auto-saved to {}", path.display()),
-                    ),
-                    Err(e) => self.add_toast(
-                        crate::app::ToastKind::Error,
-                        format!("Auto-save failed: {e}"),
-                    ),
-                }
+        if now - self.last_save_time > 300.0
+            && !self.is_loading()
+            && self.workspace.pending.is_none()
+        {
+            if self.has_edits() || self.workspace.named {
+                self.autosave_project();
             }
             self.last_save_time = now;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        if let Some(project) = &self.project
+            && project.edit_generation() != self.last_edit
+        {
+            self.last_edit = project.edit_generation();
+            self.cached_func_list_dirty = true;
+            self.decompiled_target = None;
+            self.cfg_target = None;
+            self.current_cfg = None;
+            // Keep the base so refreshing an edit doesn't reset the scroll position.
+            self.disasm_cache.clear();
+        }
+        let title = self
+            .project
+            .as_ref()
+            .map(|p| {
+                format!(
+                    "Sleuthre — {}{}",
+                    p.name,
+                    if self.has_edits() { " •" } else { "" }
+                )
+            })
+            .unwrap_or_else(|| "Sleuthre".into());
+        if self.workspace.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.workspace.title = title;
         }
 
         // Keyboard shortcuts (only when no modal is active)
         if !self.any_modal_active() {
-            if ctx.input_mut(|i| i.consume_shortcut(&GOTO_SHORTCUT)) {
+            if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
+                self.open_binary(&ctx);
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&SAVE_AS_SHORTCUT))
+            {
+                self.save_project(true);
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&SAVE_SHORTCUT))
+            {
+                self.save_project(false);
+            } else if ctx.input_mut(|i| i.consume_shortcut(&GOTO_SHORTCUT)) {
                 self.open_command_bar(&ctx, "");
             } else if ctx.input_mut(|i| i.consume_shortcut(&PALETTE_SHORTCUT)) {
                 self.open_command_bar(&ctx, ">");
-            } else if ctx.input_mut(|i| i.consume_shortcut(&SEARCH_SHORTCUT)) {
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&SEARCH_SHORTCUT))
+            {
                 self.search_active = true;
             } else if ctx.input_mut(|i| i.consume_shortcut(&BOOKMARK_SHORTCUT)) {
                 self.open_bookmark();
@@ -207,18 +246,30 @@ impl eframe::App for SleuthreApp {
         if self.output_panel_visible {
             self.show_bottom_panel(ui);
         }
-        self.show_left_panel(ui);
-        self.show_central_panel(ui);
+        if self.project.is_some() {
+            self.show_left_panel(ui);
+        }
+        if self.project.is_none()
+            && self.dock_state.iter_all_tabs().count() == 1
+            && self.dock_state.find_tab(&Tab::Disassembly).is_some()
+        {
+            self.show_welcome(ui);
+        } else {
+            self.show_central_panel(ui);
+        }
         // Windows / areas / overlays render on the context, independent of the
         // panel layout.
         self.show_command_bar_dropdown(&ctx);
-        self.show_modals(&ctx);
+        if self.workspace.pending.is_none() {
+            self.show_modals(&ctx);
+        }
         self.show_toasts(&ctx);
         self.show_loading_overlay(&ctx);
         self.broadcast_pending_undo_events();
         self.poll_plugin_results();
         self.apply_inbound_collab_events();
         self.poll_debugger_op();
+        self.handle_transition(&ctx);
         // Worker channels can receive peer suggestions or a debugger reply while the UI is idle.
         if self.debugger_pending.is_some()
             || self.collab_broadcaster.is_some()
@@ -314,87 +365,66 @@ impl SleuthreApp {
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status_bar")
-            .exact_size(20.0)
+            .exact_size(26.0)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.style_mut().spacing.item_spacing.x = 12.0;
-
-                    if let Some(ref project) = self.project {
-                        // File name
+                    ui.style_mut().spacing.item_spacing.x = 10.0;
+                    let width = ui.available_width();
+                    ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
+                    if let Some(project) = &self.project {
+                        if width > 730.0 {
+                            ui.add(egui::Label::new(truncate_str(&project.name, 24)).truncate())
+                                .on_hover_text(&project.name);
+                            ui.weak(format!("{:?} · {:?}", project.arch, project.binary_format));
+                            ui.separator();
+                        }
+                        let cursor = self.cursor();
                         ui.label(
-                            egui::RichText::new(&project.name)
-                                .size(11.0)
-                                .color(self.syntax.text),
-                        );
-                        ui.separator();
-
-                        // Architecture
-                        let arch_str = format!("{:?}", project.arch);
-                        ui.label(egui::RichText::new(arch_str).size(11.0));
-                        ui.separator();
-
-                        // Base address
-                        let base = project
-                            .memory_map
-                            .segments
-                            .first()
-                            .map(|s| s.start)
-                            .unwrap_or(0);
-                        ui.label(
-                            egui::RichText::new(format!("Base: {:08X}", base))
-                                .size(11.0)
-                                .monospace(),
-                        );
-                        ui.separator();
-
-                        let cursor = self.focused_address.unwrap_or(self.current_address);
-                        ui.label(
-                            egui::RichText::new(format!("Cursor: {cursor:08X}"))
-                                .size(11.0)
+                            egui::RichText::new(format!("{cursor:08X}"))
                                 .monospace()
                                 .color(self.syntax.link),
                         );
-                        ui.separator();
-
-                        // Function count
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} funcs",
-                                project.functions.functions.len()
-                            ))
-                            .size(11.0),
-                        );
-
-                        // Current function name
-                        if let Some(func) = project
-                            .functions
-                            .find_function_containing(cursor)
-                            .and_then(|start| project.functions.functions.get(&start))
+                        if let Some(start) = self.function_at_cursor()
+                            && let Some(f) = project.functions.functions.get(&start)
                         {
-                            ui.separator();
                             ui.label(
-                                egui::RichText::new(&func.name)
-                                    .size(11.0)
-                                    .color(self.syntax.label),
-                            );
+                                egui::RichText::new(format!(
+                                    "{} + {:#x}",
+                                    truncate_str(&f.name, 24),
+                                    cursor - start
+                                ))
+                                .color(self.syntax.label),
+                            )
+                            .on_hover_text(&f.name);
+                        } else if let Some(segment) = project.memory_map.segment_at(cursor) {
+                            ui.label(&segment.name);
+                        } else {
+                            ui.label("Unmapped");
                         }
                     } else {
-                        ui.label(
-                            egui::RichText::new("No binary loaded")
-                                .size(11.0)
-                                .color(self.syntax.text_dim),
-                        );
+                        ui.weak("Sleuthre");
                     }
-
-                    // Right-aligned toggle for output panel
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let icon = if self.output_panel_visible {
-                            "Output [-]"
-                        } else {
-                            "Output [+]"
-                        };
-                        if ui.button(egui::RichText::new(icon).size(11.0)).clicked() {
-                            self.output_panel_visible = !self.output_panel_visible;
+                        ui.toggle_value(&mut self.output_panel_visible, "Output");
+                        if let Some(p) = &self.project {
+                            let count = p.pending_actions().len();
+                            if count > 0 && ui.button(format!("Review ({count})")).clicked() {
+                                self.approval_queue_open = true;
+                            }
+                            if width > 540.0 {
+                                let state = if self.has_edits() {
+                                    "Unsaved changes"
+                                } else if self.workspace.named {
+                                    "Saved"
+                                } else if p.database_path().is_some() {
+                                    "Recovery copy"
+                                } else {
+                                    "New project"
+                                };
+                                ui.label(state).on_hover_text(
+                                    p.database_path().unwrap_or(&p.path).display().to_string(),
+                                );
+                            }
                         }
                     });
                 });
@@ -431,7 +461,7 @@ impl SleuthreApp {
                     .add_enabled(has_project, egui::Button::new("Save"))
                     .clicked()
                 {
-                    self.save_project();
+                    self.save_project(false);
                 }
                 ui.separator();
                 let can_undo = self.project.as_ref().is_some_and(|p| p.can_undo());
@@ -775,7 +805,9 @@ impl SleuthreApp {
                 }
             }
             CommandAction::OpenRawImage => self.open_raw_image(),
-            CommandAction::SaveProject => self.save_project(),
+            CommandAction::SaveProject => {
+                self.save_project(false);
+            }
             CommandAction::Search => {
                 self.search_active = true;
             }
@@ -803,7 +835,7 @@ impl SleuthreApp {
             ("Open Binary", CommandAction::OpenBinary, false),
             ("Open Raw Image", CommandAction::OpenRawImage, false),
             ("Save Project", CommandAction::SaveProject, true),
-            ("Search", CommandAction::Search, false),
+            ("Search", CommandAction::Search, true),
             ("Re-Analyze", CommandAction::Reanalyze, true),
             ("Decompile Current Function", CommandAction::Decompile, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
@@ -869,19 +901,34 @@ impl SleuthreApp {
     fn show_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("Open Binary...").clicked() && !self.is_loading() {
+                if ui
+                    .add_enabled(
+                        !self.is_loading(),
+                        egui::Button::new("Open Binary…")
+                            .shortcut_text(ctx.format_shortcut(&OPEN_SHORTCUT)),
+                    )
+                    .clicked()
+                {
                     self.open_binary(ui.ctx());
                     ui.close();
                 }
                 if self.raw_image_button(ui) {
                     ui.close();
                 }
-                if ui
-                    .add_enabled(self.project.is_some(), egui::Button::new("Save Project..."))
-                    .clicked()
-                {
-                    self.save_project();
-                    ui.close();
+                for (title, shortcut, save_as) in [
+                    ("Save Project", SAVE_SHORTCUT, false),
+                    ("Save Project As…", SAVE_AS_SHORTCUT, true),
+                ] {
+                    if ui
+                        .add_enabled(
+                            self.project.is_some(),
+                            egui::Button::new(title).shortcut_text(ctx.format_shortcut(&shortcut)),
+                        )
+                        .clicked()
+                    {
+                        self.save_project(save_as);
+                        ui.close();
+                    }
                 }
                 if ui
                     .add_enabled(!self.is_loading(), egui::Button::new("Load Project..."))
@@ -913,7 +960,8 @@ impl SleuthreApp {
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_transition(crate::workspace::Transition::Quit);
+                    ui.close();
                 }
             });
             ui.menu_button("Edit", |ui| {
@@ -965,7 +1013,8 @@ impl SleuthreApp {
             });
             ui.menu_button("Search", |ui| {
                 if ui
-                    .add(
+                    .add_enabled(
+                        self.project.is_some(),
                         egui::Button::new("Search...")
                             .shortcut_text(ctx.format_shortcut(&SEARCH_SHORTCUT)),
                     )
@@ -1002,6 +1051,7 @@ impl SleuthreApp {
                             {
                                 self.theme_mode = mode;
                                 self.theme_changed = true;
+                                self.store_workspace();
                                 ui.close();
                             }
                         }
@@ -1168,6 +1218,95 @@ impl SleuthreApp {
                 ui.monospace("Alt+Right Navigate forward");
             });
         });
+    }
+
+    fn show_welcome_panel(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_width();
+        let width = available.min(410.0);
+        ui.add_space((ui.available_height() * 0.14).min(100.0));
+        ui.horizontal_top(|ui| {
+            ui.add_space(((available - width) / 2.0 - ui.spacing().item_spacing.x).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new("Sleuthre").size(30.0).strong());
+                ui.label("Open a binary or resume an analysis.");
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label("Analysis preset");
+                    egui::ComboBox::from_id_salt("welcome_mode")
+                        .selected_text(self.analysis_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in re_core::analysis::pipeline::AnalysisMode::ALL_PRESETS {
+                                if ui
+                                    .selectable_value(&mut self.analysis_mode, mode, mode.label())
+                                    .changed()
+                                {
+                                    self.reanalyze_config =
+                                        re_core::analysis::pipeline::AnalysisConfig::for_mode(mode);
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                let enabled = !self.is_loading();
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("Open Binary…")
+                                    .fill(ui.visuals().selection.bg_fill),
+                            )
+                            .clicked()
+                        {
+                            self.open_binary(ui.ctx());
+                        }
+                        if ui.button("Load Project…").clicked() {
+                            self.load_project();
+                        }
+                        self.raw_image_button(ui);
+                    });
+                    let mut load = None;
+                    for (title, paths) in [
+                        ("Recovery copies", &self.workspace.recovery),
+                        ("Recent projects", &self.workspace.recent),
+                    ] {
+                        if paths.is_empty() {
+                            continue;
+                        }
+                        ui.add_space(16.0);
+                        ui.strong(title);
+                        ui.separator();
+                        for path in paths {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            if ui
+                                .add(egui::Button::new(name.as_ref()).frame(false).truncate())
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                load = Some(path.clone());
+                            }
+                        }
+                    }
+                    if let Some(path) = load {
+                        self.request_transition(crate::workspace::Transition::Load(path));
+                    }
+                });
+                ui.add_space(16.0);
+                ui.collapsing("Getting started", |ui| {
+                    ui.label("Open a binary with the Normal preset, then select a function on the left.");
+                    ui.label("Press Space for its graph or F5 for pseudocode. Select an instruction and press N to rename its function, or ; to comment.");
+                    ui.label("Choose Windows → Analysis → Triage to inspect the file summary. Select a finding to highlight its bytes.");
+                    ui.label("Use File → Save Project to keep your work in a .slre file.");
+                });
+                if ui.link("Keyboard shortcuts").clicked() {
+                    self.workspace.show_shortcuts = true;
+                }
+            });
+        });
+    }
+
+    pub(crate) fn show_welcome(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| self.show_welcome_panel(ui));
     }
 
     fn show_navigation_band(&mut self, ui: &mut egui::Ui) {
@@ -2140,10 +2279,9 @@ fn fuzzy_match(haystack: &str, needle: &str) -> bool {
 }
 
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}...", &s[..max_len])
-    } else {
-        s.to_string()
+    match s.char_indices().nth(max_len) {
+        Some((offset, _)) => format!("{}…", &s[..offset]),
+        None => s.to_owned(),
     }
 }
 

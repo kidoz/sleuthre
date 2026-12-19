@@ -161,14 +161,18 @@ impl SleuthreApp {
         };
         combined.merge(&self.user_sig_db);
 
-        let matches = combined.scan_and_apply(&project.memory_map, &mut project.functions);
-        self.cached_func_list_dirty = true;
+        let matches = combined.scan(&project.memory_map);
+        let renamed = SignatureDatabase::apply_matches(&matches, &mut project.functions);
+        if renamed > 0 {
+            project.mark_edited();
+            project.decompilation_cache.clear();
+        }
         if matches.is_empty() {
             self.add_toast(ToastKind::Info, "No new signatures matched.".into());
         } else {
             self.add_toast(
                 ToastKind::Success,
-                format!("Matched {} signatures.", matches.len()),
+                format!("{} matches, {renamed} renames.", matches.len()),
             );
         }
     }
@@ -179,5 +183,46 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{}...", &s[..max.saturating_sub(3)])
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use re_core::analysis::functions::Function;
+    use re_core::memory::{MemorySegment, Permissions};
+    use re_core::project::Project;
+
+    #[test]
+    fn only_a_signature_rename_marks_the_project_edited() {
+        let mut app = SleuthreApp::default();
+        let mut project = Project::new("sample".into(), "sample.bin".into());
+        project
+            .memory_map
+            .add_segment(MemorySegment {
+                name: "code".into(),
+                start: 0x1000,
+                size: 2,
+                data: vec![0x90, 0xc3],
+                permissions: Permissions::READ | Permissions::EXECUTE,
+            })
+            .unwrap();
+        project.functions.add_function(Function {
+            name: "sub_1000".into(),
+            start_address: 0x1000,
+            end_address: Some(0x1002),
+            calling_convention: Default::default(),
+            stack_frame_size: 0,
+        });
+        app.project = Some(project);
+        app.user_sig_db
+            .add_pattern("sample_function", "90 C3", "sample");
+        app.run_user_signatures();
+        assert!(app.has_edits());
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.functions.functions[&0x1000].name, "sample_function");
+        app.workspace.saved_generation = project.edit_generation();
+        app.run_user_signatures();
+        assert!(!app.has_edits());
     }
 }

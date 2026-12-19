@@ -3,6 +3,7 @@ mod dialogs;
 mod layout;
 mod theme;
 mod views;
+mod workspace;
 
 use eframe::egui;
 
@@ -23,7 +24,14 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx, ThemeMode::Dark);
-            Ok(Box::new(SleuthreApp::default()))
+            let mut app = SleuthreApp::default();
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
+                app.restore_workspace(
+                    std::path::PathBuf::from(home).join(".sleuthre/workspace.json"),
+                );
+            }
+            Ok(Box::new(app))
         }),
     )
 }
