@@ -37,17 +37,35 @@ state with instructions.
 
 ![The selected call to OutputDebugStringA and its target in Inspector](../screenshots/navigation.png)
 
-Click anywhere on a **Functions** row to navigate. Drag the column dividers to resize
-the address, size and reference columns. The name column fills the remaining width.
-Filter by name, type (`All`, `User`, `Lib`) or tag. Jumping to a function scrolls it into
-view if it matches the current filters. Choose **Clear filters** to see all functions.
-
 Use the dropdown beside the navigation band to switch between Segments, Functions,
 Analysis and Entropy.
 
 **View → Inspector** shows the selected address, function, references, comment and bookmark.
 It starts hidden and automatically yields space on narrow windows. **View → Compact rows**
 reduces the function row height. Sleuthre remembers both choices and your theme.
+
+### Finding and bookmarking functions
+
+Type a name or hexadecimal address in **Functions**. Name matches are case-insensitive.
+Exact matches come first, then prefixes, substrings and letters in order. Use `0x` before
+hex digits to search only addresses. Press **Enter** to jump to the first result or
+**Escape** to clear the search. Click a row to jump directly to that function.
+
+- Combine a category with a tag and **Bookmarked**. **User** excludes imports.
+  **Imports** and **Exports** match function entry addresses. **Unnamed** includes
+  empty names and names starting with `sub_` or `fcn_`. **Tagged** matches any tag.
+- Click a column heading to sort, then click again to reverse the order. **Xrefs**
+  counts incoming references. Choose **Best match** during a search to restore relevance
+  ranking. **Clear filters** shows all functions and keeps your column sort.
+- Click the ribbon beside a function to add or remove a bookmark without moving the
+  cursor. Right-click the row to edit a bookmark note or manage tags. Undo restores
+  a removed bookmark and its note.
+- **Bookmarked** matches function entries only. The **Bookmarks** list below also
+  includes individual instructions. Click a bookmark to jump or right-click to edit it.
+
+Jumping to a function scrolls it into view if it matches the filters. Sleuthre saves
+search text, filters and sorting locally for up to 16 projects. Drag the column dividers
+to resize the address, size and reference columns. Widths apply across projects.
 
 ### Reading and annotating disassembly
 
