@@ -28,6 +28,10 @@ const PALETTE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
 const SEARCH_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+const ANNOTATIONS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::A,
+);
 const BOOKMARKS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
     egui::Key::D,
@@ -213,6 +217,10 @@ impl eframe::App for SleuthreApp {
                 && ctx.input_mut(|i| i.consume_shortcut(&SEARCH_SHORTCUT))
             {
                 self.search.open();
+            } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&ANNOTATIONS_SHORTCUT))
+            {
+                self.annotations.open();
             } else if self.project.is_some()
                 && ctx.input_mut(|i| i.consume_shortcut(&BOOKMARKS_SHORTCUT))
             {
@@ -1041,6 +1049,7 @@ impl SleuthreApp {
             CommandAction::Search => {
                 self.search.open();
             }
+            CommandAction::Annotations => self.annotations.open(),
             CommandAction::Bookmarks => self.locations.open(List::Bookmarks),
             CommandAction::History => self.locations.open(List::History),
             CommandAction::Reanalyze => {
@@ -1072,6 +1081,7 @@ impl SleuthreApp {
             ("Open Raw Image", CommandAction::OpenRawImage, false),
             ("Save Project", CommandAction::SaveProject, true),
             ("Search", CommandAction::Search, true),
+            ("Browse Annotations", CommandAction::Annotations, true),
             ("Browse Bookmarks", CommandAction::Bookmarks, true),
             ("Navigation History", CommandAction::History, true),
             ("Re-Analyze", CommandAction::Reanalyze, true),
@@ -1229,6 +1239,18 @@ impl SleuthreApp {
                     && let Some(address) = address
                 {
                     self.open_comment(address);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        self.project.is_some(),
+                        egui::Button::new("Browse Annotations…")
+                            .shortcut_text(ctx.format_shortcut(&ANNOTATIONS_SHORTCUT)),
+                    )
+                    .clicked()
+                {
+                    self.annotations.open();
                     ui.close();
                 }
             });
@@ -1556,6 +1578,7 @@ impl SleuthreApp {
                         (GOTO_SHORTCUT, "Go to address or symbol"),
                         (PALETTE_SHORTCUT, "Command palette"),
                         (BOOKMARK_SHORTCUT, "Bookmark"),
+                        (ANNOTATIONS_SHORTCUT, "Browse annotations"),
                         (BOOKMARKS_SHORTCUT, "Browse bookmarks"),
                         (HISTORY_SHORTCUT, "Navigation history"),
                         (SEARCH_SHORTCUT, "Search"),
@@ -3333,8 +3356,8 @@ impl SleuthreApp {
             self.last_published_undo_idx = stack_len;
             return;
         }
-        for cmd in &project.undo_stack[self.last_published_undo_idx..stack_len] {
-            let event = undo_command_to_event(cmd);
+        let pending = &project.undo_stack[self.last_published_undo_idx..stack_len];
+        for event in pending.iter().flat_map(undo_command_to_events) {
             if let Err(e) = bcast.publish(event) {
                 self.output
                     .push_str(&format!("{e}. Some edits were not published.\n"));
@@ -3445,8 +3468,11 @@ fn evidence_status_from_str(
     }
 }
 
-fn undo_command_to_event(cmd: &re_core::project::UndoCommand) -> re_core::collab::CollabEvent {
+fn undo_command_to_events(
+    cmd: &re_core::project::UndoCommand,
+) -> impl Iterator<Item = re_core::collab::CollabEvent> {
     use re_core::project::UndoCommand;
+    let mut first = None;
     let (kind, payload) = match cmd {
         UndoCommand::Rename {
             address,
@@ -3509,6 +3535,23 @@ fn undo_command_to_event(cmd: &re_core::project::UndoCommand) -> re_core::collab
                 "len": new_bytes.len(),
             }),
         ),
+        UndoCommand::RenameTag {
+            address,
+            before,
+            after,
+        } => {
+            // Peers review tag membership changes individually. Publish the new tag first.
+            first = Some(re_core::collab::CollabEvent {
+                kind: "add_tag".into(),
+                author: "local".into(),
+                seq: 0,
+                payload: serde_json::json!({"address": format!("0x{address:x}"), "tag": after}),
+            });
+            (
+                "remove_tag",
+                serde_json::json!({"address": format!("0x{address:x}"), "tag": before}),
+            )
+        }
         UndoCommand::AddTag { address, tag } => (
             "add_tag",
             serde_json::json!({"address": format!("0x{:x}", address), "tag": tag}),
@@ -3544,12 +3587,14 @@ fn undo_command_to_event(cmd: &re_core::project::UndoCommand) -> re_core::collab
             }),
         ),
     };
-    re_core::collab::CollabEvent {
-        kind: kind.into(),
-        author: "local".into(),
-        seq: 0,
-        payload,
-    }
+    first
+        .into_iter()
+        .chain(std::iter::once(re_core::collab::CollabEvent {
+            kind: kind.into(),
+            author: "local".into(),
+            seq: 0,
+            payload,
+        }))
 }
 
 /// Import symbols from a file, applying renames and comments to the project.
@@ -3657,6 +3702,29 @@ mod review_tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn tag_rename_produces_two_reviewable_peer_changes() {
+        let mut app = SleuthreApp::default();
+        let mut p = Project::new("sample".into(), "sample.bin".into());
+        p.tags.insert(16, vec!["todo".into()]);
+        app.project = Some(p);
+        let rename = re_core::project::UndoCommand::RenameTag {
+            address: 16,
+            before: "todo".into(),
+            after: "done".into(),
+        };
+        for event in undo_command_to_events(&rename) {
+            app.receive_collab_event(&event);
+        }
+        let p = app.project.as_mut().unwrap();
+        assert_eq!(p.tags[&16], ["todo"]);
+        assert_eq!(p.pending_actions().len(), 2);
+        p.approve_action(p.pending_actions()[0].id).unwrap();
+        assert_eq!(p.tags[&16], ["todo", "done"]);
+        p.approve_action(p.pending_actions()[0].id).unwrap();
+        assert_eq!(p.tags[&16], ["done"]);
     }
 
     #[test]

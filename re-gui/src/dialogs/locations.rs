@@ -2,12 +2,11 @@
 use eframe::egui;
 use re_core::project::Project;
 
-use super::browser::{Browser, query_field};
+use super::browser::{Browser, Location, LocationRows, destination, query_field};
 use crate::app::{SleuthreApp, Tab};
 use crate::layout::truncate_str;
 use crate::theme::SyntaxColors;
 use crate::views::preview::AddressIndex;
-use crate::views::strings::{excerpt, find_text, highlighted_text};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum List {
@@ -24,85 +23,15 @@ struct Entry {
 }
 
 impl Entry {
-    fn destination(self, project: &Project) -> Option<Tab> {
-        let segment = project.memory_map.segment_at(self.address)?;
-        if self.address - segment.start >= segment.data.len() as u64 {
-            return None;
-        }
-        Some(if project.memory_map.is_executable(self.address) {
-            Tab::Disassembly
-        } else {
-            Tab::HexView
-        })
-    }
-
-    fn matches(self, project: &Project, index: &AddressIndex, query: &str) -> bool {
-        let address = self.address;
-        let hex = query.strip_prefix("0x").unwrap_or(query);
-        query.is_empty()
-            || (!hex.is_empty()
-                && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                && (format!("{address:08x}").contains(hex)
-                    || u64::from_str_radix(hex, 16) == Ok(address)))
-            || project
+    fn location(self, project: &Project) -> Location<'_> {
+        Location {
+            address: self.address,
+            text: project
                 .bookmarks
-                .get(&address)
-                .is_some_and(|s| s.to_lowercase().contains(query))
-            || index
-                .location(project, address)
-                .is_some_and(|s| s.to_lowercase().contains(query))
-            || project
-                .memory_map
-                .segment_at(address)
-                .is_some_and(|s| s.name.to_lowercase().contains(query))
-    }
-
-    fn label(
-        self,
-        ui: &egui::Ui,
-        project: &Project,
-        index: &AddressIndex,
-        syntax: &SyntaxColors,
-        query: &str,
-    ) -> egui::text::LayoutJob {
-        let address = self.address;
-        let note = project
-            .bookmarks
-            .get(&address)
-            .map(String::as_str)
-            .unwrap_or_default();
-        let name = index.location(project, address).unwrap_or_default();
-        let section = project
-            .memory_map
-            .segment_at(address)
-            .map_or("Unmapped", |s| s.name.as_str());
-        let fields = [note, &name, section];
-        let primary = fields
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or("Unnamed");
-        let (text, matched) = fields
-            .into_iter()
-            .find_map(|value| {
-                if query.is_empty() || value.is_empty() {
-                    return None;
-                }
-                let range = find_text(value, query)?;
-                let (mut text, matched) = excerpt(value, range, 22, 120);
-                if value != primary {
-                    text.push_str("  ·  ");
-                    text.push_str(&truncate_str(primary, 80).replace(['\n', '\r'], " "));
-                }
-                Some((text, matched))
-            })
-            .unwrap_or_else(|| (truncate_str(primary, 120).replace(['\n', '\r'], " "), 0..0));
-        highlighted_text(
-            text,
-            matched,
-            egui::TextStyle::Body.resolve(ui.style()),
-            syntax.text,
-            syntax,
-        )
+                .get(&self.address)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -133,7 +62,7 @@ impl Locations {
         let query = self.query.trim().to_lowercase();
         self.rows.clear();
         let mut add = |entry: Entry| {
-            if entry.matches(project, index, &query) {
+            if entry.location(project).matches(project, index, &query) {
                 self.rows.push(entry);
             }
         };
@@ -248,82 +177,34 @@ impl Locations {
             });
             return false;
         }
-        let query = self.query.trim().to_lowercase();
-        let height = ui.spacing().interact_size.y.max(24.0);
-        let step = height + ui.spacing().item_spacing.y;
-        let mut open = false;
-        egui::ScrollArea::vertical()
-            .id_salt(self.list == List::History)
-            .auto_shrink([false, false])
-            .show_rows(ui, height, self.rows.len(), |ui, range| {
-                if reveal {
-                    let top =
-                        ui.max_rect().top() + (self.selected as f32 - range.start as f32) * step;
-                    ui.scroll_to_rect(
-                        egui::Rect::from_min_size(
-                            egui::pos2(ui.max_rect().left(), top),
-                            egui::vec2(1.0, height),
-                        ),
-                        None,
-                    );
-                }
-                for i in range {
-                    let entry = self.rows[i];
-                    let text = entry.label(ui, project, index, syntax, &query);
-                    let color = if entry.destination(project).is_some() {
-                        syntax.link
-                    } else {
-                        syntax.text_dim
-                    };
-                    let address = format!("{:08X}", entry.address);
-                    let hex = query.strip_prefix("0x").unwrap_or(&query);
-                    let matched = if hex.is_empty() {
-                        0..0
-                    } else {
-                        find_text(&address, hex).unwrap_or_default()
-                    };
-                    let address = highlighted_text(
-                        address,
-                        matched,
-                        egui::TextStyle::Monospace.resolve(ui.style()),
-                        color,
-                        syntax,
-                    );
-                    let selected = i == self.selected;
-                    let row = if let Some(visit) = entry.visit {
-                        let position = visit + 1;
-                        let (status, color) = match position.cmp(&project.nav_position) {
-                            std::cmp::Ordering::Equal => ("Current".into(), syntax.label),
-                            std::cmp::Ordering::Greater => (
-                                format!("Forward {}", position - project.nav_position),
-                                syntax.text_dim,
-                            ),
-                            std::cmp::Ordering::Less => (
-                                format!("Back {}", project.nav_position - position),
-                                syntax.text_dim,
-                            ),
-                        };
-                        let status = egui::RichText::new(format!("{status:<10}"))
-                            .monospace()
-                            .size(12.0)
-                            .color(color);
-                        egui::Button::selectable(
-                            selected,
-                            (status, address, text, egui::Atom::grow()),
-                        )
-                    } else {
-                        egui::Button::selectable(selected, (address, text, egui::Atom::grow()))
-                    };
-                    let response = ui
-                        .add_sized([ui.available_width() - 8.0, height], row.truncate())
-                        .on_hover_text("Click to preview, double-click to open");
-                    if response.clicked() {
-                        self.selected = i;
-                        open = response.double_clicked();
-                    }
-                }
+        LocationRows {
+            project,
+            index,
+            syntax,
+            query: &self.query,
+        }
+        .show(ui, self.rows.len(), &mut self.selected, reveal, |i| {
+            let entry = self.rows[i];
+            let prefix = entry.visit.map(|visit| {
+                let position = visit + 1;
+                let (status, color) = match position.cmp(&project.nav_position) {
+                    std::cmp::Ordering::Equal => ("Current".into(), syntax.label),
+                    std::cmp::Ordering::Greater => (
+                        format!("Forward {}", position - project.nav_position),
+                        syntax.text_dim,
+                    ),
+                    std::cmp::Ordering::Less => (
+                        format!("Back {}", project.nav_position - position),
+                        syntax.text_dim,
+                    ),
+                };
+                egui::RichText::new(format!("{status:<10}"))
+                    .monospace()
+                    .size(12.0)
+                    .color(color)
             });
-        open
+            (entry.location(project), prefix)
+        })
     }
 }
 
@@ -387,7 +268,7 @@ impl SleuthreApp {
                 },
             );
             let entry = state.rows.get(state.selected).copied();
-            let target = entry.and_then(|e| e.destination(project).map(|tab| (e, tab)));
+            let target = entry.and_then(|e| destination(project, e.address).map(|tab| (e, tab)));
             ui.horizontal_wrapped(|ui| {
                 let title = match target {
                     Some((_, Tab::HexView)) => "Open in Hex View",

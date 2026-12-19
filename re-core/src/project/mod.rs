@@ -133,6 +133,11 @@ pub enum UndoCommand {
         old_bytes: Vec<u8>,
         new_bytes: Vec<u8>,
     },
+    RenameTag {
+        address: u64,
+        before: String,
+        after: String,
+    },
     AddTag {
         address: u64,
         tag: String,
@@ -660,6 +665,26 @@ impl Project {
                     format!("Undo patch at {:08X} ({} bytes)", address, old_bytes.len())
                 } else {
                     format!("Patched {:08X} ({} bytes)", address, new_bytes.len())
+                }
+            }
+            UndoCommand::RenameTag {
+                address,
+                before,
+                after,
+            } => {
+                let (from, to) = if undo {
+                    (after, before)
+                } else {
+                    (before, after)
+                };
+                if let Some(tags) = self.tags.get_mut(address)
+                    && !tags.contains(to)
+                    && let Some(tag) = tags.iter_mut().find(|t| *t == from)
+                {
+                    tag.clone_from(to);
+                    format!("Renamed tag '{from}' to '{to}' at {address:08X}")
+                } else {
+                    format!("Tag '{from}' unchanged at {address:08X}")
                 }
             }
             UndoCommand::AddTag { address, tag } => {
@@ -2133,6 +2158,24 @@ mod tests {
 
         p.undo();
         assert_eq!(p.tags[&0x1000], vec!["suspicious", "crypto"]);
+    }
+
+    #[test]
+    fn rename_tag_is_one_reversible_edit_at_one_address() {
+        let mut p = test_project();
+        p.tags.insert(0x1000, vec!["check".into(), "init".into()]);
+        p.tags.insert(0x2000, vec!["check".into()]);
+        p.execute(UndoCommand::RenameTag {
+            address: 0x1000,
+            before: "check".into(),
+            after: "done".into(),
+        });
+        assert_eq!(p.tags[&0x1000], ["done", "init"]);
+        p.undo().unwrap();
+        assert_eq!(p.tags[&0x1000], ["check", "init"]);
+        p.redo().unwrap();
+        assert_eq!(p.tags[&0x1000], ["done", "init"]);
+        assert_eq!(p.tags[&0x2000], ["check"]);
     }
 
     #[test]

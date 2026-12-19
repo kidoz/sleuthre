@@ -62,6 +62,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) bookmark_input: String,
 
     pub(crate) search: crate::dialogs::search::Search,
+    pub(crate) annotations: crate::dialogs::annotations::Annotations,
     pub(crate) locations: crate::dialogs::locations::Locations,
 
     pub(crate) structure_filter: String,
@@ -507,6 +508,7 @@ pub(crate) enum CommandAction {
     OpenRawImage,
     SaveProject,
     Search,
+    Annotations,
     Bookmarks,
     History,
     Reanalyze,
@@ -597,6 +599,7 @@ impl Default for SleuthreApp {
             bookmark_address: None,
             bookmark_input: String::new(),
             search: Default::default(),
+            annotations: Default::default(),
             locations: Default::default(),
             structure_filter: String::new(),
             call_graph_filter: String::new(),
@@ -997,6 +1000,7 @@ impl SleuthreApp {
                     self.export_browser = Default::default();
                     self.hex_view = Default::default();
                     self.search = Default::default();
+                    self.annotations = Default::default();
                     self.locations = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
@@ -1172,6 +1176,7 @@ impl SleuthreApp {
         self.export_browser = Default::default();
         self.hex_view = Default::default();
         self.search = Default::default();
+        self.annotations = Default::default();
         self.locations = Default::default();
         self.reset_navigation_views();
     }
@@ -1486,6 +1491,7 @@ impl SleuthreApp {
             || self.goto_active
             || self.bookmark_address.is_some()
             || self.search.active
+            || self.annotations.active
             || self.locations.active
             || self.tag_address.is_some()
     }
@@ -2498,6 +2504,182 @@ mod tests {
             *modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
         }
         event
+    }
+
+    #[test]
+    fn annotations_preview_each_kind_and_open_only_the_selected_destination() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let start = app.cursor();
+        let data = 0x140002000;
+        let p = app.project.as_mut().unwrap();
+        p.comments.insert(start, "Read greeting".into());
+        p.tags.insert(start, vec!["startup".into()]);
+        p.bookmarks.insert(data, "Greeting".into());
+        let history = p.nav_history.clone();
+        draw(&mut app, &ctx, 650.0, vec![location_shortcut(egui::Key::A)]);
+        assert!(app.annotations.active);
+        let frame = draw(&mut app, &ctx, 650.0, vec![press(egui::Key::ArrowDown)]);
+        assert!(graph_text(&frame, "Edit tag").is_some());
+        let filtered = draw(
+            &mut app,
+            &ctx,
+            650.0,
+            vec![egui::Event::Text("GReet".into())],
+        );
+        assert!(graph_text(&filtered, "2 of 3 annotations").is_some());
+        assert!(graph_text(&filtered, "Edit comment").is_some());
+        let frame = draw(&mut app, &ctx, 650.0, vec![press(egui::Key::ArrowDown)]);
+        assert!(graph_text(&frame, "Open in Hex View").is_some());
+        assert_eq!(app.cursor(), start);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+        draw(&mut app, &ctx, 650.0, vec![press(egui::Key::Enter)]);
+        assert!(!app.annotations.active);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), data);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(start));
+    }
+
+    #[test]
+    fn annotations_inline_comment_edit_refreshes_filter_and_undo_restores_the_match() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let start = app.cursor();
+        let address = start + 4;
+        app.project
+            .as_mut()
+            .unwrap()
+            .comments
+            .insert(address, "Check résumé".into());
+        app.annotations.open();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("RÉSUMÉ".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::F2)]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Reviewed".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "No matches.").is_some());
+        assert_eq!(app.project.as_ref().unwrap().comments[&address], "Reviewed");
+        app.project.as_mut().unwrap().undo().unwrap();
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "1 of 1 annotation").is_some());
+        assert_eq!(app.cursor(), start);
+    }
+
+    #[test]
+    fn annotations_tag_edit_rejects_duplicate_and_escape_cancels_only_the_edit() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let start = app.cursor();
+        let p = app.project.as_mut().unwrap();
+        p.tags.insert(start, vec!["pending".into(), "init".into()]);
+        p.comments.insert(start, "Message".into());
+        let before = p.edit_generation();
+        app.annotations.open();
+        click(&mut app, &ctx, "Tags");
+        click(&mut app, &ctx, "Edit tag");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let frame = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text(" init ".into())],
+        );
+        assert!(graph_text(&frame, "This function already has that tag.").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.annotations.active);
+        assert_eq!(app.project.as_ref().unwrap().edit_generation(), before);
+        click(&mut app, &ctx, "Edit tag");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text(" checked ".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        let p = app.project.as_mut().unwrap();
+        assert_eq!(p.tags[&start], ["checked", "init"]);
+        p.undo().unwrap();
+        assert_eq!(p.tags[&start], ["pending", "init"]);
+    }
+
+    #[test]
+    fn annotations_stale_editor_cannot_replace_a_newer_comment() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = app.cursor();
+        app.project
+            .as_mut()
+            .unwrap()
+            .comments
+            .insert(address, "First".into());
+        app.annotations.open();
+        click(&mut app, &ctx, "Edit comment");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Draft".into())],
+        );
+        app.project
+            .as_mut()
+            .unwrap()
+            .execute(re_core::project::UndoCommand::Comment {
+                address,
+                old_comment: Some("First".into()),
+                new_comment: Some("Newer".into()),
+            });
+        let frame = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(graph_text(&frame, "The project changed.").is_some());
+        assert_eq!(app.project.as_ref().unwrap().comments[&address], "Newer");
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Edit comment").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.annotations.active);
+    }
+
+    #[test]
+    fn annotations_unmapped_bookmark_allows_empty_note_and_undoable_removal() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.project
+            .as_mut()
+            .unwrap()
+            .bookmarks
+            .insert(u64::MAX, "Old".into());
+        app.annotations.open();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), origin);
+        click(&mut app, &ctx, "Edit note");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Backspace)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.project.as_ref().unwrap().bookmarks[&u64::MAX], "");
+        click(&mut app, &ctx, "Edit note");
+        click(&mut app, &ctx, "Remove");
+        let p = app.project.as_mut().unwrap();
+        assert!(!p.bookmarks.contains_key(&u64::MAX));
+        p.undo().unwrap();
+        assert_eq!(p.bookmarks[&u64::MAX], "");
+        p.undo().unwrap();
+        assert_eq!(p.bookmarks[&u64::MAX], "Old");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+pub(crate) mod annotations;
 mod browser;
 pub(crate) mod locations;
 pub(crate) mod merge;
@@ -174,7 +175,7 @@ fn edit_text(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> bool {
     )
 }
 
-fn edit_field(ui: &mut egui::Ui, editor: egui::TextEdit<'_>, focus: &mut bool) -> bool {
+pub(crate) fn edit_field(ui: &mut egui::Ui, editor: egui::TextEdit<'_>, focus: &mut bool) -> bool {
     let mut field = editor.show(ui);
     if std::mem::take(focus) {
         field.response.request_focus();
@@ -201,6 +202,7 @@ impl SleuthreApp {
         } else {
             self.show_locations(ctx);
         }
+        self.show_annotations(ctx);
         self.show_tag_dialog(ctx);
         self.show_search_dialog(ctx);
         self.show_findings_window(ctx);
