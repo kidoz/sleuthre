@@ -11,7 +11,7 @@ state with instructions.
 | Window | Purpose |
 |---|---|
 | **Disassembly** | Address, bytes, mnemonic, operands, and inline comments |
-| **Graph** | Layered control-flow graph for the selected function; back edges are highlighted |
+| **Graph** | Control-flow graph with selectable instructions and highlighted back edges |
 | **Pseudocode** | Decompiled C-like output for the selected function |
 | **Hex View** | Hex and ASCII dump of mapped memory |
 | **Triage** | Load-time report: digest, format, architecture, entry point, entropy, segments, imports, findings |
@@ -63,6 +63,38 @@ count to inspect its cross-references. Click an import or export name to jump to
 **Hex View** fits 16, 8 or 4 bytes per row alongside the ASCII preview. Click a byte
 to select its current value, type a hexadecimal replacement and press Enter to apply.
 Escape cancels the edit. Use `Ctrl+Z` / `Cmd+Z` to revert an applied change.
+
+## Comparing disassembly and pseudocode
+
+Select an instruction and press **Shift+F5**, choose **View → Compare disassembly and pseudocode**,
+or type `>compare` in the command bar. Sleuthre reuses an existing split. When it creates a split,
+it places Pseudocode beside Disassembly or below it if space is limited.
+
+![The selected call at 14000100B highlighted in Disassembly and on line 7 of Pseudocode](../screenshots/linked-code.png)
+
+- Click an instruction to highlight the matching pseudocode. **No matching statement** means
+  the decompiler has no mapping for that address.
+- Click a mapped statement to reveal its instruction. If several instructions contributed to
+  the statement, Sleuthre keeps the current one when possible and otherwise selects the first.
+- With Disassembly or Graph visible, double-click a linked name in a mapped statement to follow the
+  reference. Press **Alt+Left** to return. When Pseudocode is shown alone, a single click
+  still follows the link.
+
+### Adding the control-flow graph
+
+Choose **View → Compare with graph** or type `>compare with graph` in the command bar.
+If Disassembly and Pseudocode are already open together, click **Add graph** in Pseudocode.
+The [three-pane layout](../screenshots/shared-graph.png) keeps the same instruction selected
+across all three views.
+
+Click an instruction inside a block to select it, or click the block header to select its
+first instruction. This leaves navigation history unchanged. Double-click an instruction
+with a single mapped target or press **Enter** in Graph to follow it.
+
+Graph scrolls to the selected instruction when needed. After scrolling away, click **Locate**
+to find it again without changing zoom. **Outside graph** means the selected address is absent
+from the current graph. In narrow panes, **Layout** contains the layout, edge label and minimap
+controls.
 
 ## Opening and saving work
 
@@ -117,6 +149,8 @@ See [Project format](project-format.md#saving) for file locations and revision c
 ### View
 
 - **Pseudocode (F5)** — decompile the selected function.
+- **Compare disassembly and pseudocode (Shift+F5)** — open both views with a shared selection.
+- **Compare with graph** — show Disassembly, Graph and Pseudocode together.
 - **Theme** — Dark, Light, or Solarized.
 - **AI Naming Heuristics** — run the local naming heuristics.
 - **Re-Analyze…** — choose pipeline stages to re-run.
@@ -157,8 +191,9 @@ while a text field has focus.
 | `Ctrl+S` / `Cmd+S` | Save project |
 | `Ctrl+Shift+S` / `Cmd+Shift+S` | Save project as |
 | `F5` | Decompile the selected function |
+| `Shift+F5` | Compare disassembly and pseudocode |
 | `Space` | Switch between Disassembly and Graph at the selected instruction |
-| `Enter` | Follow the selected instruction’s target in Disassembly |
+| `Enter` | Follow the selected instruction’s target in Disassembly or Graph |
 | `G` | Open the command bar in a loaded project |
 | `N` | Rename the selected function |
 | `;` | Comment at the selected address |
