@@ -92,6 +92,28 @@ jump from there starts a new path.
   the preview. The editor returns you to the filtered list. Undo restores changes
   to bookmarks and their notes.
 
+### Annotations
+
+Choose **Edit → Browse Annotations…**, run **Browse Annotations** from the
+command palette, or press `Ctrl+Shift+A` (`Cmd+Shift+A` on macOS). Comments,
+function tags and bookmarks appear in address order. Each has its own row,
+even when several share an address.
+
+![Sample annotations with a selected comment and its instruction preview](../screenshots/annotations.png)
+
+- Filter by text, hexadecimal address, location name or section. Switch between
+  **All**, **Comments**, **Tags** and **Bookmarks** to narrow the same search.
+- Click or use the arrow keys to preview code or data without changing your
+  navigation history. Press **Enter** or double-click to open the result in
+  Disassembly or Hex View. Unmapped annotations remain editable.
+- Press **F2** or click the edit button. **Enter** saves the edit and **Escape**
+  cancels it. The browser keeps your filter, so a changed row can disappear
+  from the results. **Remove** deletes the selected annotation. Clearing a
+  comment removes it, while clearing a bookmark note keeps the bookmark.
+- A tag rename affects only the selected function. You can undo it in one step
+  after closing the browser. In a collaboration session, peers review the
+  addition of the new tag and removal of the old one separately.
+
 ### Reading and annotating disassembly
 
 ![An instruction with a string preview, a comment and two outgoing reference records](../screenshots/disassembly-references.png)
@@ -320,6 +342,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 |---|---|---|
 | **Rename** | `N` | Rename the function containing the selected instruction |
 | **Comment** | `;` | Add or edit a comment at the selected address |
+| **Browse Annotations…** | `Ctrl+Shift+A` / `Cmd+Shift+A` | [Find and edit comments, tags and bookmarks](#annotations) |
 
 ### Jump
 
@@ -392,6 +415,7 @@ while a text field has focus.
 | `Ctrl+P` / `Cmd+P` | Command palette |
 | `Ctrl+F` / `Cmd+F` | Search |
 | `Ctrl+D` / `Cmd+D` | Bookmark |
+| `Ctrl+Shift+A` / `Cmd+Shift+A` | Browse annotations |
 | `Ctrl+Shift+D` / `Cmd+Shift+D` | Browse bookmarks |
 | `Ctrl+Shift+H` / `Cmd+Shift+H` | Navigation history |
 | `Ctrl+Z` / `Cmd+Z` | Undo |
