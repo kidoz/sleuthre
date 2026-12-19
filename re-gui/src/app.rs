@@ -185,11 +185,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) archive_filter: String,
 
     // Data inspector (struct overlays)
-    pub(crate) overlay_add_active: bool,
-    pub(crate) overlay_add_address: String,
-    pub(crate) overlay_add_type: String,
-    pub(crate) overlay_add_count: String,
-    pub(crate) overlay_add_label: String,
+    pub(crate) data_inspector: crate::views::data_inspector::Inspector,
 
     // Inference evidence panel
     pub(crate) inference_filter: String,
@@ -657,11 +653,7 @@ impl Default for SleuthreApp {
             archive_preview: None,
             archive_image_texture: None,
             archive_filter: String::new(),
-            overlay_add_active: false,
-            overlay_add_address: String::new(),
-            overlay_add_type: String::new(),
-            overlay_add_count: "1".into(),
-            overlay_add_label: String::new(),
+            data_inspector: Default::default(),
             inference_filter: String::new(),
             inference_show_rejected: false,
             inference_min_confidence: 0.0,
@@ -957,6 +949,7 @@ impl SleuthreApp {
                     self.hex_view = Default::default();
                     self.search = Default::default();
                     self.structures = Default::default();
+                    self.data_inspector = Default::default();
                     self.annotations = Default::default();
                     self.locations = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
@@ -1103,7 +1096,6 @@ impl SleuthreApp {
         self.tag_input.clear();
         self.import_symbols_active = false;
         self.class_edit_active = false;
-        self.overlay_add_active = false;
         self.reanalyze_active = false;
         self.address_index = crate::views::preview::AddressIndex::new(&project);
         self.project = Some(project);
@@ -1129,6 +1121,7 @@ impl SleuthreApp {
         self.hex_view = Default::default();
         self.search = Default::default();
         self.structures = Default::default();
+        self.data_inspector = Default::default();
         self.annotations = Default::default();
         self.locations = Default::default();
         self.reset_navigation_views();
@@ -1426,7 +1419,7 @@ impl SleuthreApp {
             || self.is_loading()
             || self.structures.editing(self.active_tab)
             || self.reanalyze_active
-            || self.overlay_add_active
+            || self.data_inspector.editing()
             || self.import_symbols_active
             || self.class_edit_active
             || self.collab_dialog_active
@@ -1998,6 +1991,193 @@ mod tests {
         };
         assert_eq!((*size, fields[2].offset), (14, 12));
         assert_eq!(fields[2].type_ref.display_name(), "uint16_t");
+    }
+
+    fn data_inspector_fixture() -> SleuthreApp {
+        use re_core::types::{CompoundType, StructField, TypeRef, parse_type_str};
+        let mut app = structures_fixture();
+        let p = app.project.as_mut().unwrap();
+        p.remove_struct_overlay(0);
+        let field = |name: &str, type_ref, offset| StructField {
+            name: name.into(),
+            type_ref,
+            offset,
+            bit_size: None,
+            bit_offset: None,
+        };
+        p.types.add_type(CompoundType::Struct {
+            name: "Message".into(),
+            size: 16,
+            fields: vec![
+                field("header", TypeRef::Named("Header".into()), 0),
+                field(
+                    "colors",
+                    TypeRef::Array {
+                        element: Box::new(parse_type_str("uint16_t")),
+                        count: 2,
+                    },
+                    12,
+                ),
+            ],
+        });
+        p.add_struct_overlay(re_core::project::StructOverlay {
+            address: 0x140002000,
+            type_name: "Message".into(),
+            count: 2,
+            label: "messages".into(),
+        });
+        app.focus_or_open_tab(Tab::DataInspector);
+        app
+    }
+
+    #[test]
+    fn data_inspector_tracks_nested_array_from_hex_and_selects_exact_field_bytes() {
+        let mut app = data_inspector_fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x14000201f);
+        click(&mut app, &ctx, "Inspect fields");
+        let preview = draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(app.active_tab, Tab::DataInspector);
+        assert!(graph_text(&preview, "[1]").is_some());
+        assert!(graph_text(&preview, "14000201E").is_some());
+        assert_eq!(app.cursor(), 0x14000201f);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowUp)]);
+        assert_eq!(app.cursor(), 0x14000201c);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        let hex = draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert!(graph_text(&hex, "14000201C – 14000201D").is_some());
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x14000201f)
+        );
+    }
+
+    #[test]
+    fn data_inspector_expansion_pointer_and_live_value_use_selected_element() {
+        let mut app = data_inspector_fixture();
+        let ctx = egui::Context::default();
+        let target = 0x140002000_u64;
+        let addr = target + 20;
+        draw(&mut app, &ctx, 800.0, vec![]);
+        click(&mut app, &ctx, "▶");
+        assert_eq!(app.cursor(), target + 16);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowRight)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        assert_eq!(app.cursor(), addr);
+        let p = app.project.as_mut().unwrap();
+        p.execute(re_core::project::UndoCommand::PatchMemory {
+            address: addr,
+            old_bytes: p.memory_map.get_data(addr, 8).unwrap().to_vec(),
+            new_bytes: target.to_le_bytes().to_vec(),
+        });
+        let after = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&after, "0x0000000140002000").is_some());
+        click(&mut app, &ctx, "Follow pointer");
+        assert_eq!(app.cursor(), target);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(addr));
+    }
+
+    #[test]
+    fn data_inspector_can_edit_reopen_and_remove_overlay_without_changing_bytes() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let address = 0x140002000;
+        app.focus_or_open_tab(Tab::DataInspector);
+        click(&mut app, &ctx, "Edit overlay");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("banner".into())],
+        );
+        click(&mut app, &ctx, "Save overlay");
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("overlay.slre");
+        let p = app.project.as_mut().unwrap();
+        assert_eq!(p.struct_overlays.len(), 1);
+        assert_eq!(p.types.global_variables[&address].name, "banner");
+        p.save(&file).unwrap();
+        app.set_project(Project::load(&file).unwrap());
+        assert_eq!(
+            app.project.as_ref().unwrap().struct_overlays[0].label,
+            "banner"
+        );
+        app.focus_or_open_tab(Tab::DataInspector);
+        click(&mut app, &ctx, "Edit overlay");
+        click(&mut app, &ctx, "Remove…");
+        click(&mut app, &ctx, "Confirm removal");
+        let p = app.project.as_ref().unwrap();
+        assert!(p.struct_overlays.is_empty());
+        assert!(!p.types.global_variables.contains_key(&address));
+        assert_eq!(p.memory_map.get_data(address, 8).unwrap(), b"sleuthre");
+    }
+
+    #[test]
+    fn data_inspector_apply_from_structures_pins_address_and_rejects_duplicate() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        app.jump_to(0x140002000);
+        click(&mut app, &ctx, "Apply overlay…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        app.focused_address = Some(0x140001000);
+        let invalid = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("sample".into())],
+        );
+        assert!(graph_text(&invalid, "That label already exists").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.any_modal_active());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.any_modal_active());
+        click(&mut app, &ctx, "Apply overlay…");
+        click(&mut app, &ctx, "Apply overlay");
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.struct_overlays.len(), 2);
+        assert_eq!(p.struct_overlays[1].address, 0x140001000);
+        assert_eq!(p.struct_overlays[1].type_name, "Header");
+        assert_eq!(app.active_tab, Tab::DataInspector);
+    }
+
+    #[test]
+    fn data_inspector_marks_padding_and_applies_at_the_start_of_a_hex_selection() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let p = app.project.as_mut().unwrap();
+        let Some(re_core::types::CompoundType::Struct { size, .. }) =
+            p.types.types.get_mut("Header")
+        else {
+            panic!()
+        };
+        *size = 16;
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x14000200e);
+        click(&mut app, &ctx, "Inspect fields");
+        let preview = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&preview, "No field covers 14000200E").is_some());
+        assert!(graph_text(&preview, "Open in Hex View").is_none());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        assert_eq!(app.cursor(), 0x140002000);
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x140002020);
+        let mut extend = press(egui::Key::ArrowRight);
+        if let egui::Event::Key { modifiers, .. } = &mut extend {
+            *modifiers = egui::Modifiers::SHIFT;
+        }
+        draw(&mut app, &ctx, 800.0, vec![extend]);
+        assert_eq!(app.cursor(), 0x140002021);
+        click(&mut app, &ctx, "Apply overlay…");
+        click(&mut app, &ctx, "Apply overlay");
+        assert_eq!(
+            app.project.as_ref().unwrap().struct_overlays[1].address,
+            0x140002020
+        );
     }
 
     #[test]

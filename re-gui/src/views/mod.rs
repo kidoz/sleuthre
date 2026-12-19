@@ -3,7 +3,7 @@ use eframe::egui;
 mod archives;
 mod bytecode;
 mod callgraph;
-mod data_inspector;
+pub(crate) mod data_inspector;
 pub(crate) mod debugger;
 mod decompiler;
 mod diff;

@@ -55,12 +55,20 @@ fn overlay_field_ranges(
                 let Some(start) = base.checked_add(field.offset as u64) else {
                     continue;
                 };
-                let end = start.saturating_add(field.type_ref.size(project.arch) as u64);
+                let Some(width) = super::structures::width(project, &field.type_ref, 0) else {
+                    continue;
+                };
+                let end = start
+                    .saturating_add(width as u64)
+                    .min(base.saturating_add(size));
+                if start >= visible.end || end <= visible.start || start >= end {
+                    continue;
+                }
                 ranges.push(OverlayFieldRange {
                     start,
                     end,
-                    label: overlay.label.clone(),
-                    field_name: field.name.clone(),
+                    label: crate::layout::truncate_str(&overlay.label, 80),
+                    field_name: crate::layout::truncate_str(&field.name, 80),
                     tint,
                 });
             }
@@ -74,10 +82,14 @@ pub(crate) struct State {
     search: search::Search,
     anchor: Option<u64>,
     drag: Option<(u64, u64)>,
-    order: Option<Endianness>,
+    pub(super) order: Option<Endianness>,
 }
 
 impl State {
+    pub(super) fn select_field(&mut self, last: u64) {
+        self.anchor = Some(last);
+    }
+
     pub(crate) fn clear_selection(&mut self) {
         self.anchor = None;
         self.drag = None;
@@ -177,7 +189,16 @@ impl SleuthreApp {
         };
         let first = selection.start().saturating_sub(start).min(len as u64 - 1) as usize;
         let last = selection.end().saturating_sub(start).min(len as u64 - 1) as usize;
-        selection_bar(ui, &segment.name, &selection, &data[first..=last]);
+        if selection_bar(
+            ui,
+            &segment.name,
+            &selection,
+            &data[first..=last],
+            !project.types.types.is_empty(),
+        ) {
+            self.data_inspector
+                .add(project, Some(*selection.start()), None);
+        }
         ui.separator();
         let id = ui.make_persistent_id("hex_stride");
         let resized = ui.data_mut(|d| {
@@ -345,23 +366,62 @@ impl SleuthreApp {
 
     /// Render a compact "Global Variables" chip-bar of struct overlays.
     /// Returns `Some(address)` if the user clicked a chip to jump.
-    fn draw_global_variables_panel(&self, ui: &mut egui::Ui) -> Option<u64> {
+    fn draw_global_variables_panel(&mut self, ui: &mut egui::Ui) -> Option<u64> {
         let project = self.project.as_ref()?;
         if project.struct_overlays.is_empty() {
             return None;
         }
         let mut jump = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("Globals:")
-                    .size(10.0)
-                    .color(egui::Color32::GRAY),
-            );
-            for overlay in &project.struct_overlays {
-                let chip = format!("{} @ 0x{:X}", overlay.label, overlay.address);
+            if ui
+                .button("Inspect fields")
+                .on_hover_text("Open Data Inspector at the selected byte")
+                .clicked()
+            {
+                self.data_inspector.follow_cursor();
+                self.deferred_tab = Some(Tab::DataInspector);
+            }
+            for overlay in project.struct_overlays.iter().take(4) {
+                let chip = format!(
+                    "{} @ 0x{:X}",
+                    crate::layout::truncate_str(&overlay.label, 24),
+                    overlay.address
+                );
                 if ui.small_button(chip).clicked() {
                     jump = Some(overlay.address);
                 }
+            }
+            if project.struct_overlays.len() > 4 {
+                ui.menu_button(
+                    format!("+{} more", project.struct_overlays.len() - 4),
+                    |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show_rows(
+                            ui,
+                            22.0,
+                            project.struct_overlays.len() - 4,
+                            |ui, range| {
+                                for i in range {
+                                    let overlay = &project.struct_overlays[i + 4];
+                                    let label = format!(
+                                        "{:08X}   {}",
+                                        overlay.address,
+                                        crate::layout::truncate_str(&overlay.label, 32)
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width().max(180.0), 22.0],
+                                            egui::Button::new(label).truncate(),
+                                        )
+                                        .clicked()
+                                    {
+                                        jump = Some(overlay.address);
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
             }
         });
         ui.separator();
@@ -369,7 +429,13 @@ impl SleuthreApp {
     }
 }
 
-fn selection_bar(ui: &mut egui::Ui, name: &str, range: &RangeInclusive<u64>, bytes: &[u8]) {
+fn selection_bar(
+    ui: &mut egui::Ui,
+    name: &str,
+    range: &RangeInclusive<u64>,
+    bytes: &[u8],
+    has_types: bool,
+) -> bool {
     ui.horizontal_wrapped(|ui| {
         ui.strong(crate::layout::truncate_str(name, 28).replace(['\n', '\r'], " "));
         let start = range.start();
@@ -407,10 +473,17 @@ fn selection_bar(ui: &mut egui::Ui, name: &str, range: &RangeInclusive<u64>, byt
         })
         .response
         .on_disabled_hover_text("Select up to 1 MiB to copy.");
+        let apply = has_types
+            && ui
+                .button("Apply overlay…")
+                .on_hover_text("Apply a struct or union at the first selected byte")
+                .clicked();
         if ui.available_size_before_wrap().x > 212.0 {
             ui.weak("Drag or Shift+click to select");
         }
-    });
+        apply
+    })
+    .inner
 }
 
 fn inspector_bar(

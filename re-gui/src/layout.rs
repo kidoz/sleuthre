@@ -76,6 +76,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
                 | Tab::Imports
                 | Tab::Exports
                 | Tab::HexView
+                | Tab::DataInspector
         ); 2]
     }
 

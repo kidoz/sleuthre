@@ -207,6 +207,7 @@ impl SleuthreApp {
         self.show_search_dialog(ctx);
         self.show_findings_window(ctx);
         self.show_type_dialog(ctx);
+        self.show_overlay_dialog(ctx);
         self.show_reanalyze_dialog(ctx);
         self.show_import_symbols_dialog(ctx);
         self.show_class_edit_dialog(ctx);

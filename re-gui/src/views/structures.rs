@@ -32,7 +32,7 @@ fn compact(text: &str) -> String {
 }
 
 // A typedef chain can be cyclic. Keep previews bounded even for malformed imports.
-fn width(project: &Project, ty: &TypeRef, depth: usize) -> Option<usize> {
+pub(super) fn width(project: &Project, ty: &TypeRef, depth: usize) -> Option<usize> {
     if depth >= 32 {
         return None;
     }
@@ -341,6 +341,7 @@ enum Action {
     #[default]
     None,
     Class(String),
+    Overlay(String),
     Hex(u64),
     Definition(String),
 }
@@ -388,6 +389,17 @@ impl Preview<'_> {
                 if ui.button(label).clicked() {
                     state.draft = Some(Draft::new(self.project, ty, None));
                 }
+            }
+            if matches!(ty, CompoundType::Struct { .. } | CompoundType::Union { .. })
+                && ui
+                    .add_enabled(
+                        ty.size(self.project.arch) > 0,
+                        egui::Button::new("Apply overlay…"),
+                    )
+                    .on_disabled_hover_text("Add a field to give the type a size")
+                    .clicked()
+            {
+                action = Action::Overlay(name.into());
             }
             if ui.button("Rename").clicked() {
                 state.dialog = Some(Dialog::rename(name));
@@ -759,6 +771,10 @@ impl SleuthreApp {
             Action::Definition(name) => {
                 state.show_type(project, &name);
             }
+            Action::Overlay(name) => {
+                self.data_inspector
+                    .add(project, self.selected_address(), Some(name));
+            }
             Action::Class(name) => {
                 self.class_edit_active = true;
                 let info = project.types.classes.get(&name);
@@ -777,7 +793,7 @@ impl SleuthreApp {
 }
 
 impl Browser {
-    fn show_type(&mut self, project: &Project, name: &str) {
+    pub(super) fn show_type(&mut self, project: &Project, name: &str) {
         self.query.clear();
         self.kind = None;
         self.refresh(project, Some(name));
