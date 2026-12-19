@@ -25,6 +25,7 @@ mod signatures;
 mod source_compare;
 mod strings;
 mod structures;
+pub(crate) mod symbols;
 mod tabular;
 pub(crate) mod triage;
 pub(crate) mod xrefs;
@@ -33,6 +34,22 @@ pub(crate) mod xrefs;
 fn code_row_height(ui: &egui::Ui) -> f32 {
     (ui.text_style_height(&egui::TextStyle::Monospace).ceil() + ui.spacing().button_padding.y * 2.0)
         .max(ui.spacing().interact_size.y)
+}
+
+// In a wrapping toolbar the full width may overlap controls already on this line.
+fn browser_hint(ui: &mut egui::Ui, destination: &str) {
+    let remaining = ui.available_size_before_wrap().x;
+    if remaining > 284.0 {
+        ui.allocate_ui_with_layout(
+            egui::vec2(remaining, ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.weak(format!(
+                    "↑ ↓  Preview    Enter  {destination}    X  References"
+                ));
+            },
+        );
+    }
 }
 
 /// Use the same cell geometry for the header and every virtualized row.

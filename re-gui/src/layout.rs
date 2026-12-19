@@ -54,7 +54,15 @@ impl TabViewer for SleuthreTabViewer<'_> {
         // These views manage their own scroll offsets to reveal the selection.
         [!matches!(
             tab,
-            Tab::Disassembly | Tab::Decompiler | Tab::Graph | Tab::CallGraph | Tab::Xrefs
+            Tab::Disassembly
+                | Tab::Decompiler
+                | Tab::Graph
+                | Tab::CallGraph
+                | Tab::Xrefs
+                | Tab::Strings
+                | Tab::Imports
+                | Tab::Exports
+                | Tab::HexView
         ); 2]
     }
 
@@ -73,8 +81,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
             Tab::HexView => self.app.show_hex_view(ui),
             Tab::Triage => self.app.show_triage(ui),
             Tab::Strings => self.app.show_strings(ui),
-            Tab::Imports => self.app.show_imports(ui),
-            Tab::Exports => self.app.show_exports(ui),
+            Tab::Imports | Tab::Exports => self.app.show_symbols(ui, *tab),
             Tab::Structures => self.app.show_structures(ui),
             Tab::CallGraph => self.app.show_call_graph(ui),
             Tab::Xrefs => self.app.show_xrefs(ui),

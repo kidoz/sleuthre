@@ -16,6 +16,48 @@ pub(crate) fn target(project: &Project, origin: u64) -> Option<u64> {
     .then_some(address)
 }
 
+/// Render the first incoming reference and return the site only on activation.
+pub(super) fn first_reference(
+    ui: &mut egui::Ui,
+    project: &Project,
+    disasm: Option<&Disassembler>,
+    syntax: &SyntaxColors,
+    addr: u64,
+) -> Option<u64> {
+    let mut action = None;
+    if let Some(first) = project
+        .xrefs
+        .to_address_xrefs
+        .get(&addr)
+        .and_then(|r| r.first())
+    {
+        let site = first.from_address;
+        let instruction = disasm
+            .filter(|_| project.memory_map.is_executable(site))
+            .and_then(|d| d.disassemble_one(&project.memory_map, site).ok())
+            .map_or_else(String::new, |i| format!("{} {}", i.mnemonic, i.op_str));
+        ui.horizontal(|ui| {
+            ui.weak("From");
+            let label = egui::RichText::new(format!("{site:08X}  {instruction}"))
+                .monospace()
+                .color(syntax.link);
+            if ui
+                .add_enabled(
+                    project.memory_map.contains_address(site),
+                    egui::Button::new(label).frame(false).truncate(),
+                )
+                .on_hover_text("Open the first reference")
+                .clicked()
+            {
+                action = Some(site);
+            }
+        });
+    } else {
+        ui.weak("No incoming references.");
+    }
+    action
+}
+
 // Keep only indices. Function and variable names are read live after a rename.
 #[derive(Default)]
 pub(crate) struct AddressIndex {

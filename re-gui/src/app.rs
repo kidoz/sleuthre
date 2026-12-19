@@ -51,9 +51,9 @@ pub(crate) struct SleuthreApp {
     pub(crate) trigger_inference_view: bool,
 
     pub(crate) command_input: String,
-    pub(crate) import_filter: String,
+    pub(crate) import_browser: crate::views::symbols::Browser,
     pub(crate) address_index: crate::views::preview::AddressIndex,
-    pub(crate) export_filter: String,
+    pub(crate) export_browser: crate::views::symbols::Browser,
 
     pub(crate) goto_active: bool,
     pub(crate) goto_input: String,
@@ -595,9 +595,9 @@ impl Default for SleuthreApp {
             revealed_pseudocode: None,
             trigger_inference_view: false,
             command_input: String::new(),
-            import_filter: String::new(),
+            import_browser: Default::default(),
             address_index: Default::default(),
-            export_filter: String::new(),
+            export_browser: Default::default(),
             goto_active: false,
             goto_input: String::new(),
             bookmark_address: None,
@@ -1000,6 +1000,8 @@ impl SleuthreApp {
                     let mut project = *project;
                     project.mark_edited();
                     self.reset_xrefs();
+                    self.import_browser = Default::default();
+                    self.export_browser = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
@@ -1170,6 +1172,8 @@ impl SleuthreApp {
         self.comment_address = None;
         self.bookmark_address = None;
         self.reset_xrefs();
+        self.import_browser = Default::default();
+        self.export_browser = Default::default();
         self.search_results.clear();
         self.search_performed = false;
         self.reset_navigation_views();
@@ -1624,6 +1628,174 @@ mod tests {
             app.project.as_mut().unwrap().navigate_back(),
             Some(0x140003038)
         );
+    }
+
+    #[test]
+    fn symbol_groups_and_xrefs_follow_the_preview_without_moving_the_cursor() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.project
+            .as_mut()
+            .unwrap()
+            .imports
+            .push(re_core::loader::Import {
+                name: "MessageBoxW".into(),
+                library: "USER32.dll".into(),
+                address: 0x140003088,
+            });
+        app.focus_or_open_tab(Tab::Imports);
+        click(&mut app, &ctx, "▼   KERNEL32.dll");
+        let folded = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&folded, "OutputDebugStringA").is_none());
+        assert!(graph_text(&folded, "MessageBoxW").is_some());
+        click(&mut app, &ctx, "Expand all");
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowUp)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::X)]);
+        assert_eq!(app.xref_address, Some(0x140003038));
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        click(&mut app, &ctx, "Referenced");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "1 of 2 imports").is_some());
+        assert!(graph_text(&frame, "MessageBoxW").is_none());
+        let source = graph_text(&frame, "14000100B  call").unwrap();
+        click_at(&mut app, &ctx, 800.0, source + egui::vec2(12.0, 6.0));
+        assert_eq!(app.cursor(), 0x14000100b);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x140003038)
+        );
+    }
+
+    #[test]
+    fn symbol_search_uses_export_sections_and_does_not_consume_typed_x() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.project.as_mut().unwrap().exports = vec![
+            re_core::loader::Export {
+                name: "Initialize".into(),
+                address: 0x140001004,
+            },
+            re_core::loader::Export {
+                name: "Constants".into(),
+                address: 0x140002000,
+            },
+        ];
+        app.focus_or_open_tab(Tab::Exports);
+        draw(&mut app, &ctx, 1100.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1100.0, vec![]);
+        let input = graph_text(&frame, "Name, section").unwrap();
+        click_at(&mut app, &ctx, 1100.0, input + egui::vec2(12.0, 6.0));
+        let result = draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![press(egui::Key::X), egui::Event::Text(".TeXt".into())],
+        );
+        assert!(app.xref_address.is_none());
+        assert!(graph_text(&result, "1 of 2 exports").is_some());
+        assert!(graph_text(&result, "Constants").is_none());
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), 0x140001004);
+    }
+
+    #[test]
+    fn symbol_preview_does_not_open_unresolved_or_unmapped_imports() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.project.as_mut().unwrap().imports = [0, u64::MAX]
+            .into_iter()
+            .map(|address| re_core::loader::Import {
+                name: format!("unknown_{address:X}"),
+                library: String::new(),
+                address,
+            })
+            .collect();
+        app.focus_or_open_tab(Tab::Imports);
+        click(&mut app, &ctx, "unknown_0");
+        for key in [
+            egui::Key::Enter,
+            egui::Key::X,
+            egui::Key::ArrowDown,
+            egui::Key::Enter,
+            egui::Key::X,
+        ] {
+            let frame = draw(&mut app, &ctx, 800.0, vec![press(key)]);
+            assert!(graph_text(&frame, "No mapped address").is_some());
+            assert!(graph_text(&frame, "Group by library").is_none());
+            assert_eq!(app.active_tab, Tab::Imports);
+            assert!(app.xref_address.is_none());
+            assert_eq!(app.cursor(), origin);
+        }
+    }
+
+    #[test]
+    fn symbol_sort_and_filter_controls_handle_library_names_and_hex_addresses() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.project
+            .as_mut()
+            .unwrap()
+            .imports
+            .push(re_core::loader::Import {
+                name: "Alpha".into(),
+                library: "USER32.dll".into(),
+                address: 0x140003080,
+            });
+        app.focus_or_open_tab(Tab::Imports);
+        click(&mut app, &ctx, "Group by library");
+        let width = 1150.0;
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let column = |frame: &egui::FullOutput, title: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == title && t.pos.x > 350.0 => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        click_at(&mut app, &ctx, width, column(&frame, "Name"));
+        let sorted = draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            graph_text(&sorted, "Alpha").unwrap().y
+                < graph_text(&sorted, "OutputDebugStringA").unwrap().y
+        );
+        click_at(&mut app, &ctx, width, column(&sorted, "Xrefs"));
+        let sorted = draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            graph_text(&sorted, "OutputDebugStringA").unwrap().y
+                < graph_text(&sorted, "Alpha").unwrap().y
+        );
+        let input = graph_text(&sorted, "Name, library").unwrap();
+        click_at(&mut app, &ctx, width, input + egui::vec2(12.0, 6.0));
+        let frame = draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![egui::Event::Text("user32".into())],
+        );
+        assert!(graph_text(&frame, "Alpha").is_some());
+        assert!(graph_text(&frame, "OutputDebugStringA").is_none());
+        draw(&mut app, &ctx, width, vec![press(egui::Key::Escape)]);
+        let frame = draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![egui::Event::Text("0X140003038".into())],
+        );
+        assert!(graph_text(&frame, "OutputDebugStringA").is_some());
+        assert!(graph_text(&frame, "Alpha").is_none());
+        let clear = graph_text(&frame, "Clear filters").unwrap();
+        click_at(&mut app, &ctx, width, clear + egui::vec2(12.0, 6.0));
+        let cleared = draw(&mut app, &ctx, width, vec![]);
+        assert!(graph_text(&cleared, "Alpha").is_some());
     }
 
     #[test]
