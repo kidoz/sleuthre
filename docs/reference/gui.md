@@ -25,7 +25,7 @@ state with instructions.
 | **Signatures** | Signature manager: list, add, and apply function signatures |
 | **Binary Diff** | Compare the open binary against a second file |
 | **Archives** | Browse, preview, and extract archive entries |
-| **Data Inspector** | Struct overlays and data at the current address |
+| **Data Inspector** | [Explore nested fields and edit memory overlays](#data-inspector) |
 | **Source Compare** | Compare binary functions against a source directory |
 | **Tabular** | View CSV and TSV files |
 | **Images** | Preview an image file or a folder of images |
@@ -250,6 +250,40 @@ The screenshot uses sample definitions and an illustrative overlay.
   at the declared struct size or offset zero for a union. Edits can increase
   the declared size. Moving or removing a field preserves trailing padding.
   Type edits do not use the project undo stack. Removal requires confirmation.
+
+### Data Inspector
+
+Open **Windows → Data → Data Inspector**. An overlay applies a struct or union
+definition to a range of project bytes. It gives the range a label and shows
+the current field values without rewriting any bytes.
+
+![An example overlay with an expanded message header and a selected enum field](../screenshots/data-inspector.png)
+
+The screenshot uses synthetic records. Values come from the project's memory
+map and update after a byte edit or Undo. The inspector uses the same byte
+order as Hex View, initially the project's byte order.
+
+1. Choose **+ Add overlay** or **Apply overlay…** in Structures or Hex View.
+   The editor starts at the cursor or the first selected byte. Choose a
+   struct or union, enter the element count, and check the displayed range.
+   The range must fit in one segment with available bytes. A blank label
+   generates a name from the address.
+2. Select an overlay and use the element number to move through a sequence
+   of records. Click a nested struct, union or array to expand it. **↑** and
+   **↓** select fields, **→** expands, and **←** collapses or moves to the
+   parent. Offsets are relative to the current record.
+3. Selecting a field highlights its bytes in Hex View. Double-click or press
+   **Enter** to open that selection. **Follow pointer** opens a mapped
+   destination. **Back** returns to the pointer field. Click the type name
+   to open its definition in Structures.
+4. In Hex View, **Inspect fields** reveals the field containing the current
+   byte. Overlapping overlays prefer the current overlay. Union members are
+   checked in definition order.
+
+**Edit overlay** changes the address, label, type or count. **Remove…** asks
+for confirmation. Overlay edits are saved with the project and do not use
+the Undo stack. The inspector expands up to 16 levels and shows up to 16
+bytes in the selected field preview.
 
 ### Hex View
 
