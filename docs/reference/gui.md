@@ -20,7 +20,7 @@ state with instructions.
 | **Exports** | Exported functions |
 | **Structures** | User-defined structs and enums, fields, and struct overlays |
 | **Call Graph** | Callers and callees around the current function |
-| **Cross References** | Incoming and outgoing references for the current function |
+| **Cross References** | Incoming and outgoing references for a function or exact address, with source instructions |
 | **Entropy** | Per-region entropy visualization and interpretation |
 | **Signatures** | Signature manager: list, add, and apply function signatures |
 | **Binary Diff** | Compare the open binary against a second file |
@@ -85,6 +85,28 @@ follow that destination. **Alt+Left** returns to the source instruction.
   **Enter** saves and **Escape** cancels. Clear the text and save to remove a comment.
   Changes support undo and redo. Compact panes show a semicolon in place of the comment.
 - Click the address above the listing to copy it.
+
+### Inspecting cross-references
+
+Open **Windows → Code → Cross References**. **Function** shows incoming references
+to the entry point and outgoing references from throughout the function. If the end
+is unknown, Sleuthre stops at the next function or the segment boundary. **Address**
+limits both directions to the selected address. Press **X** for a separate, searchable
+window at that address.
+
+- Choose **Incoming** or **Outgoing**, then narrow the results by type, symbol name or
+  either hexadecimal address. The counts update as you filter. **Clear** resets the filters.
+- **From** rows lead to the source. **To** rows lead to the target. The second line
+  previews the source instruction when available. Hover for more detail.
+- Use **↑** and **↓** to select a result without moving the cursor. **Enter** or a click
+  opens code in Disassembly and data in Hex View. Unmapped destinations stay disabled.
+  Right-click a mapped row to open either endpoint or copy its address.
+- **Alt+Left** returns to the original location. **Escape** clears filters first, then
+  closes the **X** window.
+
+The [cross-reference example](../screenshots/cross-references.png) uses a sample
+binary with a synthetic caller. The two rows for the same string show its read and
+string classifications.
 
 ### Browsing data
 
