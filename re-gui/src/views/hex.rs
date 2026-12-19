@@ -69,70 +69,67 @@ impl SleuthreApp {
             .map(overlay_field_ranges)
             .unwrap_or_default();
 
-        let bytes_per_row = 16usize;
-        let (total_rows, start_addr) = {
-            let project = self
-                .project
-                .as_ref()
-                .expect("project presence checked at the top of show_hex_view");
-            let segment = match project.memory_map.segment_at(cursor) {
-                Some(segment) => segment,
-                None if project.memory_map.segments.is_empty() => {
-                    ui.label("No memory segments loaded");
-                    return;
-                }
-                None => {
-                    ui.label(format!("Address {:#x} is unmapped.", cursor));
-                    return;
-                }
-            };
-            (segment.data.len().div_ceil(bytes_per_row), segment.start)
-        };
-
-        let mut patch_request = None;
-        let mut select_request = None;
-
-        // Identify the segment once for zero-copy row access
-        let seg_idx = self
+        let segment = match self
             .project
             .as_ref()
-            .and_then(|p| {
-                p.memory_map
-                    .segments
-                    .iter()
-                    .position(|s| start_addr >= s.start && start_addr < s.start + s.size)
-            })
-            .unwrap_or(0);
+            .and_then(|p| p.memory_map.segment_at(cursor))
+        {
+            Some(segment) => segment,
+            None => {
+                ui.label(format!("Address {cursor:#x} is unmapped."));
+                return;
+            }
+        };
+        let start_addr = segment.start;
+        let end = start_addr.saturating_add(segment.data.len().saturating_sub(1) as u64);
+        let digits = format!("{end:08X}").len();
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let glyph = ui
+            .painter()
+            .layout_no_wrap("0".into(), font.clone(), self.syntax.text)
+            .size()
+            .x
+            .ceil();
+        let cell = 2.0 * glyph + 8.0;
+        // Reserve the address, group break, ASCII gutter and scrollbar before choosing a stride.
+        let fixed = digits as f32 * glyph + 42.0;
+        let bytes_per_row = [16usize, 8, 4]
+            .into_iter()
+            .find(|&n| fixed + n as f32 * (cell + 2.0 + glyph) <= ui.available_width())
+            .unwrap_or(4);
+        let total_rows = segment.data.len().div_ceil(bytes_per_row);
+        let row_height = super::code_row_height(ui);
+        let stride_id = ui.make_persistent_id("hex_stride");
+        let resized = ui.data_mut(|d| {
+            let previous = d.get_temp::<usize>(stride_id);
+            d.insert_temp(stride_id, bytes_per_row);
+            previous.is_some_and(|n| n != bytes_per_row)
+        });
+        let mut patch_request = None;
+        let mut invalid = false;
+        let mut select_request = None;
 
-        let mut scroll = egui::ScrollArea::vertical();
-        if std::mem::take(&mut self.scroll_to_evidence) {
+        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
+        if std::mem::take(&mut self.scroll_to_evidence) || resized {
             let row = cursor.saturating_sub(start_addr) / bytes_per_row as u64;
-            scroll =
-                scroll.vertical_scroll_offset(row as f32 * (18.0 + ui.spacing().item_spacing.y));
+            scroll = scroll
+                .vertical_scroll_offset(row as f32 * (row_height + ui.spacing().item_spacing.y));
         }
         let evidence = self.hex_evidence.as_ref().filter(|r| r.start == cursor);
-        scroll.show_rows(ui, 18.0, total_rows, |ui, range| {
-            let seg_data = self
-                .project
-                .as_ref()
-                .and_then(|p| p.memory_map.segments.get(seg_idx))
-                .map(|s| &s.data[..]);
-
+        scroll.show_rows(ui, row_height, total_rows, |ui, range| {
             for row in range {
                 let offset = row * bytes_per_row;
                 let addr = start_addr + offset as u64;
-
-                let row_data: &[u8] = seg_data
-                    .and_then(|data| {
-                        let end = (offset + bytes_per_row).min(data.len());
-                        data.get(offset..end)
-                    })
-                    .unwrap_or(&[]);
+                let row_data =
+                    &segment.data[offset..(offset + bytes_per_row).min(segment.data.len())];
 
                 ui.horizontal(|ui| {
-                    ui.style_mut().spacing.item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    ui.set_height(row_height);
                     ui.monospace(
-                        egui::RichText::new(format!("{:08X}  ", addr)).color(self.syntax.address),
+                        egui::RichText::new(format!("{addr:0digits$X}  "))
+                            .color(self.syntax.address),
                     );
 
                     for (i, &byte) in row_data.iter().enumerate() {
@@ -144,22 +141,31 @@ impl SleuthreApp {
 
                         if is_selected {
                             let buf = &mut self.hex_edit_buffer;
-                            let response = ui.add(
-                                egui::TextEdit::singleline(buf)
-                                    .desired_width(20.0)
-                                    .font(egui::FontId::monospace(12.0)),
-                            );
-                            response.request_focus();
-
-                            if response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                if let Ok(val) = u8::from_str_radix(buf, 16) {
-                                    patch_request = Some((byte_addr, val));
+                            let mut field = egui::TextEdit::singleline(buf)
+                                .id_salt(byte_addr)
+                                .desired_width(cell - 4.0)
+                                .margin(egui::Margin::symmetric(2, 1))
+                                .font(font.clone())
+                                .show(ui);
+                            if std::mem::take(&mut self.hex_edit_focus) {
+                                field.response.request_focus();
+                                field.state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::select_all(&field.galley),
+                                ));
+                                field.state.store(ui.ctx(), field.response.id);
+                            } else if field.response.lost_focus() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    if buf.len() <= 2
+                                        && buf.bytes().all(|b| b.is_ascii_hexdigit())
+                                        && let Ok(val) = u8::from_str_radix(buf, 16)
+                                    {
+                                        if val != byte {
+                                            patch_request = Some((byte_addr, val));
+                                        }
+                                    } else {
+                                        invalid = true;
+                                    }
                                 }
-                                select_request = Some(None);
-                            }
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                 select_request = Some(None);
                             }
                         } else {
@@ -169,42 +175,39 @@ impl SleuthreApp {
                             } else {
                                 self.syntax.text
                             };
-                            let mut rich = egui::RichText::new(text).monospace().color(color);
+                            let mut rich = egui::RichText::new(&text).monospace().color(color);
                             if evidence.is_some_and(|r| r.contains(&byte_addr))
                                 || byte_addr == cursor
                             {
                                 rich = rich.background_color(ui.visuals().selection.bg_fill);
                             }
-                            // Wrap in a colored frame when inside an overlay field.
-                            let response = if let Some(ov) = overlay {
-                                egui::Frame::new()
-                                    .fill(ov.tint)
-                                    .show(ui, |ui| ui.selectable_label(false, rich))
-                                    .inner
-                            } else {
-                                ui.selectable_label(false, rich)
-                            };
+                            let mut button = egui::Button::selectable(false, rich)
+                                .min_size(egui::vec2(cell, row_height));
+                            if let Some(ov) = overlay {
+                                button = button.fill(ov.tint).frame_when_inactive(true);
+                            }
+                            let response = ui.add(button);
+                            if response.clicked() {
+                                select_request = Some(Some((byte_addr, text)));
+                            }
                             if let Some(ov) = overlay {
                                 response.on_hover_text(format!(
                                     "{}::{}  (0x{:X}..0x{:X})",
                                     ov.label, ov.field_name, ov.start, ov.end
                                 ));
-                            } else if response.clicked() {
-                                select_request = Some(Some((byte_addr, format!("{:02X}", byte))));
                             }
                         }
 
-                        if i == 7 {
-                            ui.label(" ");
+                        if i == 7 && bytes_per_row > 8 {
+                            ui.add_space(6.0);
                         }
                     }
 
                     if row_data.len() < bytes_per_row {
-                        for i in row_data.len()..bytes_per_row {
-                            ui.label("   ");
-                            if i == 7 {
-                                ui.label(" ");
-                            }
+                        let missing = (bytes_per_row - row_data.len()) as f32;
+                        ui.add_space(missing * (cell + 2.0));
+                        if bytes_per_row > 8 && row_data.len() < 8 {
+                            ui.add_space(6.0);
                         }
                     }
 
@@ -231,15 +234,25 @@ impl SleuthreApp {
                 self.scroll_to_evidence = false;
                 self.hex_selected_addr = Some(addr);
                 self.hex_edit_buffer = buf;
+                self.hex_edit_focus = true;
             } else {
                 self.hex_selected_addr = None;
             }
         }
 
+        if invalid {
+            self.add_toast(
+                crate::app::ToastKind::Warning,
+                "Enter a hexadecimal byte from 00 to FF.".into(),
+            );
+        }
+
         if let Some((addr, val)) = patch_request
             && let Some(ref mut project) = self.project
         {
-            let old_byte = project.memory_map.get_data(addr, 1).unwrap_or(&[0])[0];
+            let Some(&[old_byte]) = project.memory_map.get_data(addr, 1) else {
+                return;
+            };
             project.execute(re_core::project::UndoCommand::PatchMemory {
                 address: addr,
                 old_bytes: vec![old_byte],

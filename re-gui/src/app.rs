@@ -116,6 +116,7 @@ pub(crate) struct SleuthreApp {
     // Hex view editing
     pub(crate) hex_selected_addr: Option<u64>,
     pub(crate) hex_edit_buffer: String,
+    pub(crate) hex_edit_focus: bool,
 
     // Toasts
     pub(crate) toasts: Vec<Toast>,
@@ -652,6 +653,7 @@ impl Default for SleuthreApp {
             scroll_to_evidence: false,
             hex_selected_addr: None,
             hex_edit_buffer: String::new(),
+            hex_edit_focus: false,
             toasts: Vec::new(),
             script_engine: re_core::scripting::ScriptEngine::new(),
             script_input: String::new(),
@@ -1596,6 +1598,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hex_rows_keep_ascii_and_selection_visible_when_resizing() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        app.workspace.inspector = true;
+        app.focus_or_open_tab(Tab::HexView);
+        let target = app.current_address + 0x180;
+        app.jump_to(target);
+        for (width, theme) in [
+            (1280.0, ThemeMode::Dark),
+            (960.0, ThemeMode::Light),
+            (800.0, ThemeMode::Solarized),
+            (1280.0, ThemeMode::Light),
+        ] {
+            app.theme_mode = theme;
+            app.theme_changed = true;
+            draw(&mut app, &ctx, width, vec![]);
+            let frame = draw(&mut app, &ctx, width, vec![]);
+            let mut selected = false;
+            let mut ascii = false;
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let text = t.galley.text().trim();
+                    let rect = t.visual_bounding_rect();
+                    if rect.left() < 350.0 || !shape.clip_rect.contains(rect.center()) {
+                        continue;
+                    }
+                    if text == format!("{target:X}") {
+                        selected = true;
+                    }
+                    if text.len() >= 4 && text.chars().all(|c| c == '.') {
+                        assert!(
+                            rect.right() <= shape.clip_rect.right() + 1.0,
+                            "clipped ASCII at {width}"
+                        );
+                        ascii = true;
+                    }
+                }
+            }
+            assert!(
+                selected && ascii,
+                "width {width}, selected {selected}, ASCII {ascii}"
+            );
+            assert_eq!(app.workspace.inspector_fits, width == 1280.0);
+            assert!(app.workspace.inspector);
+        }
+    }
+
+    #[test]
+    fn hex_edit_escape_then_enter_and_undo_use_the_clicked_byte() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        app.focus_or_open_tab(Tab::HexView);
+        let address = app.current_address + 1;
+        let byte = |app: &SleuthreApp| {
+            app.project
+                .as_ref()
+                .unwrap()
+                .memory_map
+                .get_data(address, 1)
+                .unwrap()[0]
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for exit in [egui::Key::Escape, egui::Key::Enter] {
+            click(&mut app, &ctx, "83");
+            assert_eq!(app.cursor(), address);
+            draw(&mut app, &ctx, 800.0, vec![]);
+            draw(&mut app, &ctx, 800.0, vec![egui::Event::Text("AB".into())]);
+            assert_eq!(app.hex_edit_buffer, "AB");
+            draw(&mut app, &ctx, 800.0, vec![key(exit)]);
+            assert_eq!(app.hex_selected_addr, None);
+            if exit == egui::Key::Escape {
+                assert_eq!(byte(&app), 0x83);
+                assert!(!app.has_edits());
+            }
+        }
+        assert_eq!(byte(&app), 0xab);
+        assert!(app.has_edits());
+        app.project.as_mut().unwrap().undo().unwrap();
+        assert_eq!(byte(&app), 0x83);
     }
 
     #[test]
