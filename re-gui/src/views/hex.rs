@@ -1,7 +1,14 @@
+mod grid;
+mod search;
+
+use std::ops::RangeInclusive;
+
 use eframe::egui;
+use grid::{Grid, Interaction, Row};
+use re_core::arch::Endianness;
 use re_core::types::CompoundType;
 
-use crate::app::SleuthreApp;
+use crate::app::{SleuthreApp, Tab};
 
 /// A resolved overlay field range in absolute address space.
 struct OverlayFieldRange {
@@ -12,7 +19,10 @@ struct OverlayFieldRange {
     tint: egui::Color32,
 }
 
-fn overlay_field_ranges(project: &re_core::project::Project) -> Vec<OverlayFieldRange> {
+fn overlay_field_ranges(
+    project: &re_core::project::Project,
+    visible: std::ops::Range<u64>,
+) -> Vec<OverlayFieldRange> {
     let palette = [
         egui::Color32::from_rgba_unmultiplied(255, 180, 100, 40),
         egui::Color32::from_rgba_unmultiplied(100, 200, 255, 40),
@@ -23,19 +33,29 @@ fn overlay_field_ranges(project: &re_core::project::Project) -> Vec<OverlayField
     let mut ranges = Vec::new();
     for (ov_idx, overlay) in project.struct_overlays.iter().enumerate() {
         let tint = palette[ov_idx % palette.len()];
-        let compound = project.types.types.get(&overlay.type_name);
-        let (fields, struct_size) = match compound {
-            Some(CompoundType::Struct { fields, .. })
-            | Some(CompoundType::Union { fields, .. }) => {
-                (fields.clone(), compound.unwrap().size(project.arch))
-            }
-            _ => continue,
+        let Some(compound) = project.types.types.get(&overlay.type_name) else {
+            continue;
         };
-        for elem_idx in 0..overlay.count {
-            let elem_base = overlay.address + (elem_idx * struct_size) as u64;
-            for field in &fields {
-                let start = elem_base + field.offset as u64;
-                let end = start + field.type_ref.size(project.arch) as u64;
+        let (CompoundType::Struct { fields, .. } | CompoundType::Union { fields, .. }) = compound
+        else {
+            continue;
+        };
+        let size = compound.size(project.arch) as u64;
+        if size == 0 || overlay.address >= visible.end {
+            continue;
+        }
+        // Only expand array elements touching the visible rows.
+        let first = visible.start.saturating_sub(overlay.address) / size;
+        let end = (visible.end - overlay.address)
+            .div_ceil(size)
+            .min(overlay.count as u64);
+        for i in first..end {
+            let base = overlay.address + i * size;
+            for field in fields {
+                let Some(start) = base.checked_add(field.offset as u64) else {
+                    continue;
+                };
+                let end = start.saturating_add(field.type_ref.size(project.arch) as u64);
                 ranges.push(OverlayFieldRange {
                     start,
                     end,
@@ -49,194 +69,252 @@ fn overlay_field_ranges(project: &re_core::project::Project) -> Vec<OverlayField
     ranges
 }
 
+#[derive(Default)]
+pub(crate) struct State {
+    search: search::Search,
+    anchor: Option<u64>,
+    drag: Option<(u64, u64)>,
+    order: Option<Endianness>,
+}
+
+impl State {
+    pub(crate) fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.drag = None;
+        self.search.reset();
+    }
+}
+
+pub(super) fn selection_fill(syntax: &crate::theme::SyntaxColors) -> egui::Color32 {
+    syntax.link.gamma_multiply(0.23)
+}
+
+fn selected(a: u64, b: u64) -> RangeInclusive<u64> {
+    a.min(b)..=a.max(b)
+}
+
 impl SleuthreApp {
     pub(crate) fn show_hex_view(&mut self, ui: &mut egui::Ui) {
         if self.project.is_none() {
-            ui.label("No binary loaded");
+            ui.label("Open a binary to browse bytes.");
             return;
         }
-
-        // Global Variables panel (overlays quick-jump).
-        let jump_target = self.draw_global_variables_panel(ui);
-        if let Some(addr) = jump_target {
+        if let Some(addr) = self.draw_global_variables_panel(ui) {
             self.jump_to(addr);
         }
-
+        let active = self.active_tab == Tab::HexView
+            && !self.any_modal_active()
+            && !egui::Popup::is_any_open(ui.ctx());
         let cursor = self.cursor();
-        let overlay_ranges = self
-            .project
-            .as_ref()
-            .map(overlay_field_ranges)
-            .unwrap_or_default();
-
-        let segment = match self
-            .project
-            .as_ref()
-            .and_then(|p| p.memory_map.segment_at(cursor))
-        {
-            Some(segment) => segment,
-            None => {
-                ui.label(format!("Address {cursor:#x} is unmapped."));
-                return;
-            }
+        let project = self.project.as_ref().unwrap();
+        let Some(segment) = project.memory_map.segment_at(cursor) else {
+            ui.weak(format!("Address {cursor:#x} is unmapped."));
+            return;
         };
-        let start_addr = segment.start;
-        let end = start_addr.saturating_add(segment.data.len().saturating_sub(1) as u64);
-        let digits = format!("{end:08X}").len();
-        let font = egui::TextStyle::Monospace.resolve(ui.style());
-        let glyph = ui
-            .painter()
-            .layout_no_wrap("0".into(), font.clone(), self.syntax.text)
-            .size()
-            .x
-            .ceil();
-        let cell = 2.0 * glyph + 8.0;
-        // Reserve the address, group break, ASCII gutter and scrollbar before choosing a stride.
-        let fixed = digits as f32 * glyph + 42.0;
-        let bytes_per_row = [16usize, 8, 4]
-            .into_iter()
-            .find(|&n| fixed + n as f32 * (cell + 2.0 + glyph) <= ui.available_width())
-            .unwrap_or(4);
-        let total_rows = segment.data.len().div_ceil(bytes_per_row);
-        let row_height = super::code_row_height(ui);
-        let stride_id = ui.make_persistent_id("hex_stride");
+        let start = segment.start;
+        let len = segment.size.min(segment.data.len() as u64) as usize;
+        let offset = (cursor - start) as usize;
+        if offset >= len {
+            ui.weak("No bytes available at this address.");
+            return;
+        }
+        let grid = Grid::new(ui, start + (len - 1) as u64);
+        let hit = self
+            .hex_view
+            .search
+            .show(ui, &segment.data[..len], offset, active);
+        let mut reveal = false;
+        if let Some((range, wrapped)) = hit {
+            self.jump_to(start + range.start as u64);
+            self.hex_view.anchor = Some(start + (range.end - 1) as u64);
+            self.hex_view.search.matched(wrapped);
+        } else if active && self.hex_selected_addr.is_none() && ui.memory(|m| m.focused().is_none())
+        {
+            let arrows = [
+                (egui::Key::ArrowLeft, -1),
+                (egui::Key::ArrowRight, 1),
+                (egui::Key::ArrowUp, -(grid.stride as isize)),
+                (egui::Key::ArrowDown, grid.stride as isize),
+            ];
+            let step = ui.input_mut(|input| {
+                // egui also accepts Shift as an extra modifier on a plain shortcut.
+                for (key, delta) in arrows {
+                    if input.consume_key(egui::Modifiers::SHIFT, key) {
+                        return Some((delta, true));
+                    }
+                    if input.consume_key(egui::Modifiers::NONE, key) {
+                        return Some((delta, false));
+                    }
+                }
+                None
+            });
+            if let Some((delta, extend)) = step {
+                let anchor = self.hex_view.anchor.unwrap_or(cursor);
+                let next = offset.saturating_add_signed(delta).min(len - 1);
+                self.select_and_reveal_instruction(start + next as u64);
+                self.hex_view.anchor = extend.then_some(anchor);
+                self.scroll_to_evidence = false;
+                reveal = true;
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.hex_view.clear_selection();
+                self.hex_evidence = None;
+            }
+        }
+        let cursor = self.cursor();
+        let project = self.project.as_ref().unwrap();
+        let segment = project.memory_map.segment_at(cursor).unwrap();
+        let data = &segment.data[..len];
+        let offset = (cursor - start) as usize;
+        let selection = if let Some((a, b)) = self.hex_view.drag {
+            selected(a, b)
+        } else if let Some(range) = &self.hex_evidence
+            && range.start == cursor
+            && !range.is_empty()
+        {
+            cursor..=(range.end - 1).min(start + len as u64 - 1)
+        } else {
+            selected(self.hex_view.anchor.unwrap_or(cursor), cursor)
+        };
+        let first = selection.start().saturating_sub(start).min(len as u64 - 1) as usize;
+        let last = selection.end().saturating_sub(start).min(len as u64 - 1) as usize;
+        selection_bar(ui, &segment.name, &selection, &data[first..=last]);
+        ui.separator();
+        let id = ui.make_persistent_id("hex_stride");
         let resized = ui.data_mut(|d| {
-            let previous = d.get_temp::<usize>(stride_id);
-            d.insert_temp(stride_id, bytes_per_row);
-            previous.is_some_and(|n| n != bytes_per_row)
+            let previous = d.get_temp::<usize>(id);
+            d.insert_temp(id, grid.stride);
+            previous.is_some_and(|n| n != grid.stride)
         });
+
+        let mut interaction = Interaction {
+            drag: self.hex_view.drag,
+            ..Default::default()
+        };
         let mut patch_request = None;
         let mut invalid = false;
-        let mut select_request = None;
-
-        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
+        let mut close_editor = false;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("hex_rows")
+            .auto_shrink([false, false]);
+        let step = grid.height + ui.spacing().item_spacing.y;
+        let row = offset / grid.stride;
         if std::mem::take(&mut self.scroll_to_evidence) || resized {
-            let row = cursor.saturating_sub(start_addr) / bytes_per_row as u64;
-            scroll = scroll
-                .vertical_scroll_offset(row as f32 * (row_height + ui.spacing().item_spacing.y));
+            scroll = scroll.vertical_scroll_offset(row as f32 * step);
         }
-        let evidence = self.hex_evidence.as_ref().filter(|r| r.start == cursor);
-        scroll.show_rows(ui, row_height, total_rows, |ui, range| {
-            for row in range {
-                let offset = row * bytes_per_row;
-                let addr = start_addr + offset as u64;
-                let row_data =
-                    &segment.data[offset..(offset + bytes_per_row).min(segment.data.len())];
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.spacing_mut().button_padding.x = 2.0;
-                    ui.set_height(row_height);
-                    ui.monospace(
-                        egui::RichText::new(format!("{addr:0digits$X}  "))
-                            .color(self.syntax.address),
-                    );
-
-                    for (i, &byte) in row_data.iter().enumerate() {
-                        let byte_addr = addr + i as u64;
-                        let is_selected = self.hex_selected_addr == Some(byte_addr);
-                        let overlay = overlay_ranges
-                            .iter()
-                            .find(|r| byte_addr >= r.start && byte_addr < r.end);
-
-                        if is_selected {
-                            let buf = &mut self.hex_edit_buffer;
-                            let mut field = egui::TextEdit::singleline(buf)
-                                .id_salt(byte_addr)
-                                .desired_width(cell - 4.0)
-                                .margin(egui::Margin::symmetric(2, 1))
-                                .font(font.clone())
-                                .show(ui);
-                            if std::mem::take(&mut self.hex_edit_focus) {
-                                field.response.request_focus();
-                                field.state.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::select_all(&field.galley),
-                                ));
-                                field.state.store(ui.ctx(), field.response.id);
-                            } else if field.response.lost_focus() {
-                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    if buf.len() <= 2
-                                        && buf.bytes().all(|b| b.is_ascii_hexdigit())
-                                        && let Ok(val) = u8::from_str_radix(buf, 16)
-                                    {
-                                        if val != byte {
-                                            patch_request = Some((byte_addr, val));
-                                        }
-                                    } else {
-                                        invalid = true;
+        let inspector = ui.available_height() > 175.0;
+        let lines = if ui.available_width() < 350.0 {
+            4
+        } else if ui.available_width() < 650.0 {
+            2
+        } else {
+            1
+        };
+        let footer = if inspector {
+            42.0 + lines as f32 * step
+        } else {
+            0.0
+        };
+        let height = (ui.available_height() - footer).max(grid.height);
+        egui::ScrollArea::horizontal()
+            .id_salt("hex_columns")
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, |ui| {
+                ui.set_height(height);
+                grid.header(ui, offset, &self.syntax);
+                scroll.show_rows(ui, grid.height, len.div_ceil(grid.stride), |ui, range| {
+                    if reveal {
+                        let top = ui.max_rect().top() + (row as f32 - range.start as f32) * step;
+                        ui.scroll_to_rect(
+                            egui::Rect::from_min_size(
+                                egui::pos2(ui.max_rect().left(), top),
+                                egui::vec2(1.0, grid.height),
+                            ),
+                            None,
+                        );
+                    }
+                    let first = start + (range.start * grid.stride) as u64;
+                    let end = start + (range.end * grid.stride).min(len) as u64;
+                    let overlays = overlay_field_ranges(project, first..end);
+                    for n in range {
+                        let at = n * grid.stride;
+                        grid.row(
+                            ui,
+                            Row {
+                                address: start + at as u64,
+                                data: &data[at..(at + grid.stride).min(len)],
+                                cursor,
+                                selection: &selection,
+                                editing: self.hex_selected_addr,
+                                overlays: &overlays,
+                                syntax: &self.syntax,
+                            },
+                            &mut interaction,
+                        );
+                    }
+                    if let Some(rect) = interaction.editor
+                        && let Some(addr) = self.hex_selected_addr
+                    {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        let buf = &mut self.hex_edit_buffer;
+                        let mut field = egui::TextEdit::singleline(buf)
+                            .id(ui.make_persistent_id(("byte", addr)))
+                            .desired_width(rect.width() - 4.0)
+                            .margin(egui::Margin::symmetric(2, 1))
+                            .font(grid.font.clone())
+                            .show(&mut child);
+                        if std::mem::take(&mut self.hex_edit_focus) {
+                            field.response.request_focus();
+                            field.state.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::select_all(&field.galley),
+                            ));
+                            field.state.store(ui.ctx(), field.response.id);
+                        } else if field.response.lost_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                if buf.len() <= 2
+                                    && buf.bytes().all(|b| b.is_ascii_hexdigit())
+                                    && let Ok(val) = u8::from_str_radix(buf, 16)
+                                {
+                                    if val != data[(addr - start) as usize] {
+                                        patch_request = Some((addr, val));
                                     }
+                                } else {
+                                    invalid = true;
                                 }
-                                select_request = Some(None);
                             }
-                        } else {
-                            let text = format!("{:02X}", byte);
-                            let color = if byte == 0 {
-                                self.syntax.bytes
-                            } else {
-                                self.syntax.text
-                            };
-                            let mut rich = egui::RichText::new(&text).monospace().color(color);
-                            if evidence.is_some_and(|r| r.contains(&byte_addr))
-                                || byte_addr == cursor
-                            {
-                                rich = rich.background_color(ui.visuals().selection.bg_fill);
-                            }
-                            let mut button = egui::Button::selectable(false, rich)
-                                .min_size(egui::vec2(cell, row_height));
-                            if let Some(ov) = overlay {
-                                button = button.fill(ov.tint).frame_when_inactive(true);
-                            }
-                            let response = ui.add(button);
-                            if response.clicked() {
-                                select_request = Some(Some((byte_addr, text)));
-                            }
-                            if let Some(ov) = overlay {
-                                response.on_hover_text(format!(
-                                    "{}::{}  (0x{:X}..0x{:X})",
-                                    ov.label, ov.field_name, ov.start, ov.end
-                                ));
-                            }
-                        }
-
-                        if i == 7 && bytes_per_row > 8 {
-                            ui.add_space(6.0);
+                            close_editor = true;
                         }
                     }
-
-                    if row_data.len() < bytes_per_row {
-                        let missing = (bytes_per_row - row_data.len()) as f32;
-                        ui.add_space(missing * (cell + 2.0));
-                        if bytes_per_row > 8 && row_data.len() < 8 {
-                            ui.add_space(6.0);
-                        }
-                    }
-
-                    ui.add_space(8.0);
-
-                    let ascii: String = row_data
-                        .iter()
-                        .map(|&b| {
-                            if (0x20..=0x7E).contains(&b) {
-                                b as char
-                            } else {
-                                '.'
-                            }
-                        })
-                        .collect();
-                    ui.monospace(egui::RichText::new(ascii).color(self.syntax.ascii_text));
                 });
-            }
-        });
-
-        if let Some(req) = select_request {
-            if let Some((addr, buf)) = req {
-                self.jump_to(addr);
-                self.scroll_to_evidence = false;
+            });
+        if inspector {
+            let order = self.hex_view.order.get_or_insert(project.endianness);
+            inspector_bar(ui, &data[first..], order, &self.syntax, lines);
+        }
+        if close_editor || interaction.editor.is_none() {
+            self.hex_selected_addr = None;
+        }
+        if let Some((addr, hex)) = interaction.click {
+            let extend = ui.input(|i| i.modifiers.shift);
+            let anchor = self.hex_view.anchor.unwrap_or(cursor);
+            let byte = data[(addr - start) as usize];
+            self.jump_to(addr);
+            self.scroll_to_evidence = false;
+            if extend {
+                self.hex_view.anchor = Some(anchor);
+            } else if hex {
                 self.hex_selected_addr = Some(addr);
-                self.hex_edit_buffer = buf;
+                self.hex_edit_buffer = format!("{byte:02X}");
                 self.hex_edit_focus = true;
+            }
+        } else if let Some((origin, end)) = interaction.drag {
+            if ui.input(|i| i.pointer.primary_down()) {
+                self.hex_view.drag = interaction.drag;
+                ui.ctx().request_repaint();
             } else {
-                self.hex_selected_addr = None;
+                self.jump_to(end);
+                self.scroll_to_evidence = false;
+                self.hex_view.anchor = Some(origin);
             }
         }
 
@@ -288,5 +366,94 @@ impl SleuthreApp {
         });
         ui.separator();
         jump
+    }
+}
+
+fn selection_bar(ui: &mut egui::Ui, name: &str, range: &RangeInclusive<u64>, bytes: &[u8]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(crate::layout::truncate_str(name, 28).replace(['\n', '\r'], " "));
+        let start = range.start();
+        if bytes.len() == 1 {
+            ui.monospace(format!("{start:08X}"));
+            ui.weak("1 byte");
+        } else {
+            ui.monospace(format!("{start:08X} – {:08X}", range.end()));
+            ui.weak(format!("{} bytes", bytes.len()));
+        }
+        ui.add_enabled_ui(bytes.len() <= 1024 * 1024, |ui| {
+            if ui
+                .button("Copy hex")
+                .on_hover_text("Copy selected bytes as hex pairs")
+                .clicked()
+            {
+                use std::fmt::Write;
+                let mut out = String::new();
+                for b in bytes {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    write!(out, "{b:02X}").unwrap();
+                }
+                ui.ctx().copy_text(out);
+            }
+            if ui
+                .button("Copy text")
+                .on_hover_text("Copy as UTF-8, replacing invalid sequences")
+                .clicked()
+            {
+                ui.ctx()
+                    .copy_text(String::from_utf8_lossy(bytes).into_owned());
+            }
+        })
+        .response
+        .on_disabled_hover_text("Select up to 1 MiB to copy.");
+        if ui.available_size_before_wrap().x > 212.0 {
+            ui.weak("Drag or Shift+click to select");
+        }
+    });
+}
+
+fn inspector_bar(
+    ui: &mut egui::Ui,
+    bytes: &[u8],
+    order: &mut Endianness,
+    syntax: &crate::theme::SyntaxColors,
+    lines: usize,
+) {
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Interpret as").on_hover_text(
+            "Values start at the lowest selected address and stop at the segment boundary.",
+        );
+        ui.selectable_value(order, Endianness::Little, "Little endian");
+        ui.selectable_value(order, Endianness::Big, "Big endian");
+    });
+    let fields = [
+        ("u8", bytes.first().map(u8::to_string)),
+        ("i8", bytes.first().map(|&b| (b as i8).to_string())),
+        ("u16", bytes.get(..2).map(|v| order.read_u16(v).to_string())),
+        ("u32", bytes.get(..4).map(|v| order.read_u32(v).to_string())),
+        ("u64", bytes.get(..8).map(|v| order.read_u64(v).to_string())),
+        (
+            "f32",
+            bytes
+                .get(..4)
+                .map(|v| format!("{:.5e}", f32::from_bits(order.read_u32(v)))),
+        ),
+    ];
+    let breaks: &[usize] = match lines {
+        4 => &[0, 3, 4, 5, 6],
+        2 => &[0, 4, 6],
+        _ => &[0, 6],
+    };
+    for row in breaks.windows(2) {
+        ui.horizontal(|ui| {
+            for (name, value) in &fields[row[0]..row[1]] {
+                ui.weak(*name);
+                ui.monospace(
+                    egui::RichText::new(value.as_deref().unwrap_or("—")).color(syntax.number),
+                );
+            }
+        });
     }
 }

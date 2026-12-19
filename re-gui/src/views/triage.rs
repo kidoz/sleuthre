@@ -255,17 +255,25 @@ mod tests {
             ]);
         }
         let hex = draw(vec![]);
+        // A selected byte now paints a full cell behind each of the hex and ASCII glyphs.
+        let fill = crate::views::hex::selection_fill(&app.syntax);
+        let cells: Vec<_> = hex
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                _ => None,
+            })
+            .collect();
         let highlighted: Vec<_> = hex
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Text(t)
                     if t.galley.text().len() == 2
-                        && t.galley
-                            .job
-                            .sections
+                        && cells
                             .iter()
-                            .any(|s| s.format.background != egui::Color32::TRANSPARENT) =>
+                            .any(|cell| cell.contains(t.visual_bounding_rect().center())) =>
                 {
                     Some(t.galley.text())
                 }
@@ -277,6 +285,7 @@ mod tests {
             .map(|b| format!("{b:02X}"))
             .collect();
         assert_eq!(highlighted, expected);
+        assert_eq!(cells.len(), expected.len() * 2);
         assert_eq!(app.active_tab, Tab::HexView);
         assert_eq!(app.current_address, 0x140002000);
         assert!(app.hex_selected_addr.is_none());

@@ -15,7 +15,7 @@ mod graph;
 mod graph_layout;
 pub(crate) mod graph_navigation;
 pub(crate) mod graph_utils;
-mod hex;
+pub(crate) mod hex;
 pub(crate) mod image_preview;
 mod imports;
 pub(crate) mod inference_evidence;

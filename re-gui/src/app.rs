@@ -120,6 +120,8 @@ pub(crate) struct SleuthreApp {
     pub(crate) hex_evidence: Option<std::ops::Range<u64>>,
     pub(crate) scroll_to_evidence: bool,
 
+    pub(crate) hex_view: crate::views::hex::State,
+
     // Hex view editing
     pub(crate) hex_selected_addr: Option<u64>,
     pub(crate) hex_edit_buffer: String,
@@ -653,6 +655,7 @@ impl Default for SleuthreApp {
             hex_evidence: None,
             scroll_to_evidence: false,
             hex_selected_addr: None,
+            hex_view: Default::default(),
             hex_edit_buffer: String::new(),
             hex_edit_focus: false,
             toasts: Vec::new(),
@@ -1003,6 +1006,7 @@ impl SleuthreApp {
                     self.string_browser = Default::default();
                     self.import_browser = Default::default();
                     self.export_browser = Default::default();
+                    self.hex_view = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
@@ -1176,6 +1180,7 @@ impl SleuthreApp {
         self.string_browser = Default::default();
         self.import_browser = Default::default();
         self.export_browser = Default::default();
+        self.hex_view = Default::default();
         self.search_results.clear();
         self.search_performed = false;
         self.reset_navigation_views();
@@ -1213,6 +1218,7 @@ impl SleuthreApp {
         self.revealed_graph = None;
         self.revealed_pseudocode = None;
         self.hex_selected_addr = None;
+        self.hex_view.clear_selection();
         self.hex_evidence = None;
         self.scroll_to_evidence = true;
     }
@@ -1235,6 +1241,7 @@ impl SleuthreApp {
         self.revealed_graph = None;
         self.reveal_disassembly = false;
         self.revealed_pseudocode = None;
+        self.hex_view.clear_selection();
         self.hex_evidence = None;
         self.hex_selected_addr = None;
         self.scroll_to_evidence = true;
@@ -1931,6 +1938,153 @@ mod tests {
     }
 
     #[test]
+    fn hex_ascii_click_and_reverse_drag_select_without_editing() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        app.workspace.inspector = false;
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x14000304a);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1280.0, vec![]);
+        let point = |line: &str, i| {
+            let text = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(line) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let x = text
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(i))
+                .left();
+            text.pos + egui::vec2(x + 3.0, 6.0)
+        };
+        let start = point(".Output", 10);
+        let end = point("DebugStringA", 11);
+        click_at(&mut app, &ctx, 1280.0, end);
+        assert_eq!(app.cursor(), 0x14000305b);
+        assert!(app.hex_selected_addr.is_none());
+        drag_pointer(&mut app, &ctx, end, start);
+        let selected = draw(&mut app, &ctx, 1280.0, vec![]);
+        assert!(graph_text(&selected, "18 bytes").is_some());
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert!(!app.has_edits());
+        assert!(app.hex_selected_addr.is_none());
+        app.jump_to(0x140003060);
+        let next = draw(&mut app, &ctx, 1280.0, vec![]);
+        assert!(graph_text(&next, "1 byte").is_some());
+    }
+
+    #[test]
+    fn hex_search_selects_matches_and_preserves_history_on_misses() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x140003000);
+        draw(&mut app, &ctx, 1100.0, vec![]);
+        let frame = draw(&mut app, &ctx, 1100.0, vec![]);
+        let search = graph_text(&frame, "Find bytes").unwrap();
+        click_at(&mut app, &ctx, 1100.0, search + egui::vec2(12.0, 6.0));
+        draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![egui::Event::Text("4F ?? 74 70".into())],
+        );
+        let found = draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert!(graph_text(&found, "4 bytes").is_some());
+        assert!(app.hex_selected_addr.is_none());
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        let wrapped = draw(&mut app, &ctx, 1100.0, vec![]);
+        assert!(graph_text(&wrapped, "Wrapped").is_some());
+        draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![egui::Event::Text(" FF FF".into())],
+        );
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        let missed = draw(&mut app, &ctx, 1100.0, vec![]);
+        assert!(graph_text(&missed, "No match in segment").is_some());
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x140003000)
+        );
+    }
+
+    #[test]
+    fn hex_inspector_respects_byte_order_and_segment_end() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x14000304a);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let little = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&little, "30031").is_some());
+        click(&mut app, &ctx, "Big endian");
+        let big = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&big, "20341").is_some());
+        let segment = app
+            .project
+            .as_ref()
+            .unwrap()
+            .memory_map
+            .segment_at(app.cursor())
+            .unwrap();
+        app.jump_to(segment.start + segment.data.len() as u64 - 1);
+        let tail = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&tail, "—").is_some());
+        assert!(!app.has_edits());
+    }
+
+    #[test]
+    fn hex_keyboard_extends_selection_and_copies_only_selected_bytes() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::HexView);
+        app.jump_to(0x14000304a);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let mut event = press(egui::Key::ArrowRight);
+        if let egui::Event::Key { modifiers, .. } = &mut event {
+            *modifiers = egui::Modifiers::SHIFT;
+        }
+        let selected = draw(&mut app, &ctx, 800.0, vec![event]);
+        assert_eq!(app.cursor(), 0x14000304b);
+        assert!(graph_text(&selected, "2 bytes").is_some());
+        for (label, expected) in [("Copy hex", "4F 75"), ("Copy text", "Ou")] {
+            let frame = draw(&mut app, &ctx, 800.0, vec![]);
+            let pos = graph_text(&frame, label).unwrap() + egui::vec2(8.0, 6.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(
+                &mut app,
+                &ctx,
+                800.0,
+                vec![egui::Event::PointerMoved(pos), button(true)],
+            );
+            let copied = draw(&mut app, &ctx, 800.0, vec![button(false)]);
+            assert!(
+                copied.platform_output.commands.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == expected)
+                )
+            );
+        }
+        let moved = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowLeft)]);
+        assert!(graph_text(&moved, "1 byte").is_some());
+        assert_eq!(app.cursor(), 0x14000304a);
+        assert!(!app.has_edits());
+    }
+
+    #[test]
     fn hex_rows_keep_ascii_and_selection_visible_when_resizing() {
         let mut app = fixture();
         let ctx = egui::Context::default();
@@ -2601,7 +2755,12 @@ mod tests {
         })
     }
 
-    fn drag_graph(app: &mut SleuthreApp, ctx: &egui::Context, start: egui::Pos2, end: egui::Pos2) {
+    fn drag_pointer(
+        app: &mut SleuthreApp,
+        ctx: &egui::Context,
+        start: egui::Pos2,
+        end: egui::Pos2,
+    ) {
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             pressed,
@@ -2717,7 +2876,7 @@ mod tests {
         let start = row(&frame);
         let delta = egui::vec2(65.0, 43.0);
         let blank = start - egui::vec2(60.0, 0.0);
-        drag_graph(&mut app, &ctx, blank, blank + delta);
+        drag_pointer(&mut app, &ctx, blank, blank + delta);
         let moved = row(&draw(&mut app, &ctx, 1280.0, vec![]));
         assert!(
             moved.distance(start + delta) < 1.0,
@@ -2755,7 +2914,7 @@ mod tests {
         click_at(&mut app, &ctx, 1280.0, map.center() - egui::vec2(0.0, 22.0));
         let centered = row(&draw(&mut app, &ctx, 1280.0, vec![]));
         assert!(centered.y > row(&frame).y + 60.0);
-        drag_graph(
+        drag_pointer(
             &mut app,
             &ctx,
             map.center(),
