@@ -69,7 +69,8 @@ pub(crate) struct SleuthreApp {
 
     pub(crate) structure_filter: String,
     pub(crate) call_graph_filter: String,
-    pub(crate) xref_filter: String,
+    pub(crate) xref_browser: crate::views::xrefs::Browser,
+    pub(crate) xref_popup: crate::views::xrefs::Browser,
 
     // Graph view state
     pub(crate) graph_view: crate::views::graph_navigation::GraphView,
@@ -608,7 +609,8 @@ impl Default for SleuthreApp {
             search_mode: SearchMode::String,
             structure_filter: String::new(),
             call_graph_filter: String::new(),
-            xref_filter: String::new(),
+            xref_browser: Default::default(),
+            xref_popup: Default::default(),
             graph_view: Default::default(),
             call_graph_view: Default::default(),
             graph_options: GraphOptions {
@@ -997,6 +999,7 @@ impl SleuthreApp {
                 ReanalysisProgress::Done { project, findings } => {
                     let mut project = *project;
                     project.mark_edited();
+                    self.reset_xrefs();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
                     self.project = Some(project);
                     self.disasm = self
@@ -1166,7 +1169,7 @@ impl SleuthreApp {
         self.rename_address = None;
         self.comment_address = None;
         self.bookmark_address = None;
-        self.xref_address = None;
+        self.reset_xrefs();
         self.search_results.clear();
         self.search_performed = false;
         self.reset_navigation_views();
@@ -2006,6 +2009,127 @@ mod tests {
         project.redo().unwrap();
         assert_eq!(project.comments[&addr], "note λ");
         assert_eq!(app.cursor(), addr);
+    }
+
+    #[test]
+    fn xref_keyboard_scrolls_to_an_offscreen_row_and_ignores_unmapped_destinations() {
+        use re_core::analysis::xrefs::{Xref, XrefType};
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x140001000;
+        let project = app.project.as_mut().unwrap();
+        for to_address in (origin + 1..=origin + 24).chain([u64::MAX]) {
+            project.xrefs.add_xref(Xref {
+                from_address: origin,
+                to_address,
+                xref_type: XrefType::Jump,
+            });
+        }
+        app.xref_address = Some(origin);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let first = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&first, "FFFFFFFFFFFFFFFF  Jump").is_none());
+        for _ in 0..24 {
+            draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        }
+        let mut visible = false;
+        for _ in 0..35 {
+            let frame = draw(&mut app, &ctx, 800.0, vec![]);
+            visible = frame.shapes.iter().any(|s| {
+                matches!(&s.shape,egui::Shape::Text(t)
+                if t.galley.text().starts_with("FFFFFFFFFFFFFFFF  Jump")
+                    && s.clip_rect.contains(t.visual_bounding_rect().center()))
+            });
+            if visible {
+                break;
+            }
+        }
+        assert!(visible);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.xref_address, Some(origin));
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowUp)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), origin + 24);
+    }
+
+    #[test]
+    fn xref_keyboard_previews_without_jumping_then_opens_code_and_keeps_origin() {
+        use re_core::analysis::xrefs::{Xref, XrefType};
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x14000100b;
+        app.focused_address = Some(origin);
+        for from_address in [0x140001011, 0x140001004] {
+            app.project.as_mut().unwrap().xrefs.add_xref(Xref {
+                from_address,
+                to_address: 0x140001000,
+                xref_type: XrefType::Jump,
+            });
+        }
+        app.focus_or_open_tab(Tab::Xrefs);
+        click(&mut app, &ctx, "Incoming (2)");
+        let frame = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        assert!(graph_text(&frame, "lea ").is_some());
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), 0x140001011);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn xref_address_scope_and_filter_open_data_in_hex() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x140001004;
+        app.focused_address = Some(origin);
+        app.focus_or_open_tab(Tab::Xrefs);
+        click(&mut app, &ctx, "Address");
+        click(&mut app, &ctx, "Filter by address, name or type…");
+        let frame = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("String".into())],
+        );
+        assert!(graph_text(&frame, "Outgoing (1)").is_some());
+        assert!(graph_text(&frame, "140002000  String").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x140002000);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn xref_popup_escape_clears_search_then_closes_without_moving() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x140001004;
+        app.focused_address = Some(origin);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![press(egui::Key::X), egui::Event::Text("x".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Outgoing (2)").is_some());
+        let frame = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("missing_ref".into())],
+        );
+        assert!(graph_text(&frame, "No matching references").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.xref_address, Some(origin));
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Outgoing (2)").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.xref_address.is_none());
+        assert_eq!(app.cursor(), origin);
     }
 
     #[test]

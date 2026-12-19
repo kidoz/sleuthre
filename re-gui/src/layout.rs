@@ -54,7 +54,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
         // These views manage their own scroll offsets to reveal the selection.
         [!matches!(
             tab,
-            Tab::Disassembly | Tab::Decompiler | Tab::Graph | Tab::CallGraph
+            Tab::Disassembly | Tab::Decompiler | Tab::Graph | Tab::CallGraph | Tab::Xrefs
         ); 2]
     }
 

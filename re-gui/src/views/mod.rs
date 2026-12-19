@@ -27,7 +27,7 @@ mod strings;
 mod structures;
 mod tabular;
 pub(crate) mod triage;
-mod xrefs;
+pub(crate) mod xrefs;
 
 /// Virtual rows must match the painted monospace buttons, including vertical padding.
 fn code_row_height(ui: &egui::Ui) -> f32 {
