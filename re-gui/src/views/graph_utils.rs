@@ -10,7 +10,9 @@ pub enum GraphLine {
         address: u64,
         mnemonic: String,
         operands: String,
-        colors: (egui::Color32, egui::Color32),
+        arch: re_core::arch::Architecture,
+        mnemonic_color: egui::Color32,
+        linked: bool,
     },
 }
 
@@ -48,7 +50,9 @@ impl GraphLine {
                 address,
                 mnemonic,
                 operands,
-                colors,
+                arch,
+                mnemonic_color,
+                linked,
             } => {
                 append(
                     &format!("{address:08X}  "),
@@ -58,8 +62,8 @@ impl GraphLine {
                         syntax.address
                     },
                 );
-                append(&format!("{mnemonic:<7} "), colors.0);
-                append(operands, colors.1);
+                append(&format!("{mnemonic:<7} "), *mnemonic_color);
+                super::operands::append(operands, *arch, syntax, *linked, append);
             }
         }
         job

@@ -205,8 +205,7 @@ impl SleuthreApp {
                     row.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
                 };
                 let target = super::preview::target(project, addr);
-                let (mnemonic_color, op_color) =
-                    self.syntax.instruction_colors(insn, target.is_some());
+                let mnemonic_color = self.syntax.mnemonic_color(insn);
                 let name = target
                     .and_then(|to| super::preview::name(project, &self.imports_by_address, to));
                 append(
@@ -230,7 +229,13 @@ impl SleuthreApp {
                     }
                 }
                 append(&format!("{:<7} ", insn.mnemonic), mnemonic_color);
-                append(&insn.op_str, op_color);
+                super::operands::append(
+                    &insn.op_str,
+                    project.arch,
+                    &self.syntax,
+                    target.is_some(),
+                    &mut append,
+                );
                 if let Some(to) = target {
                     if let Some(name) = name {
                         append(

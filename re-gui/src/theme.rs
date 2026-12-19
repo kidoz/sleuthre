@@ -53,11 +53,7 @@ pub(crate) struct SyntaxColors {
 }
 
 impl SyntaxColors {
-    pub(crate) fn instruction_colors(
-        &self,
-        insn: &re_core::disasm::Instruction,
-        linked: bool,
-    ) -> (egui::Color32, egui::Color32) {
+    pub(crate) fn mnemonic_color(&self, insn: &re_core::disasm::Instruction) -> egui::Color32 {
         let is_simd = insn
             .groups
             .iter()
@@ -67,24 +63,13 @@ impl SyntaxColors {
             || mn.eq_ignore_ascii_case("call")
             || mn.eq_ignore_ascii_case("ret");
 
-        let mnemonic_color = if is_simd {
+        if is_simd {
             self.simd
         } else if is_branch {
             self.keyword
         } else {
             self.mnemonic
-        };
-
-        let op_color = if linked {
-            self.link
-        } else if insn.op_str.starts_with("0x")
-            || insn.op_str.starts_with(|c: char| c.is_ascii_digit())
-        {
-            self.number
-        } else {
-            self.text
-        };
-        (mnemonic_color, op_color)
+        }
     }
 
     pub(crate) fn for_theme(mode: ThemeMode) -> Self {

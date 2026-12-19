@@ -71,7 +71,9 @@ impl SleuthreApp {
                     let linked = super::preview::target(project, address).is_some();
                     lines.push(GraphLine::Instruction {
                         address,
-                        colors: self.syntax.instruction_colors(&insn, linked),
+                        arch: project.arch,
+                        mnemonic_color: self.syntax.mnemonic_color(&insn),
+                        linked,
                         mnemonic: insn.mnemonic,
                         operands: insn.op_str,
                     });
