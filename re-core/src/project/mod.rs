@@ -978,22 +978,19 @@ impl Project {
         self.nav_position = self.nav_history.len();
     }
 
+    /// Revisit an existing entry by its zero-based index, preserving forward history.
+    pub fn navigate_to_visit(&mut self, index: usize) -> Option<u64> {
+        let address = *self.nav_history.get(index)?;
+        self.nav_position = index + 1;
+        Some(address)
+    }
+
     pub fn navigate_back(&mut self) -> Option<u64> {
-        if self.nav_position > 1 {
-            self.nav_position -= 1;
-            Some(self.nav_history[self.nav_position - 1])
-        } else {
-            None
-        }
+        self.navigate_to_visit(self.nav_position.checked_sub(2)?)
     }
 
     pub fn navigate_forward(&mut self) -> Option<u64> {
-        if self.nav_position < self.nav_history.len() {
-            self.nav_position += 1;
-            Some(self.nav_history[self.nav_position - 1])
-        } else {
-            None
-        }
+        self.navigate_to_visit(self.nav_position)
     }
 
     /// Autosave only to the database owned by this session. For a newly
@@ -1657,6 +1654,24 @@ mod tests {
             stack_frame_size: 0,
         });
         p
+    }
+
+    #[test]
+    fn revisiting_history_preserves_repeated_addresses_and_forward_entries() {
+        let mut p = test_project();
+        for address in [0x1000, 0x1010, 0x1000, 0x1020] {
+            p.navigate_to(address);
+        }
+        assert_eq!(p.navigate_to_visit(0), Some(0x1000));
+        assert_eq!(p.navigate_back(), None);
+        assert_eq!(p.navigate_forward(), Some(0x1010));
+        assert_eq!(p.navigate_to_visit(2), Some(0x1000));
+        assert_eq!(p.navigate_to_visit(usize::MAX), None);
+        assert_eq!(p.navigate_forward(), Some(0x1020));
+        assert_eq!(p.navigate_forward(), None);
+        assert_eq!(p.navigate_back(), Some(0x1000));
+        p.navigate_to(0x1030);
+        assert_eq!(p.nav_history, [0x1000, 0x1010, 0x1000, 0x1030]);
     }
 
     #[test]
