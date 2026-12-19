@@ -16,6 +16,7 @@ mod hex;
 pub(crate) mod image_preview;
 mod imports;
 pub(crate) mod inference_evidence;
+pub(crate) mod preview;
 mod signatures;
 mod source_compare;
 mod strings;

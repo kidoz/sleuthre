@@ -1,6 +1,8 @@
 use eframe::egui;
 use egui_dock::TabViewer;
 
+use crate::views::preview;
+
 use crate::app::{
     CommandAction, CommandBarResult, CommandBarResultKind, FunctionSortColumn, FunctionTypeFilter,
     NavBandLayer, SleuthreApp, Tab,
@@ -46,7 +48,6 @@ impl TabViewer for SleuthreTabViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        self.app.active_tab = *tab;
         match tab {
             Tab::Disassembly => self.app.show_disassembly(ui),
             Tab::Graph => self.app.show_graph(ui),
@@ -180,14 +181,61 @@ impl eframe::App for SleuthreApp {
             } else if ctx.input_mut(|i| i.consume_shortcut(&BOOKMARK_SHORTCUT)) {
                 self.open_bookmark();
             }
-            let editing_text = ctx.text_edit_focused();
+            let editing_text = ctx.text_edit_focused()
+                || self.command_bar_active
+                || egui::Popup::is_any_open(&ctx);
+            if !editing_text
+                && self.project.is_some()
+                && ctx.input_mut(|i| {
+                    if !i.modifiers.is_none() || !i.consume_key(egui::Modifiers::NONE, egui::Key::G)
+                    {
+                        return false;
+                    }
+                    // The key press and its text event arrive in the same frame.
+                    i.events.retain(
+                        |e| !matches!(e, egui::Event::Text(t) if t.eq_ignore_ascii_case("g")),
+                    );
+                    true
+                })
+            {
+                self.open_command_bar(&ctx, "");
+            }
+            if !editing_text
+                && self.active_tab == Tab::Disassembly
+                && self.disasm.is_some()
+                && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
+                && ctx.memory(|m| m.focused().is_none())
+                && let Some(target) = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| preview::target(p, self.cursor()))
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                self.jump_to(target);
+            }
             ctx.input(|i| {
                 if !editing_text && self.project.is_some() && i.key_pressed(egui::Key::F5) {
                     self.trigger_decompile = true;
                 }
                 if !editing_text && i.modifiers.is_none() {
-                    if self.project.is_some() && i.key_pressed(egui::Key::Space) {
-                        self.focus_or_open_tab(Tab::Graph);
+                    if self.project.is_some()
+                        && i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: egui::Key::Space,
+                                    pressed: true,
+                                    repeat: false,
+                                    ..
+                                }
+                            )
+                        })
+                    {
+                        if self.active_tab == Tab::Graph {
+                            self.focus_or_open_tab(Tab::Disassembly);
+                        } else if self.code_target().is_some() && self.disasm.is_some() {
+                            self.focus_or_open_tab(Tab::Graph);
+                        }
                     }
                     if let Some(address) = self.selected_address() {
                         if i.key_pressed(egui::Key::N) {
@@ -267,7 +315,6 @@ impl eframe::App for SleuthreApp {
         }
         // Windows / areas / overlays render on the context, independent of the
         // panel layout.
-        self.show_command_bar_dropdown(&ctx);
         self.show_shortcuts(&ctx);
         if self.workspace.pending.is_none() {
             self.show_modals(&ctx);
@@ -602,17 +649,21 @@ impl SleuthreApp {
     }
 
     fn show_command_bar(&mut self, ui: &mut egui::Ui) {
-        let placeholder = format!(
-            "Go to address, symbol or command…   {}",
-            ui.ctx().format_shortcut(&GOTO_SHORTCUT)
-        );
         let width = (ui.available_width()
             - if self.project.is_some() && ui.available_width() > 230.0 {
                 90.0
             } else {
                 10.0
             })
-        .clamp(90.0, 480.0);
+        .clamp(90.0, 660.0);
+        let placeholder = if width >= 320.0 {
+            format!(
+                "Go to address, symbol or command…   {}",
+                ui.ctx().format_shortcut(&GOTO_SHORTCUT)
+            )
+        } else {
+            "Go to…".to_owned()
+        };
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.command_bar_input)
                 .id(egui::Id::unique("command_bar"))
@@ -620,85 +671,55 @@ impl SleuthreApp {
                 .desired_width(width),
         );
 
-        self.command_anchor = response.rect.left_bottom();
         if response.gained_focus() {
             self.command_bar_active = true;
         }
-
-        // Handle keyboard navigation in the dropdown
-        if self.command_bar_active && !self.command_bar_results.is_empty() {
-            let mut navigate = false;
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowDown) {
-                    self.command_bar_selected = (self.command_bar_selected + 1)
-                        .min(self.command_bar_results.len().saturating_sub(1));
-                }
-                if i.key_pressed(egui::Key::ArrowUp) {
-                    self.command_bar_selected = self.command_bar_selected.saturating_sub(1);
-                }
-                if i.key_pressed(egui::Key::Enter) {
-                    navigate = true;
-                }
-                if i.key_pressed(egui::Key::Escape) {
-                    self.command_bar_active = false;
-                    self.command_bar_input.clear();
-                    self.command_bar_results.clear();
-                }
-            });
-
-            if navigate
-                && let Some(result) = self.command_bar_results.get(self.command_bar_selected)
-            {
-                let result = result.clone();
-                self.command_bar_input.clear();
-                self.command_bar_results.clear();
-                self.command_bar_active = false;
-                self.execute_command_bar_result(result, ui.ctx());
-            }
-        } else if self.command_bar_active {
-            // Enter on empty results = try direct address
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::Escape) {
-                    self.command_bar_active = false;
-                    self.command_bar_input.clear();
-                }
-            });
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.navigate_command_bar();
-            }
-        }
-
-        // Update search results on input change
-        if response.changed() && !self.command_bar_input.is_empty() {
-            self.update_command_bar_results();
-        } else if self.command_bar_input.is_empty() {
-            self.command_bar_results.clear();
-        }
-
-        if response.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.command_bar_active = false;
-        }
-    }
-
-    fn navigate_command_bar(&mut self) {
-        let input = self.command_bar_input.trim().to_string();
-        self.command_bar_input.clear();
-        self.command_bar_active = false;
-        self.command_bar_results.clear();
-
-        if input.is_empty() {
+        if !self.command_bar_active {
             return;
         }
-
-        // Try as hex address
-        let addr_str = input.trim_start_matches("0x").trim_start_matches("0X");
-        if let Ok(addr) = u64::from_str_radix(addr_str, 16) {
-            self.jump_to(addr);
-        } else {
-            self.add_toast(
-                crate::app::ToastKind::Warning,
-                "No matching address, symbol or command.".into(),
-            );
+        if response.changed() {
+            self.update_command_bar_results();
+        }
+        let mut accept = false;
+        let mut close = false;
+        let mut scroll_to_selection = response.changed();
+        ui.input(|input| {
+            let previous = self.command_bar_selected;
+            if input.key_pressed(egui::Key::ArrowDown) {
+                self.command_bar_selected =
+                    (previous + 1).min(self.command_bar_results.len().saturating_sub(1));
+            } else if input.key_pressed(egui::Key::ArrowUp) {
+                self.command_bar_selected = previous.saturating_sub(1);
+            }
+            scroll_to_selection |= previous != self.command_bar_selected;
+            accept = input.key_pressed(egui::Key::Enter);
+            close = input.key_pressed(egui::Key::Escape);
+        });
+        if !close && !accept {
+            let popup = egui::Popup::from_response(&response)
+                .open(true)
+                .width(
+                    width
+                        .max(380.0)
+                        .min((ui.ctx().content_rect().width() - 24.0).max(1.0)),
+                )
+                .show(|ui| self.show_command_bar_dropdown(ui, scroll_to_selection));
+            if let Some(popup) = popup {
+                accept = popup.inner;
+                if popup.response.contains_pointer() && ui.input(|i| i.pointer.any_down()) {
+                    response.request_focus();
+                }
+            }
+            close = !ui.memory(|m| m.has_focus(response.id));
+        }
+        if accept || close {
+            response.surrender_focus();
+            self.command_bar_input.clear();
+            self.command_bar_active = false;
+            let results = std::mem::take(&mut self.command_bar_results);
+            if accept && let Some(result) = results.into_iter().nth(self.command_bar_selected) {
+                self.execute_command_bar_result(result, ui.ctx());
+            }
         }
     }
 
@@ -706,9 +727,36 @@ impl SleuthreApp {
         self.command_bar_results.clear();
         self.command_bar_selected = 0;
 
-        let query = self.command_bar_input.to_lowercase();
+        let query = self.command_bar_input.trim_start().to_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        if query.starts_with('>') {
+            self.push_command_actions(&query);
+            return;
+        }
+        if query.starts_with('@') || query.starts_with("view ") {
+            self.push_command_views(&query);
+            return;
+        }
+
+        // A hexadecimal address takes priority over fuzzy action and view matches.
+        let digits = query.trim().strip_prefix("0x").unwrap_or(query.trim());
+        if self.project.is_some()
+            && let Ok(address) = u64::from_str_radix(digits, 16)
+        {
+            self.command_bar_results.push(CommandBarResult {
+                label: format!("{address:08X}"),
+                address,
+                kind: CommandBarResultKind::Address,
+            });
+        }
         self.push_command_actions(&query);
         self.push_command_views(&query);
+        if self.command_bar_results.len() >= 20 {
+            self.command_bar_results.truncate(20);
+            return;
+        }
 
         let Some(ref project) = self.project else {
             self.command_bar_results.truncate(20);
@@ -748,16 +796,6 @@ impl SleuthreApp {
             return;
         }
 
-        // Try hex address first
-        let addr_str = query.trim_start_matches("0x").trim_start_matches("0X");
-        if let Ok(addr) = u64::from_str_radix(addr_str, 16) {
-            self.command_bar_results.push(CommandBarResult {
-                label: format!("Go to {:08X}", addr),
-                address: addr,
-                kind: CommandBarResultKind::Function,
-            });
-        }
-
         // Functions (fuzzy subsequence match)
         for func in project.functions.functions.values() {
             if fuzzy_match(&func.name, &query) {
@@ -776,7 +814,7 @@ impl SleuthreApp {
         for imp in &project.imports {
             if fuzzy_match(&imp.name, &query) {
                 self.command_bar_results.push(CommandBarResult {
-                    label: format!("{:08X} {} [import]", imp.address, imp.name),
+                    label: format!("{:08X} {}", imp.address, imp.name),
                     address: imp.address,
                     kind: CommandBarResultKind::Import,
                 });
@@ -790,7 +828,7 @@ impl SleuthreApp {
         for exp in &project.exports {
             if fuzzy_match(&exp.name, &query) {
                 self.command_bar_results.push(CommandBarResult {
-                    label: format!("{:08X} {} [export]", exp.address, exp.name),
+                    label: format!("{:08X} {}", exp.address, exp.name),
                     address: exp.address,
                     kind: CommandBarResultKind::Export,
                 });
@@ -815,53 +853,93 @@ impl SleuthreApp {
         }
     }
 
-    fn show_command_bar_dropdown(&mut self, ctx: &egui::Context) {
-        if !self.command_bar_active || self.command_bar_results.is_empty() {
-            return;
+    fn show_command_bar_dropdown(&mut self, ui: &mut egui::Ui, scroll_to_selection: bool) -> bool {
+        if self.command_bar_results.is_empty() {
+            if !self.command_bar_input.trim().is_empty() {
+                ui.strong("No matches found");
+            }
+            ui.label("Search by name or hexadecimal address");
+            ui.weak("> commands    @ views    #string:    #import:");
+            return false;
         }
 
-        egui::Area::new(egui::Id::unique("command_bar_dropdown"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(self.command_anchor)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(300.0);
-                    let mut selected_result = None;
-                    for (i, result) in self.command_bar_results.iter().enumerate() {
-                        let is_selected = i == self.command_bar_selected;
-                        let kind_color = match result.kind {
-                            CommandBarResultKind::Function => self.syntax.label,
-                            CommandBarResultKind::Import => self.syntax.keyword,
-                            CommandBarResultKind::Export => self.syntax.number,
-                            CommandBarResultKind::StringRef => self.syntax.string,
-                            CommandBarResultKind::View(_) => self.syntax.link,
-                            CommandBarResultKind::Action(_) => self.syntax.keyword,
-                        };
-                        let text = egui::RichText::new(&result.label)
-                            .monospace()
-                            .size(11.0)
-                            .color(kind_color);
-                        if ui.selectable_label(is_selected, text).clicked() {
-                            selected_result = Some(result.clone());
-                        }
+        let mut accept = false;
+        let height = ui.ctx().content_rect().height();
+        egui::ScrollArea::vertical()
+            .id_salt("jump_results")
+            .max_height((height - 260.0).clamp(56.0, 248.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, result) in self.command_bar_results.iter().enumerate() {
+                    let (kind, color) = match result.kind {
+                        CommandBarResultKind::Address => ("Address", self.syntax.link),
+                        CommandBarResultKind::Function => ("Function", self.syntax.label),
+                        CommandBarResultKind::Import => ("Import", self.syntax.keyword),
+                        CommandBarResultKind::Export => ("Export", self.syntax.number),
+                        CommandBarResultKind::StringRef => ("String", self.syntax.string),
+                        CommandBarResultKind::View(_) => ("View", self.syntax.link),
+                        CommandBarResultKind::Action(_) => ("Command", self.syntax.keyword),
+                    };
+                    let selected = i == self.command_bar_selected;
+                    let prefix = egui::RichText::new(format!("{kind:<9}"))
+                        .monospace()
+                        .size(12.0)
+                        .color(color);
+                    let row = ui.add(
+                        egui::Button::selectable(
+                            selected,
+                            (prefix, result.label.as_str(), egui::Atom::grow()),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 24.0))
+                        .truncate(),
+                    );
+                    if selected && scroll_to_selection {
+                        row.scroll_to_me(None);
                     }
-                    if let Some(result) = selected_result {
-                        self.command_bar_input.clear();
-                        self.command_bar_results.clear();
-                        self.command_bar_active = false;
-                        self.execute_command_bar_result(result, ctx);
+                    if row.clicked()
+                        || (row.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO))
+                    {
+                        self.command_bar_selected = i;
+                        accept = row.clicked();
                     }
-                });
+                }
             });
+        if height > 350.0
+            && let Some(project) = &self.project
+            && let Some(result) = self.command_bar_results.get(self.command_bar_selected)
+            && !matches!(
+                result.kind,
+                CommandBarResultKind::Action(_) | CommandBarResultKind::View(_)
+            )
+        {
+            ui.separator();
+            preview::show(
+                ui,
+                project,
+                self.disasm.as_ref(),
+                &self.syntax,
+                result.address,
+            );
+        }
+        accept
     }
 
     fn execute_command_bar_result(&mut self, result: CommandBarResult, ctx: &egui::Context) {
         match result.kind {
-            CommandBarResultKind::Function
+            CommandBarResultKind::Address
+            | CommandBarResultKind::Function
             | CommandBarResultKind::Import
             | CommandBarResultKind::Export
             | CommandBarResultKind::StringRef => {
                 self.jump_to(result.address);
+                if matches!(result.kind, CommandBarResultKind::StringRef) {
+                    self.focus_or_open_tab(Tab::HexView);
+                } else if !matches!(self.active_tab, Tab::Disassembly | Tab::HexView)
+                    && !(matches!(self.active_tab, Tab::Graph | Tab::Decompiler)
+                        && self.code_target().is_some())
+                {
+                    self.focus_or_open_tab(Tab::Disassembly);
+                }
             }
             CommandBarResultKind::View(tab) => {
                 self.focus_or_open_tab(tab);
@@ -919,7 +997,7 @@ impl SleuthreApp {
             }
             if fuzzy_match(label, action_query) {
                 self.command_bar_results.push(CommandBarResult {
-                    label: format!("> {}", label),
+                    label: label.to_owned(),
                     address: action as u64,
                     kind: CommandBarResultKind::Action(action),
                 });
@@ -963,7 +1041,7 @@ impl SleuthreApp {
             let label = tab.to_string();
             if fuzzy_match(&label, view_query) {
                 self.command_bar_results.push(CommandBarResult {
-                    label: format!("@ {}", label),
+                    label,
                     address: tab as u64,
                     kind: CommandBarResultKind::View(tab),
                 });
@@ -1355,7 +1433,9 @@ impl SleuthreApp {
                     }
                     for (key, label) in [
                         ("F5", "Pseudocode"),
-                        ("Space", "Graph"),
+                        ("Space", "Switch disassembly / graph"),
+                        ("G", "Go to address or symbol"),
+                        ("Enter", "Follow instruction target"),
                         ("N", "Rename function"),
                         (";", "Comment"),
                         ("X", "Cross references"),
@@ -1584,72 +1664,109 @@ impl SleuthreApp {
                 };
                 let Some(project) = &self.project else { return };
                 let entry = self.function_at_cursor();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{address:#X}"))
-                            .monospace()
-                            .color(self.syntax.link),
-                    );
-                    if let Some(segment) = project.memory_map.segment_at(address) {
-                        ui.label(format!("{} + {:#x}", segment.name, address - segment.start));
-                    }
-                    if let Some(start) = entry
-                        && let Some(f) = project.functions.functions.get(&start)
-                    {
+                let mut follow = None;
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 40.0).max(50.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{address:#X}"))
+                                .monospace()
+                                .color(self.syntax.link),
+                        );
+                        if let Some(segment) = project.memory_map.segment_at(address) {
+                            ui.label(format!("{} + {:#x}", segment.name, address - segment.start));
+                        }
+                        if let Some(start) = entry
+                            && let Some(f) = project.functions.functions.get(&start)
+                        {
+                            ui.add_space(12.0);
+                            ui.strong("Function");
+                            ui.label(&f.name);
+                            ui.monospace(format!("{start:#X} + {:#x}", address - start));
+                            let calls = project
+                                .xrefs
+                                .to_address_xrefs
+                                .get(&start)
+                                .into_iter()
+                                .flatten()
+                                .filter(|xref| {
+                                    xref.xref_type == re_core::analysis::xrefs::XrefType::Call
+                                })
+                                .count();
+                            if calls > 0
+                                && ui
+                                    .link(format!("Call sites ({calls})"))
+                                    .on_hover_text("Show all references to this function")
+                                    .clicked()
+                            {
+                                self.xref_address = Some(start);
+                            }
+                        }
                         ui.add_space(12.0);
-                        ui.strong("Function");
-                        ui.label(&f.name);
-                        ui.monospace(format!("{start:#X} + {:#x}", address - start));
-                        let calls = project
+                        if let Some(target) = preview::target(project, address) {
+                            ui.strong("Instruction target");
+                            if let Some(name) =
+                                preview::name(project, &self.imports_by_address, target)
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(name).color(self.syntax.label),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(name);
+                            }
+                            if ui
+                                .link(format!("→  {target:08X}"))
+                                .on_hover_ui(|ui| {
+                                    preview::show(
+                                        ui,
+                                        project,
+                                        self.disasm.as_ref(),
+                                        &self.syntax,
+                                        target,
+                                    )
+                                })
+                                .clicked()
+                            {
+                                follow = Some(target);
+                            }
+                            ui.add_space(12.0);
+                        }
+                        let incoming = project
                             .xrefs
                             .to_address_xrefs
-                            .get(&start)
-                            .into_iter()
-                            .flatten()
-                            .filter(|xref| {
-                                xref.xref_type == re_core::analysis::xrefs::XrefType::Call
-                            })
-                            .count();
-                        if calls > 0
-                            && ui
-                                .link(format!("Call sites ({calls})"))
-                                .on_hover_text("Show all references to this function")
-                                .clicked()
+                            .get(&address)
+                            .map_or(0, Vec::len);
+                        if ui
+                            .link(format!("References to selection ({incoming})"))
+                            .clicked()
                         {
-                            self.xref_address = Some(start);
+                            self.xref_address = Some(address);
                         }
-                    }
-                    ui.add_space(12.0);
-                    let incoming = project
-                        .xrefs
-                        .to_address_xrefs
-                        .get(&address)
-                        .map_or(0, Vec::len);
-                    if ui
-                        .link(format!("References to selection ({incoming})"))
-                        .clicked()
-                    {
-                        self.xref_address = Some(address);
-                    }
-                    for (label, text) in [
-                        ("Comment", project.comments.get(&address)),
-                        ("Bookmark", project.bookmarks.get(&address)),
-                    ] {
-                        ui.add_space(12.0);
-                        ui.strong(label);
-                        match text {
-                            Some(s) if s.is_empty() => {
-                                ui.label("Bookmarked");
-                            }
-                            Some(s) => {
-                                ui.label(s);
-                            }
-                            None => {
-                                ui.weak("None");
+                        for (label, text) in [
+                            ("Comment", project.comments.get(&address)),
+                            ("Bookmark", project.bookmarks.get(&address)),
+                        ] {
+                            ui.add_space(12.0);
+                            ui.strong(label);
+                            match text {
+                                Some(s) if s.is_empty() => {
+                                    ui.label("Bookmarked");
+                                }
+                                Some(s) => {
+                                    ui.label(s);
+                                }
+                                None => {
+                                    ui.weak("None");
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                if let Some(to) = follow {
+                    self.follow_reference(address, to);
+                    self.focus_or_open_tab(Tab::Disassembly);
+                }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Comment").clicked() {
@@ -2549,13 +2666,22 @@ impl SleuthreApp {
             egui_dock::DockState::new(vec![Tab::Disassembly]),
         );
 
-        let style = egui_dock::Style::from_egui(ui.ctx().global_style().as_ref());
+        let mut style = egui_dock::Style::from_egui(ui.style());
+        style.tab_bar.height = 27.0;
+        style.tab.focused.text_color = self.syntax.link;
+        style.tab.active.text_color = self.syntax.text;
+        style.tab.inactive.text_color = self.syntax.text_dim;
+        style.tab.tab_body.inner_margin = egui::Margin::symmetric(8, 6);
         let mut viewer = SleuthreTabViewer { app: self };
 
         egui_dock::DockArea::new(&mut dock_state)
             .style(style)
             .show_inside(ui, &mut viewer);
 
+        // Several leaves may be visible. Shortcuts belong to the focused one.
+        if let Some((_, tab)) = dock_state.find_active_focused() {
+            self.active_tab = *tab;
+        }
         self.dock_state = dock_state;
         if let Some(tab) = self.deferred_tab.take() {
             self.focus_or_open_tab(tab);

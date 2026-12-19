@@ -16,7 +16,6 @@ pub(crate) struct SleuthreApp {
     pub(crate) decompiled_target: Option<u64>,
     pub(crate) last_edit: u64,
     pub(crate) deferred_tab: Option<Tab>,
-    pub(crate) command_anchor: egui::Pos2,
     pub(crate) edit_focus: bool,
     pub(crate) disasm_error: Option<String>,
     pub(crate) function_widths: [f32; 3],
@@ -48,6 +47,7 @@ pub(crate) struct SleuthreApp {
 
     pub(crate) command_input: String,
     pub(crate) import_filter: String,
+    pub(crate) imports_by_address: std::collections::HashMap<u64, usize>,
     pub(crate) export_filter: String,
 
     pub(crate) goto_active: bool,
@@ -508,6 +508,7 @@ pub(crate) struct CommandBarResult {
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum CommandBarResultKind {
+    Address,
     Function,
     Import,
     Export,
@@ -564,7 +565,6 @@ impl Default for SleuthreApp {
             decompiled_target: None,
             last_edit: 0,
             deferred_tab: None,
-            command_anchor: egui::Pos2::ZERO,
             edit_focus: false,
             disasm_error: None,
             function_widths: [90.0, 48.0, 44.0],
@@ -598,6 +598,7 @@ impl Default for SleuthreApp {
             trigger_inference_view: false,
             command_input: String::new(),
             import_filter: String::new(),
+            imports_by_address: Default::default(),
             export_filter: String::new(),
             goto_active: false,
             goto_input: String::new(),
@@ -1140,6 +1141,7 @@ impl SleuthreApp {
         self.function_filter.clear();
         self.func_tag_filter = None;
         self.func_type_filter = FunctionTypeFilter::All;
+        self.command_bar_active = false;
         self.command_bar_input.clear();
         self.command_bar_results.clear();
         self.tag_active = false;
@@ -1154,6 +1156,12 @@ impl SleuthreApp {
         self.overlay_add_active = false;
         self.reanalyze_active = false;
         self.search_active = false;
+        self.imports_by_address = project
+            .imports
+            .iter()
+            .enumerate()
+            .map(|(index, import)| (import.address, index))
+            .collect();
         self.project = Some(project);
         self.debugger_unwinder = None;
         self.deferred_tab = None;
@@ -1688,6 +1696,160 @@ mod tests {
         assert!(app.has_edits());
         app.project.as_mut().unwrap().undo().unwrap();
         assert_eq!(byte(&app), 0x83);
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn jump_preview_preserves_selection_until_confirmed() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![press(egui::Key::G), egui::Event::Text("g".into())],
+        );
+        assert!(app.command_bar_active);
+        assert!(app.command_bar_input.is_empty());
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("14000100B".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().starts_with("call ") && t.galley.text().contains("rip")))
+        );
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.command_bar_active);
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::G)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("14000100B".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), 0x14000100b);
+        assert!(!app.command_bar_active);
+    }
+
+    #[test]
+    fn ambiguous_and_unmapped_references_do_not_auto_follow() {
+        use crate::views::preview;
+        use re_core::analysis::xrefs::{Xref, XrefType};
+        let mut app = fixture();
+        let project = app.project.as_mut().unwrap();
+        let origin = 0x14000100b;
+        let mut reference = Xref {
+            from_address: origin,
+            to_address: 0x140003038,
+            xref_type: XrefType::DataRead,
+        };
+        project.xrefs.add_xref(reference);
+        assert_eq!(preview::target(project, origin), Some(reference.to_address));
+        reference.to_address = 0x140001000;
+        project.xrefs.add_xref(reference);
+        assert_eq!(preview::target(project, origin), None);
+        reference.from_address = 0x140001011;
+        reference.to_address = u64::MAX;
+        project.xrefs.add_xref(reference);
+        assert_eq!(preview::target(project, reference.from_address), None);
+    }
+
+    #[test]
+    fn click_then_enter_or_double_click_follows_a_reference() {
+        for double_click in [false, true] {
+            let mut app = fixture();
+            let ctx = egui::Context::default();
+            draw(&mut app, &ctx, 800.0, vec![]);
+            let frame = draw(&mut app, &ctx, 800.0, vec![]);
+            let row = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("140001004 ") => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            click(&mut app, &ctx, &row);
+            assert_eq!(app.cursor(), 0x140001004);
+            if double_click {
+                click(&mut app, &ctx, &row);
+            } else {
+                draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+            }
+            assert_eq!(app.cursor(), 0x140002000, "double_click={double_click}");
+            assert_eq!(
+                app.project.as_mut().unwrap().navigate_back(),
+                Some(0x140001004)
+            );
+        }
+    }
+
+    #[test]
+    fn graph_toggle_and_follow_return_to_selected_instruction() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x14000100b;
+        app.focused_address = Some(origin);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        for tab in [Tab::Graph, Tab::Disassembly] {
+            draw(&mut app, &ctx, 1280.0, vec![press(egui::Key::Space)]);
+            assert_eq!(app.active_tab, tab);
+            assert_eq!(app.cursor(), origin);
+            let mut release = press(egui::Key::Space);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            draw(&mut app, &ctx, 1280.0, vec![release]);
+        }
+        draw(&mut app, &ctx, 1280.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.cursor(), 0x140003038);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn jump_results_accept_clicks_and_scoped_queries() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::G)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![press(egui::Key::Space), egui::Event::Text("@graph".into())],
+        );
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert!(
+            app.command_bar_results
+                .iter()
+                .all(|r| matches!(r.kind, CommandBarResultKind::View(_)))
+        );
+        click(&mut app, &ctx, "Graph");
+        assert_eq!(app.active_tab, Tab::Graph);
+        assert!(!app.command_bar_active);
     }
 
     #[test]
