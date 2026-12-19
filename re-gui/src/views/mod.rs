@@ -24,7 +24,7 @@ pub(crate) mod preview;
 mod signatures;
 mod source_compare;
 pub(crate) mod strings;
-mod structures;
+pub(crate) mod structures;
 pub(crate) mod symbols;
 mod tabular;
 pub(crate) mod triage;

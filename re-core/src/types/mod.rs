@@ -301,6 +301,80 @@ impl TypeManager {
         self.types.remove(name)
     }
 
+    /// Rename a definition and its uses, including nested declarators and class metadata.
+    /// Reject collisions before changing any references.
+    pub fn rename_type(&mut self, old: &str, new: &str) -> bool {
+        if new.trim().is_empty() || self.types.contains_key(new) || self.classes.contains_key(new) {
+            return false;
+        }
+        let Some(mut ty) = self.types.remove(old) else {
+            return false;
+        };
+        match &mut ty {
+            CompoundType::Struct { name, .. }
+            | CompoundType::Union { name, .. }
+            | CompoundType::Enum { name, .. }
+            | CompoundType::Typedef { name, .. } => *name = new.into(),
+        }
+        self.add_type(ty);
+        if let Some(class) = self.classes.remove(old) {
+            self.classes.insert(new.into(), class);
+        }
+        for info in self.classes.values_mut() {
+            if info.base.as_deref() == Some(old) {
+                info.base = Some(new.into());
+            }
+        }
+        fn update(ty: &mut TypeRef, old: &str, new: &str) {
+            match ty {
+                TypeRef::Named(name) if name == old => *name = new.into(),
+                TypeRef::Array { element: t, .. }
+                | TypeRef::Pointer(t)
+                | TypeRef::Const(t)
+                | TypeRef::Volatile(t) => update(t, old, new),
+                TypeRef::FunctionPointer {
+                    return_type,
+                    params,
+                    ..
+                } => {
+                    update(return_type, old, new);
+                    for p in params {
+                        update(p, old, new);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ty in self.types.values_mut() {
+            match ty {
+                CompoundType::Struct { fields, .. } | CompoundType::Union { fields, .. } => {
+                    for f in fields {
+                        update(&mut f.type_ref, old, new);
+                    }
+                }
+                CompoundType::Typedef { target, .. } => update(target, old, new),
+                CompoundType::Enum { .. } => {}
+            }
+        }
+        for ann in self.annotations.values_mut() {
+            update(&mut ann.type_ref, old, new);
+        }
+        for var in self
+            .global_variables
+            .values_mut()
+            .chain(self.local_variables.values_mut().flatten())
+        {
+            update(&mut var.type_ref, old, new);
+        }
+        for sig in self.function_signatures.values_mut() {
+            update(&mut sig.return_type, old, new);
+            for param in &mut sig.parameters {
+                update(&mut param.type_ref, old, new);
+            }
+        }
+        true
+    }
+
     pub fn add_struct_field(&mut self, struct_name: &str, field: StructField) {
         let field_size = self.size_of(&field.type_ref);
         if let Some(
@@ -413,6 +487,50 @@ mod tests {
         let t = mgr.get_type("Point").unwrap();
         assert_eq!(t.size(Architecture::X86_64), 8);
         assert_eq!(t.kind_name(), "struct");
+    }
+
+    #[test]
+    fn rename_type_preserves_nested_references_and_rejects_collisions() {
+        let mut types = TypeManager::default();
+        types.add_type(CompoundType::Struct {
+            name: "Node".into(),
+            size: 8,
+            fields: vec![StructField {
+                name: "next".into(),
+                offset: 0,
+                type_ref: parse_type_str("Node*"),
+                bit_offset: None,
+                bit_size: None,
+            }],
+        });
+        types.add_type(CompoundType::Typedef {
+            name: "List".into(),
+            target: TypeRef::Array {
+                element: Box::new(parse_type_str("Node*")),
+                count: 3,
+            },
+        });
+        types.classes.insert("Node".into(), ClassInfo::default());
+        types.classes.insert(
+            "Item".into(),
+            ClassInfo {
+                base: Some("Node".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!types.rename_type("Node", "List"));
+        assert!(types.rename_type("Node", "Link"));
+        assert!(!types.types.contains_key("Node"));
+        let CompoundType::Struct { fields, .. } = &types.types["Link"] else {
+            panic!()
+        };
+        assert_eq!(fields[0].type_ref.display_name(), "Link*");
+        let CompoundType::Typedef { target, .. } = &types.types["List"] else {
+            panic!()
+        };
+        assert_eq!(target.display_name(), "Link*[3]");
+        assert_eq!(types.classes["Item"].base.as_deref(), Some("Link"));
+        assert!(types.classes.contains_key("Link"));
     }
 
     #[test]

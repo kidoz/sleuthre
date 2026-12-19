@@ -65,7 +65,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) annotations: crate::dialogs::annotations::Annotations,
     pub(crate) locations: crate::dialogs::locations::Locations,
 
-    pub(crate) structure_filter: String,
+    pub(crate) structures: crate::views::structures::Browser,
     pub(crate) call_graph_filter: String,
     pub(crate) xref_browser: crate::views::xrefs::Browser,
     pub(crate) xref_popup: crate::views::xrefs::Browser,
@@ -84,32 +84,6 @@ pub(crate) struct SleuthreApp {
     pub(crate) plugin_manager: PluginManager,
     pub(crate) plugin_findings: Vec<AnalysisFinding>,
     pub(crate) show_findings_window: bool,
-
-    // Structure creation
-    pub(crate) create_struct_active: bool,
-    pub(crate) new_struct_name: String,
-    pub(crate) editing_struct: Option<String>,
-    pub(crate) new_field_name: String,
-    pub(crate) new_field_offset: String,
-    pub(crate) new_field_type: String,
-
-    // Struct field editing
-    pub(crate) edit_field_active: bool,
-    pub(crate) edit_field_struct: String,
-    pub(crate) edit_field_index: usize,
-    pub(crate) edit_field_name: String,
-    pub(crate) edit_field_offset: String,
-    pub(crate) edit_field_type: String,
-
-    // Type rename
-    pub(crate) rename_type_active: bool,
-    pub(crate) rename_type_old: String,
-    pub(crate) rename_type_new: String,
-
-    // Enum creation
-    pub(crate) create_enum_active: bool,
-    pub(crate) new_enum_name: String,
-    pub(crate) new_enum_variants: Vec<(String, String)>,
 
     // Keep the report visible while the analysis worker owns the project.
     pub(crate) triage: Option<std::sync::Arc<TriageReport>>,
@@ -601,7 +575,7 @@ impl Default for SleuthreApp {
             search: Default::default(),
             annotations: Default::default(),
             locations: Default::default(),
-            structure_filter: String::new(),
+            structures: Default::default(),
             call_graph_filter: String::new(),
             xref_browser: Default::default(),
             xref_popup: Default::default(),
@@ -623,24 +597,6 @@ impl Default for SleuthreApp {
             },
             plugin_findings: Vec::new(),
             show_findings_window: false,
-            create_struct_active: false,
-            new_struct_name: String::new(),
-            editing_struct: None,
-            new_field_name: String::new(),
-            new_field_offset: String::new(),
-            new_field_type: String::new(),
-            edit_field_active: false,
-            edit_field_struct: String::new(),
-            edit_field_index: 0,
-            edit_field_name: String::new(),
-            edit_field_offset: String::new(),
-            edit_field_type: String::new(),
-            rename_type_active: false,
-            rename_type_old: String::new(),
-            rename_type_new: String::new(),
-            create_enum_active: false,
-            new_enum_name: String::new(),
-            new_enum_variants: Vec::new(),
             triage: None,
             triage_export: None,
             pending_triage_finding: None,
@@ -1000,6 +956,7 @@ impl SleuthreApp {
                     self.export_browser = Default::default();
                     self.hex_view = Default::default();
                     self.search = Default::default();
+                    self.structures = Default::default();
                     self.annotations = Default::default();
                     self.locations = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
@@ -1144,12 +1101,7 @@ impl SleuthreApp {
         self.command_bar_results.clear();
         self.tag_address = None;
         self.tag_input.clear();
-        self.editing_struct = None;
         self.import_symbols_active = false;
-        self.create_struct_active = false;
-        self.create_enum_active = false;
-        self.edit_field_active = false;
-        self.rename_type_active = false;
         self.class_edit_active = false;
         self.overlay_add_active = false;
         self.reanalyze_active = false;
@@ -1176,6 +1128,7 @@ impl SleuthreApp {
         self.export_browser = Default::default();
         self.hex_view = Default::default();
         self.search = Default::default();
+        self.structures = Default::default();
         self.annotations = Default::default();
         self.locations = Default::default();
         self.reset_navigation_views();
@@ -1471,11 +1424,7 @@ impl SleuthreApp {
     pub(crate) fn any_modal_active(&self) -> bool {
         self.workspace.pending.is_some()
             || self.is_loading()
-            || self.create_struct_active
-            || self.editing_struct.is_some()
-            || self.edit_field_active
-            || self.rename_type_active
-            || self.create_enum_active
+            || self.structures.editing(self.active_tab)
             || self.reanalyze_active
             || self.overlay_add_active
             || self.import_symbols_active
@@ -1893,6 +1842,162 @@ mod tests {
         click(&mut app, &ctx, "sleuthre triage fixture");
         assert_eq!(app.active_tab, Tab::HexView);
         assert_eq!(app.cursor(), 0x140002000);
+    }
+
+    fn structures_fixture() -> SleuthreApp {
+        use re_core::types::{CompoundType, StructField, parse_type_str};
+        let mut app = fixture();
+        let p = app.project.as_mut().unwrap();
+        p.types.add_type(CompoundType::Struct {
+            name: "Header".into(),
+            size: 12,
+            fields: [("id", 0, "uint32_t"), ("résumé", 4, "char*")]
+                .into_iter()
+                .map(|(name, offset, ty)| StructField {
+                    name: name.into(),
+                    offset,
+                    type_ref: parse_type_str(ty),
+                    bit_size: None,
+                    bit_offset: None,
+                })
+                .collect(),
+        });
+        p.types.add_type(CompoundType::Enum {
+            name: "Mode".into(),
+            size: 4,
+            variants: vec![("Visible".into(), 1)],
+        });
+        p.add_struct_overlay(re_core::project::StructOverlay {
+            address: 0x140002000,
+            type_name: "Header".into(),
+            count: 1,
+            label: "sample".into(),
+        });
+        app.focus_or_open_tab(Tab::Structures);
+        app
+    }
+
+    #[test]
+    fn structures_filter_expands_matched_field_and_hex_jump_preserves_origin() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        click(&mut app, &ctx, "Find type, field, variant or offset…");
+        let filtered = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("RÉSUMÉ".into())],
+        );
+        assert!(graph_text(&filtered, "1 of 2 types").is_some());
+        assert!(graph_text(&filtered, "Overlay + 0x4").is_some());
+        assert!(graph_text(&filtered, "74 68 72 65").is_some());
+        assert_eq!(app.cursor(), origin);
+        click(&mut app, &ctx, "140002004");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x140002004);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn structures_inline_edit_and_cancel_keep_the_exact_field_target() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        draw(&mut app, &ctx, 1100.0, vec![]);
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::ArrowDown)]);
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::F2)]);
+        let frame = draw(&mut app, &ctx, 1100.0, vec![]);
+        assert!(graph_text(&frame, "Save field").is_some());
+        draw(
+            &mut app,
+            &ctx,
+            1100.0,
+            vec![egui::Event::Text("summary".into())],
+        );
+        draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
+        assert!(!app.any_modal_active());
+        click(&mut app, &ctx, "Edit field");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let frame = draw(&mut app, &ctx, 800.0, vec![egui::Event::Text("id".into())]);
+        assert!(graph_text(&frame, "Field name already exists.").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.any_modal_active());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(!app.any_modal_active());
+        assert_eq!(app.cursor(), origin);
+        let p = app.project.as_mut().unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("type-edit.slre");
+        p.save(&file).unwrap();
+        let loaded = Project::load(&file).unwrap();
+        let re_core::types::CompoundType::Struct { fields, .. } = &loaded.types.types["Header"]
+        else {
+            panic!()
+        };
+        assert_eq!(fields[0].name, "id");
+        assert_eq!(fields[1].name, "summary");
+        assert_eq!(fields[1].type_ref.display_name(), "char*");
+    }
+
+    #[test]
+    fn structures_can_create_first_enum_and_edit_a_variant() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Structures);
+        click(&mut app, &ctx, "+ New Enum");
+        click(&mut app, &ctx, "Create");
+        click(&mut app, &ctx, "Edit variant");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Ready".into())],
+        );
+        click(&mut app, &ctx, "Save variant");
+        click(&mut app, &ctx, "+ New Enum");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Choose an unused type name.").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        let p = app.project.as_ref().unwrap();
+        let re_core::types::CompoundType::Enum { variants, .. } = &p.types.types["NewEnum"] else {
+            panic!()
+        };
+        assert_eq!(variants, &[("Ready".into(), 0)]);
+    }
+
+    #[test]
+    fn structures_rename_preserves_overlay_and_adds_at_declared_size() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Rename");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Packet".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        click(&mut app, &ctx, "+ Add Field");
+        click(&mut app, &ctx, "uint16_t");
+        click(&mut app, &ctx, "Save field");
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.struct_overlays[0].type_name, "Packet");
+        assert_eq!(
+            p.types.global_variables[&0x140002000]
+                .type_ref
+                .display_name(),
+            "Packet"
+        );
+        let re_core::types::CompoundType::Struct { fields, size, .. } = &p.types.types["Packet"]
+        else {
+            panic!()
+        };
+        assert_eq!((*size, fields[2].offset), (14, 12));
+        assert_eq!(fields[2].type_ref.display_name(), "uint16_t");
     }
 
     #[test]
