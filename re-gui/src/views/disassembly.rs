@@ -48,7 +48,12 @@ impl SleuthreApp {
 
         let cursor = self.cursor();
         let entry = self.function_at_cursor();
-        if let Some(project) = &self.project {
+        if let Some(addr) = self.comment_address
+            && self.active_tab == Tab::Disassembly
+        {
+            self.comment_editor(ui, addr);
+            ui.separator();
+        } else if let Some(project) = &self.project {
             let executable = project.memory_map.is_executable(cursor);
             let segment = project.memory_map.segment_at(cursor);
             ui.horizontal(|ui| {
@@ -216,9 +221,9 @@ impl SleuthreApp {
                         self.syntax.address
                     },
                 );
-                if ui.available_width() >= 520.0 {
+                if ui.available_width() >= 680.0 {
                     // On medium panels leave room for the resolved name beside the operand.
-                    let width = if ui.available_width() < 720.0 { 12 } else { 18 };
+                    let width = if ui.available_width() < 840.0 { 12 } else { 18 };
                     if full_bytes.len() > width {
                         append(
                             &format!("{}… ", &full_bytes[..width - 1]),
@@ -246,18 +251,34 @@ impl SleuthreApp {
                         append(&format!("  → {to:08X}"), self.syntax.link);
                     }
                 }
-                if let Some(comment) = project.comments.get(&addr) {
-                    append(&format!("  ; {comment}"), self.syntax.comment);
+                let width = ui.available_width();
+                let (mut slot, row_area) =
+                    ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+                if reference_button(ui, &mut slot, project, addr, self.syntax.link) {
+                    selection = Some(addr);
+                    self.xref_address = Some(addr);
+                }
+                if comment_button(
+                    ui,
+                    &mut slot,
+                    width,
+                    project.comments.get(&addr).map(String::as_str),
+                    selected || row_area.contains_pointer(),
+                    &self.syntax,
+                ) && self.comment_address.is_none()
+                {
+                    selection = Some(addr);
+                    comment = Some(addr);
                 }
                 let mut button = egui::Button::selectable(selected, (row, egui::Atom::grow()))
-                    .min_size(egui::vec2(ui.available_width(), row_height))
+                    .min_size(slot.size())
                     .truncate();
                 if selected {
                     button = button
                         .fill(self.syntax.selection_bg)
                         .stroke(egui::Stroke::NONE);
                 }
-                let response = ui.add(button);
+                let response = ui.place(slot, button);
                 if selected {
                     ui.painter().vline(
                         response.rect.left() + 1.0,
@@ -369,4 +390,102 @@ impl SleuthreApp {
             self.debugger_set_breakpoint(hardware);
         }
     }
+}
+
+fn trailing(slot: &mut egui::Rect, width: f32) -> egui::Rect {
+    let mut right = *slot;
+    right.min.x = slot.right() - width;
+    slot.max.x = right.left() - 4.0;
+    right
+}
+
+fn reference_button(
+    ui: &mut egui::Ui,
+    slot: &mut egui::Rect,
+    project: &re_core::project::Project,
+    addr: u64,
+    color: egui::Color32,
+) -> bool {
+    let incoming = project
+        .xrefs
+        .to_address_xrefs
+        .get(&addr)
+        .map_or(0, Vec::len);
+    let outgoing = project
+        .xrefs
+        .from_address_xrefs
+        .get(&addr)
+        .map_or(0, Vec::len);
+    if incoming + outgoing == 0 || slot.width() <= 220.0 {
+        return false;
+    }
+    let label = match (incoming, outgoing) {
+        _ if slot.width() < 470.0 => format!("X {}", incoming + outgoing),
+        (0, n) => format!("{n} out"),
+        (n, 0) => format!("{n} in"),
+        (a, b) => format!("{a} in · {b} out"),
+    };
+    let size = (label.chars().count() as f32 * 7.0 + 14.0).min(slot.width() * 0.24);
+    let button = egui::Button::new(egui::RichText::new(label).size(12.0).color(color)).truncate();
+    ui.place(trailing(slot, size), button)
+        .on_hover_text(format!(
+            "{incoming} incoming · {outgoing} outgoing\nShow references for {addr:08X} (X)"
+        ))
+        .clicked()
+}
+
+fn comment_button(
+    ui: &mut egui::Ui,
+    slot: &mut egui::Rect,
+    width: f32,
+    note: Option<&str>,
+    active: bool,
+    syntax: &crate::theme::SyntaxColors,
+) -> bool {
+    if width <= 275.0 {
+        return false;
+    }
+    // Reserve the same space before and after selection so a double-click
+    // stays on the same instruction even when the comment action appears.
+    let compact = width < 650.0;
+    let size = if compact {
+        25.0
+    } else if note.is_some() {
+        (width * 0.25).min(300.0)
+    } else {
+        82.0
+    };
+    let rect = trailing(slot, size);
+    if !active && note.is_none() {
+        ui.place(rect, egui::Label::new(""));
+        return false;
+    }
+    let text = if compact {
+        ";".to_owned()
+    } else if let Some(note) = note {
+        format!(
+            "; {}",
+            crate::layout::truncate_str(note, 64).replace(['\n', '\r'], " ")
+        )
+    } else {
+        "; Comment".to_owned()
+    };
+    let color = if note.is_some() {
+        syntax.comment
+    } else {
+        syntax.text_dim
+    };
+    let button = egui::Button::new(egui::RichText::new(text).monospace().color(color))
+        .frame(false)
+        .truncate();
+    ui.place(rect, button)
+        .on_hover_ui(|ui| {
+            if let Some(note) = note {
+                ui.label(crate::layout::truncate_str(note, 200));
+                ui.weak("Edit comment (;)");
+            } else {
+                ui.label("Add comment (;)");
+            }
+        })
+        .clicked()
 }

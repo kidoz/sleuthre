@@ -4,6 +4,116 @@ use re_core::analysis::xrefs::XrefType;
 use crate::app::SleuthreApp;
 
 impl SleuthreApp {
+    /// Address-level references, including data targets and instructions within a function.
+    pub(crate) fn show_xref_dialog(&mut self, ctx: &egui::Context) {
+        let (Some(addr), Some(project)) = (self.xref_address, &self.project) else {
+            return;
+        };
+        let mut destination = None;
+        let mut open = true;
+        let incoming = project
+            .xrefs
+            .to_address_xrefs
+            .get(&addr)
+            .map_or(&[][..], Vec::as_slice);
+        let outgoing = project
+            .xrefs
+            .from_address_xrefs
+            .get(&addr)
+            .map_or(&[][..], Vec::as_slice);
+        egui::Window::new(format!("References · {addr:08X}"))
+            .id(egui::Id::unique("instruction_xrefs"))
+            .default_width(430.0)
+            .default_pos(ctx.content_rect().center() - egui::vec2(215.0, 60.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(label) = self.address_index.location(project, addr) {
+                    ui.label(egui::RichText::new(label).color(self.syntax.label));
+                }
+                if incoming.is_empty() && outgoing.is_empty() {
+                    ui.weak("No references at this address.");
+                }
+                for (title, refs, inward) in
+                    [("Incoming", incoming, true), ("Outgoing", outgoing, false)]
+                {
+                    if refs.is_empty() {
+                        continue;
+                    }
+                    ui.strong(format!("{title} ({})", refs.len()));
+                    let height = super::code_row_height(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt((addr, inward))
+                        .max_height(180.0)
+                        .show_rows(ui, height, refs.len(), |ui, range| {
+                            for xref in &refs[range] {
+                                let other = if inward {
+                                    xref.from_address
+                                } else {
+                                    xref.to_address
+                                };
+                                let kind = xref.xref_type;
+                                let mapped = project.memory_map.contains_address(other);
+                                let label = if mapped {
+                                    self.address_index
+                                        .location(project, other)
+                                        .unwrap_or_default()
+                                } else {
+                                    "Unmapped".into()
+                                };
+                                let mut row = egui::text::LayoutJob::default();
+                                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                                row.append(
+                                    &format!("{other:08X}  "),
+                                    0.0,
+                                    egui::TextFormat::simple(font.clone(), self.syntax.link),
+                                );
+                                row.append(
+                                    &format!("{:<7} ", xref_type_label(kind)),
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        font.clone(),
+                                        xref_type_color(kind, &self.syntax),
+                                    ),
+                                );
+                                row.append(
+                                    &label,
+                                    0.0,
+                                    egui::TextFormat::simple(font, self.syntax.text),
+                                );
+                                let button = egui::Button::new((row, egui::Atom::grow()))
+                                    .min_size(egui::vec2(ui.available_width(), height))
+                                    .truncate();
+                                if ui
+                                    .add_enabled(mapped, button)
+                                    .on_hover_ui(|ui| {
+                                        self.address_index.show(
+                                            ui,
+                                            project,
+                                            self.disasm.as_ref(),
+                                            &self.syntax,
+                                            other,
+                                        );
+                                    })
+                                    .clicked()
+                                {
+                                    destination = Some(other);
+                                }
+                            }
+                        });
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.xref_address = None;
+                }
+            });
+        if let Some(other) = destination {
+            self.focus_or_open_tab(crate::app::Tab::Disassembly);
+            self.follow_reference(addr, other);
+            self.xref_address = None;
+        } else if !open {
+            self.xref_address = None;
+        }
+    }
+
     pub(crate) fn show_xrefs(&mut self, ui: &mut egui::Ui) {
         let (project, current_addr) = match &self.project {
             Some(p) => (p, self.cursor()),

@@ -234,6 +234,21 @@ impl eframe::App for SleuthreApp {
             if !editing_text && ctx.input_mut(|i| i.consume_shortcut(&COMPARE_SHORTCUT)) {
                 self.compare_requested = self.can_compare_code().then_some(CodeComparison::Pair);
             }
+            if !editing_text
+                && let Some(address) = self.selected_address()
+                && ctx.input_mut(|i| {
+                    if !i.modifiers.is_none()
+                        || !i.consume_key(egui::Modifiers::NONE, egui::Key::Semicolon)
+                    {
+                        return false;
+                    }
+                    i.events
+                        .retain(|e| !matches!(e, egui::Event::Text(t) if t == ";"));
+                    true
+                })
+            {
+                self.open_comment(address);
+            }
             ctx.input(|i| {
                 if !editing_text
                     && self.project.is_some()
@@ -265,9 +280,6 @@ impl eframe::App for SleuthreApp {
                     if let Some(address) = self.selected_address() {
                         if i.key_pressed(egui::Key::N) {
                             self.open_rename(address);
-                        }
-                        if i.key_pressed(egui::Key::Semicolon) {
-                            self.open_comment(address);
                         }
                         if i.key_pressed(egui::Key::X) {
                             self.xref_address = Some(address);

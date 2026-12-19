@@ -2,7 +2,6 @@ pub(crate) mod merge;
 pub(crate) mod raw_image;
 
 use eframe::egui;
-use re_core::analysis::xrefs::XrefType;
 use re_core::import::symbols::ImportedSymbol;
 use re_core::project::{
     ActionKind, PendingAction, Project, ProposalOrigin, ReviewDecision, UndoCommand,
@@ -165,9 +164,15 @@ fn apply_symbol_renames(project: &mut Project, symbols: &[ImportedSymbol]) -> us
 }
 
 fn edit_text(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> bool {
-    let mut field = egui::TextEdit::singleline(value)
-        .desired_width(340.0)
-        .show(ui);
+    edit_field(
+        ui,
+        egui::TextEdit::singleline(value).desired_width(340.0),
+        focus,
+    )
+}
+
+fn edit_field(ui: &mut egui::Ui, editor: egui::TextEdit<'_>, focus: &mut bool) -> bool {
+    let mut field = editor.show(ui);
     if std::mem::take(focus) {
         field.response.request_focus();
         field
@@ -602,89 +607,61 @@ impl SleuthreApp {
         }
     }
 
+    pub(crate) fn comment_editor(&mut self, ui: &mut egui::Ui, addr: u64) {
+        let compact = ui.available_width() < 340.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(format!("{addr:08X}"));
+            if compact {
+                ui.end_row();
+            }
+            let width = (ui.available_width() - 112.0).clamp(70.0, 620.0);
+            let editor = egui::TextEdit::singleline(&mut self.comment_input)
+                .id_salt(("comment", addr))
+                .hint_text("Comment")
+                .desired_width(width);
+            let enter = edit_field(ui, editor, &mut self.edit_focus);
+            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if ui
+                .button("Save")
+                .on_hover_text("Enter to save. Clear the text to remove a comment.")
+                .clicked()
+                || enter
+            {
+                if let Some(p) = &mut self.project {
+                    let old_comment = p.comments.get(&addr).cloned();
+                    let new_comment =
+                        (!self.comment_input.is_empty()).then(|| self.comment_input.clone());
+                    if old_comment != new_comment {
+                        p.execute(UndoCommand::Comment {
+                            address: addr,
+                            old_comment,
+                            new_comment,
+                        });
+                    }
+                }
+                self.comment_address = None;
+            }
+            if ui.button("Cancel").clicked() || cancel {
+                self.comment_address = None;
+            }
+        });
+    }
+
     fn show_comment_dialog(&mut self, ctx: &egui::Context) {
         let Some(addr) = self.comment_address else {
             return;
         };
+        if self.active_tab == crate::app::Tab::Disassembly && self.disasm.is_some() {
+            return;
+        }
         let modal = egui::Modal::new(egui::Id::unique("comment_address")).show(ctx, |ui| {
             ui.heading("Comment");
-            ui.monospace(format!("Address {addr:08X}"));
-            let enter = edit_text(ui, &mut self.comment_input, &mut self.edit_focus);
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() || enter {
-                    if let Some(p) = &mut self.project {
-                        let old_comment = p.comments.get(&addr).cloned();
-                        let new_comment =
-                            (!self.comment_input.is_empty()).then(|| self.comment_input.clone());
-                        if old_comment != new_comment {
-                            p.execute(UndoCommand::Comment {
-                                address: addr,
-                                old_comment,
-                                new_comment,
-                            });
-                        }
-                    }
-                    ui.close();
-                }
-                if ui.button("Cancel").clicked() {
-                    ui.close();
-                }
-            });
+            ui.set_width(440.0);
+            self.comment_editor(ui, addr);
         });
         if modal.should_close() {
             self.comment_address = None;
         }
-    }
-
-    fn show_xref_dialog(&mut self, ctx: &egui::Context) {
-        let Some(addr) = self.xref_address else {
-            return;
-        };
-        egui::Window::new(format!("Xrefs to {:08X}", addr)).show(ctx, |ui| {
-            let mut destination = None;
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    if let Some(project) = &self.project {
-                        if let Some(xrefs) = project.xrefs.to_address_xrefs.get(&addr) {
-                            for xref in xrefs {
-                                let type_str = match xref.xref_type {
-                                    XrefType::Call => "Call",
-                                    XrefType::Jump => "Jump",
-                                    XrefType::DataRead => "DataRead",
-                                    XrefType::DataWrite => "DataWrite",
-                                    XrefType::StringRef => "StringRef",
-                                };
-                                if ui
-                                    .link(
-                                        egui::RichText::new(format!(
-                                            "{:08X}  {type_str}",
-                                            xref.from_address
-                                        ))
-                                        .monospace(),
-                                    )
-                                    .clicked()
-                                {
-                                    destination = Some(xref.from_address);
-                                }
-                            }
-                            if xrefs.is_empty() {
-                                ui.label("No xrefs found.");
-                            }
-                        } else {
-                            ui.label("No xrefs found.");
-                        }
-                    }
-                });
-            if let Some(destination) = destination {
-                self.focus_or_open_tab(crate::app::Tab::Disassembly);
-                self.follow_reference(addr, destination);
-                self.xref_address = None;
-            }
-            if ui.button("Close").clicked() {
-                self.xref_address = None;
-            }
-        });
     }
 
     pub(crate) fn show_approval_queue(&mut self, ctx: &egui::Context) {

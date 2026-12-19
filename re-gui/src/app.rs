@@ -1356,6 +1356,9 @@ impl SleuthreApp {
     }
 
     pub(crate) fn open_comment(&mut self, address: u64) {
+        if self.comment_address.is_some() {
+            return;
+        }
         self.comment_address = Some(address);
         self.edit_focus = true;
         self.comment_input = self
@@ -1881,6 +1884,93 @@ mod tests {
         }
         assert!(visible);
         assert_eq!(app.function_filter, "worker");
+    }
+
+    #[test]
+    fn listing_comment_is_editable_cancelable_and_undoable() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let addr = app.cursor();
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![press(egui::Key::Semicolon), egui::Event::Text(";".into())],
+        );
+        assert_eq!(app.comment_address, Some(addr));
+        assert!(app.comment_input.is_empty());
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("note λ".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.comment_address, None);
+        assert_eq!(app.project.as_ref().unwrap().comments[&addr], "note λ");
+        click(&mut app, &ctx, ";");
+        assert_eq!(app.comment_address, Some(addr));
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("abandoned".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.comment_address, None);
+        let project = app.project.as_mut().unwrap();
+        assert_eq!(project.comments[&addr], "note λ");
+        project.undo().unwrap();
+        assert!(!project.comments.contains_key(&addr));
+        project.redo().unwrap();
+        assert_eq!(project.comments[&addr], "note λ");
+        assert_eq!(app.cursor(), addr);
+    }
+
+    #[test]
+    fn listing_badge_opens_both_reference_directions_and_follows_exact_origin() {
+        use re_core::analysis::xrefs::{Xref, XrefType};
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = 0x140001004;
+        let target = 0x140002000;
+        let project = app.project.as_mut().unwrap();
+        project.xrefs.add_xref(Xref {
+            from_address: 0x140001000,
+            to_address: origin,
+            xref_type: XrefType::Jump,
+        });
+        assert_eq!(
+            app.address_index.label(project, target).as_deref(),
+            Some("\"sleuthre triage fixture\"")
+        );
+        let width = 1450.0;
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let center = |frame: &egui::FullOutput, prefix: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {prefix}"))
+        };
+        click_at(&mut app, &ctx, width, center(&frame, "1 in · 2 out"));
+        assert_eq!(app.xref_address, Some(origin));
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        center(&frame, "Incoming (1)");
+        center(&frame, "Outgoing (2)");
+        click_at(&mut app, &ctx, width, center(&frame, "140002000  String"));
+        assert_eq!(app.xref_address, None);
+        assert_eq!(app.cursor(), target);
+        assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
     }
 
     #[test]
