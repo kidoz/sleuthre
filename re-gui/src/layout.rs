@@ -289,7 +289,9 @@ impl eframe::App for SleuthreApp {
                         if i.key_pressed(egui::Key::N) {
                             self.open_rename(address);
                         }
-                        if i.key_pressed(egui::Key::X) {
+                        if !matches!(self.active_tab, Tab::Strings | Tab::Imports | Tab::Exports)
+                            && i.key_pressed(egui::Key::X)
+                        {
                             self.xref_address = Some(address);
                         }
                     }

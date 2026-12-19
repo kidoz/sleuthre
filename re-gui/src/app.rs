@@ -25,7 +25,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) current_cfg: Option<ControlFlowGraph>,
     pub(crate) output: String,
     pub(crate) revealed_function: Option<u64>,
-    pub(crate) string_filter: String,
+    pub(crate) string_browser: crate::views::strings::Browser,
     pub(crate) active_tab: Tab,
     pub(crate) dock_state: egui_dock::DockState<Tab>,
     pub(crate) current_address: u64,
@@ -573,7 +573,7 @@ impl Default for SleuthreApp {
             )
             .to_owned(),
             revealed_function: None,
-            string_filter: String::new(),
+            string_browser: Default::default(),
             active_tab: Tab::Disassembly,
             dock_state: egui_dock::DockState::new(vec![Tab::Disassembly]),
             current_address: 0,
@@ -1000,6 +1000,7 @@ impl SleuthreApp {
                     let mut project = *project;
                     project.mark_edited();
                     self.reset_xrefs();
+                    self.string_browser = Default::default();
                     self.import_browser = Default::default();
                     self.export_browser = Default::default();
                     self.address_index = crate::views::preview::AddressIndex::new(&project);
@@ -1172,6 +1173,7 @@ impl SleuthreApp {
         self.comment_address = None;
         self.bookmark_address = None;
         self.reset_xrefs();
+        self.string_browser = Default::default();
         self.import_browser = Default::default();
         self.export_browser = Default::default();
         self.search_results.clear();
@@ -1796,6 +1798,97 @@ mod tests {
         click_at(&mut app, &ctx, width, clear + egui::vec2(12.0, 6.0));
         let cleared = draw(&mut app, &ctx, width, vec![]);
         assert!(graph_text(&cleared, "Alpha").is_some());
+    }
+
+    #[test]
+    fn strings_preview_follows_keys_and_opens_references_at_the_preview_address() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        app.focus_or_open_tab(Tab::Strings);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::X)]);
+        assert_eq!(app.xref_address, Some(0x14000304a));
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.xref_address.is_none());
+        click(&mut app, &ctx, "Referenced");
+        click(&mut app, &ctx, "Xrefs (2)");
+        assert_eq!(app.xref_address, Some(0x140002000));
+        assert_eq!(app.cursor(), origin);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), 0x140001004);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x140002000)
+        );
+    }
+
+    #[test]
+    fn strings_search_handles_typed_shortcuts_and_enter_opens_the_match_in_hex() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Strings);
+        let width = 1280.0;
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let input = graph_text(&frame, "Search strings").unwrap();
+        click_at(&mut app, &ctx, width, input + egui::vec2(12.0, 6.0));
+        let single = draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![press(egui::Key::X), egui::Event::Text("x".into())],
+        );
+        assert!(app.xref_address.is_none());
+        assert!(graph_text(&single, "1 of 3 strings").is_some()); // fixture
+        let none = draw(&mut app, &ctx, width, vec![egui::Event::Text("x".into())]);
+        assert!(graph_text(&none, "No matching strings").is_some());
+        draw(&mut app, &ctx, width, vec![press(egui::Key::Escape)]);
+        let matched = draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![egui::Event::Text("tRiAge".into())],
+        );
+        assert!(graph_text(&matched, "1 of 3 strings").is_some());
+        draw(&mut app, &ctx, width, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x140002000);
+    }
+
+    #[test]
+    fn strings_encoding_and_sort_controls_update_the_visible_rows() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::Strings);
+        click(&mut app, &ctx, "All encodings");
+        click(&mut app, &ctx, "UTF-16 BE");
+        let filtered = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&filtered, "No matching strings").is_some());
+        click(&mut app, &ctx, "Clear filters");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        let address_header = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.pos.x > 350.0 && t.galley.text() == "Address ↑" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, 800.0, address_header);
+        let sorted = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(
+            graph_text(&sorted, "140003064").unwrap().y
+                < graph_text(&sorted, "140002000").unwrap().y
+        );
+        click(&mut app, &ctx, "sleuthre triage fixture");
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), 0x140002000);
     }
 
     #[test]

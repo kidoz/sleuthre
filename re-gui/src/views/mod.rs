@@ -23,7 +23,7 @@ mod operands;
 pub(crate) mod preview;
 mod signatures;
 mod source_compare;
-mod strings;
+pub(crate) mod strings;
 mod structures;
 pub(crate) mod symbols;
 mod tabular;
@@ -50,41 +50,4 @@ fn browser_hint(ui: &mut egui::Ui, destination: &str) {
             },
         );
     }
-}
-
-/// Use the same cell geometry for the header and every virtualized row.
-fn column(ui: &mut egui::Ui, width: f32, text: egui::RichText, clickable: bool) -> egui::Response {
-    let label = egui::Label::new(text.monospace())
-        .truncate()
-        .halign(egui::Align::Min);
-    let label = if clickable {
-        label.selectable(false).sense(egui::Sense::click())
-    } else {
-        label
-    };
-    let size = egui::vec2(width, code_row_height(ui));
-    let response = ui
-        .allocate_ui_with_layout(
-            size,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(size);
-                ui.add(label)
-            },
-        )
-        .inner;
-    if clickable {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
-}
-
-fn column_header(ui: &mut egui::Ui, columns: &[(&str, f32)]) {
-    ui.horizontal(|ui| {
-        for &(name, width) in columns {
-            column(ui, width, egui::RichText::new(name).strong(), false);
-        }
-    });
-    ui.separator();
 }
