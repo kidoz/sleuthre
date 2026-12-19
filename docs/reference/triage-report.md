@@ -92,7 +92,7 @@ String values are debug-quoted so embedded newlines cannot break the report stru
 
 | Interface | How |
 |---|---|
-| GUI | **Windows → Triage**, then **Export JSON…** or **Export Markdown…** |
+| GUI | **Windows → Analysis → Triage**, then **Export JSON…** or **Export Markdown…** |
 | CLI | `re-cli triage <file> [--format json\|markdown]` |
 | MCP | `get_triage_report` with optional `format` |
 

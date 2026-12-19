@@ -36,7 +36,7 @@ original file to capture its byte order.
 
 ### Saving
 
-- **Save Project…** writes the project through a single transaction: the existing data is cleared
+- **Save Project** writes the project through a single transaction: the existing data is cleared
   and reinserted, and a mid-save error leaves the previous content intact.
 - Saving to a different destination requires a new filename. New files use `create_new`
   and, on Unix, mode `0600`.

@@ -14,7 +14,7 @@ The `Open Binary` path detects the container from its bytes:
 | Mach-O | Single-architecture and fat binaries; fat binaries use the first usable architecture |
 | Raw | Explicit mapping only: supply an architecture, regions, and optional byte order |
 
-Other file kinds have separate entry points. Use **Windows → Archives** and **Open Archive…** to
+Other file kinds have separate entry points. Use **Windows → Files → Archives** and **Open Archive…** to
 browse archive containers, and use **File → Open Raw Image…** for arbitrary byte images. The main
 `Open Binary` loader rejects anything that is not ELF, PE, or Mach-O.
 

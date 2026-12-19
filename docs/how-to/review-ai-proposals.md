@@ -73,7 +73,7 @@ with the value that existed before the decision and the value that was applied, 
 
 ### 5. Save the reviewed project
 
-Choose **File → Save Project…** to keep the approved edits and the review history. If an external
+Choose **File → Save Project** to keep the approved edits and the review history. If an external
 process changed the file on disk after you loaded it, the save is refused with a message asking
 you to reopen the project or save a separate copy. That revision check prevents silently
 overwriting a newer project.

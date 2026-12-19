@@ -11,7 +11,7 @@ produce a fresh report.
 ## In the GUI
 
 1. Open the binary (**File → Open Binary…**) or raw image (**File → Open Raw Image…**).
-2. Choose **Windows → Triage**.
+2. Choose **Windows → Analysis → Triage**.
 3. Read the header for the SHA-256, format, architecture, entry point, entropy, segment count, and
    import count.
 4. Click a finding to highlight its bytes in **Hex View**.

@@ -108,7 +108,7 @@ The desktop UI provides:
 
 - **Disassembly view** — address, bytes, mnemonic, operands with inline comments
 - **Graph view** — control flow graph with Bezier curve edges and back-edge highlighting
-- **Triage** — open an executable, choose **Windows → Triage**, and select a finding to highlight its bytes in Hex View. Export JSON or Markdown from this tab. The report describes the original executable at load time.
+- **Triage** — open an executable, choose **Windows → Analysis → Triage**, and select a finding to highlight its bytes in Hex View. Export JSON or Markdown from this tab. The report describes the original executable at load time.
 - **Hex view** — traditional hex dump with ASCII column
 - **Strings view** — filterable string table with encoding and length info
 - **Pseudocode view** — decompiled C-style output

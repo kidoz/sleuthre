@@ -62,7 +62,7 @@ cross-reference window or **Go to Address** instead.
 - Press `F5` to decompile the selected function. The **Pseudocode** view shows C-like output, and
   the cursor follows the function you have selected.
 
-You can also open these views from **Windows → Graph** and **Windows → Pseudocode**.
+You can also open these views from **Windows → Code → Graph** and **Windows → Code → Pseudocode**.
 
 ## 5. Record what you learned
 
@@ -80,7 +80,7 @@ suppressed so they do not interfere with typing.
 
 ## 6. Produce a triage report
 
-Choose **Windows → Triage**. The Triage view summarizes the original file at load time:
+Choose **Windows → Analysis → Triage**. The Triage view summarizes the original file at load time:
 
 - SHA-256 digest, format, architecture, entry point, and file entropy.
 - Segment count, import count, and the extracted findings (strings and constants).
@@ -95,7 +95,7 @@ cargo run -p re-cli -- triage target/debug/re-cli --format markdown
 
 ## 7. Save and reopen the project
 
-1. Choose **File → Save Project…**.
+1. Choose **File → Save Project**.
 2. Save as `re-cli.slre` somewhere convenient.
 3. Close the project or restart the application.
 4. Choose **File → Load Project…** and select `re-cli.slre`.

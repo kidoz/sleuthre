@@ -5,7 +5,7 @@ navigation, views, and dialogs around that project.
 
 ## Windows
 
-Open a view with **Windows → name**. Views that do not apply to the current project show an empty
+Use **Windows → group → name** or type `@` and the view name in the command bar. Views that do not apply to the current project show an empty
 state with instructions.
 
 | Window | Purpose |
@@ -33,9 +33,28 @@ state with instructions.
 | **Debugger** | GDB Remote connection, stepping, registers, memory, breakpoints |
 | **Inference Evidence** | Struct-inference candidates with evidence; accept, reject, or reset |
 
-The left panel contains the searchable **Functions** list, sorting controls, and the type filter
-(`All`, `User`, `Lib`). The navigation band and the bottom **Output** panel sit outside the tabbed
-views.
+Click anywhere on a **Functions** row to navigate. Drag the column dividers to resize
+the address, size and reference columns. The name column fills the remaining width.
+The filter supports function names, type (`All`, `User`, `Lib`) and tags. Use the dropdown
+beside the navigation band to switch between Segments, Functions, Analysis and Entropy.
+
+**View → Inspector** shows the selected address, function, references, comment and bookmark.
+It starts hidden and automatically yields space on narrow windows. **View → Compact rows**
+reduces the function row height. Sleuthre remembers both choices and your theme.
+
+## Opening and saving work
+
+The welcome screen lists up to eight recent projects and eight recovery copies. Hover over
+a filename to check its full path. The lists and display settings are stored locally in
+`~/.sleuthre/workspace.json`. Sleuthre only opens a listed file when you select it.
+
+A dot in the title and **Unsaved changes** in the status bar indicate edits. Closing the
+window or opening another project prompts you to save, discard or cancel. If a save fails,
+cancel the switch and use **File → Save Project As…** with an unused filename.
+
+Every five minutes, autosave updates a named project or writes a recovery copy for an
+edited binary. Use **Save Project** to choose a permanent filename for a recovery copy.
+See [Project format](project-format.md#saving) for file locations and revision checks.
 
 ## Menus
 
@@ -45,7 +64,8 @@ views.
 |---|---|
 | **Open Binary…** | Load ELF, PE, or Mach-O and analyze it |
 | **Open Raw Image…** | Choose a file, then map regions before analysis |
-| **Save Project…** | Save the project as `.slre` |
+| **Save Project** | Update the open project or choose a filename on first save |
+| **Save Project As…** | Save to a new `.slre` filename |
 | **Load Project…** | Open a saved `.slre` project |
 | **Review JSONL merge…** | Three-way merge using ancestor and incoming JSONL exports |
 | **Review changes…** | Approve or reject pending proposals and view decision history |
@@ -56,7 +76,7 @@ views.
 
 | Item | Shortcut | Action |
 |---|---|---|
-| **Rename** | `N` | Rename the function at the selected address |
+| **Rename** | `N` | Rename the function containing the selected instruction |
 | **Comment** | `;` | Add or edit a comment at the selected address |
 
 ### Jump
@@ -97,7 +117,8 @@ views.
 
 ### Windows
 
-Lists every tab in the table above.
+Views are grouped under **Code**, **Data**, **Analysis**, **Files** and **Debugging**.
+For example, choose **Windows → Code → Graph** or **Windows → Analysis → Triage**.
 
 ### Help
 
@@ -110,9 +131,12 @@ while a text field has focus.
 
 | Key | Action |
 |---|---|
+| `Ctrl+O` / `Cmd+O` | Open binary |
+| `Ctrl+S` / `Cmd+S` | Save project |
+| `Ctrl+Shift+S` / `Cmd+Shift+S` | Save project as |
 | `F5` | Decompile the selected function |
 | `Space` | Open the Graph view for the selected function |
-| `N` | Rename at the selected address |
+| `N` | Rename the selected function |
 | `;` | Comment at the selected address |
 | `X` | Show cross-references to the selected address |
 | `Ctrl+G` / `Cmd+G` | Go to address |
