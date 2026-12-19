@@ -1,10 +1,18 @@
 use eframe::egui;
 
-use crate::app::SleuthreApp;
+use re_core::il::hlil::{AnnotationKind, DecompiledCode, SourceAnnotation};
+
+use crate::app::{CodeComparison, SleuthreApp, Tab};
 use crate::theme::SyntaxColors;
 
 impl SleuthreApp {
-    pub(crate) fn show_decompiler(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn show_decompiler(
+        &mut self,
+        ui: &mut egui::Ui,
+        listing_visible: bool,
+        graph_visible: bool,
+    ) {
+        let linked = listing_visible || graph_visible;
         self.decompile_current_function();
         let Some(entry) = self.decompiled_target.filter(|_| self.disasm.is_some()) else {
             ui.label("Pseudocode requires a mapped code address and a supported architecture.");
@@ -36,13 +44,34 @@ impl SleuthreApp {
                 self.decompiled_target = None;
                 self.trigger_decompile = true;
             }
+            if !listing_visible
+                && ui
+                    .button("Compare")
+                    .on_hover_text("Show with disassembly · Shift+F5")
+                    .clicked()
+            {
+                self.compare_requested = Some(CodeComparison::Pair);
+            }
+            if listing_visible
+                && !graph_visible
+                && ui
+                    .button("Add graph")
+                    .on_hover_text("Compare all three code views")
+                    .clicked()
+            {
+                self.compare_requested = Some(CodeComparison::WithGraph);
+            }
             ui.add_space(8.0);
             if let Some(function) = self
                 .project
                 .as_ref()
                 .and_then(|p| p.functions.functions.get(&entry))
             {
-                ui.label(format!("Function: {} (0x{:X})", function.name, entry));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&function.name).color(self.syntax.label))
+                        .truncate(),
+                )
+                .on_hover_text(format!("{} · {entry:08X}", function.name));
             } else {
                 ui.label(format!("Address: 0x{:X}", entry));
             }
@@ -71,9 +100,7 @@ impl SleuthreApp {
 
         // Debugger affordance: when the inferior is stopped inside the function
         // currently displayed, mark it (function-level) and surface the source
-        // location at PC if DWARF line info exists. Line-precise decompiler
-        // highlighting needs an address→line map on DecompiledCode (tracked
-        // follow-up); this honest marker ships now.
+        // location at PC if DWARF line info exists. The selection can differ from the PC.
         if self.debugger_pending.is_none()
             && self.debugger_remote.is_some()
             && let Some(pc) = self.debugger_pc()
@@ -102,60 +129,169 @@ impl SleuthreApp {
             }
         }
 
-        let mut pending_run_to: Option<u64> = None;
-        egui::ScrollArea::both().show(ui, |ui| {
-            let job = highlight_pseudocode(&self.decompiled_code.text, &self.syntax);
-            let galley = ui.painter().layout_job(job);
-            let response =
-                ui.add(egui::Label::new(galley.clone()).sense(egui::Sense::click_and_drag()));
-
-            let hover_addr = response.hover_pos().and_then(|pos| {
-                let relative_pos = pos - response.rect.min;
-                let cursor = galley.cursor_from_pos(relative_pos);
-                let char_idx = cursor.index.0;
-                // Any Function/Global annotation at this char index is a candidate
-                // target for run-to-cursor.
-                self.decompiled_code.annotations.iter().find_map(|ann| {
-                    if char_idx >= ann.start && char_idx < ann.end {
-                        match &ann.kind {
-                            re_core::il::hlil::AnnotationKind::Function(a)
-                            | re_core::il::hlil::AnnotationKind::Global(a) => Some(*a),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if response.clicked()
-                && let Some(destination) = hover_addr
-            {
-                self.jump_to(destination);
+        let cursor = self.cursor();
+        let code = &self.decompiled_code;
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(code.text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let selected: Vec<_> = code
+            .annotations
+            .iter()
+            .filter_map(|ann| {
+                if matches!(ann.kind, AnnotationKind::Instruction(a) if a == cursor)
+                    && valid_span(code, ann)
+                {
+                    starts.binary_search(&ann.start).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let reveal = self.revealed_pseudocode != Some(cursor);
+        self.revealed_pseudocode = Some(cursor);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{cursor:08X}"))
+                    .monospace()
+                    .color(self.syntax.link),
+            );
+            if selected.is_empty() {
+                ui.label("No matching statement").on_hover_text(
+                    "The instruction was removed during decompilation or has no source mapping.",
+                );
+            } else {
+                ui.label(format!("Line {}", selected[0] + 1));
             }
-
-            response.context_menu(|ui| {
-                if ui.button("Show Inference Evidence").clicked() {
-                    self.trigger_inference_view = true;
-                    ui.close();
-                }
-                // "Run to cursor" — only shown when a debugger is connected,
-                // and only enabled when the hover landed on an annotated
-                // address.
-                if self.debugger_remote.is_some() {
-                    ui.separator();
-                    let enabled = hover_addr.is_some();
-                    if ui
-                        .add_enabled(enabled, egui::Button::new("Run to Cursor"))
-                        .clicked()
-                    {
-                        pending_run_to = hover_addr;
-                        ui.close();
-                    }
-                }
-            });
         });
 
+        let mut pending_run_to = None;
+        let mut selection = None;
+        let mut jump = None;
+        egui::ScrollArea::both()
+            .id_salt(("pseudocode", entry))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Keep a single selectable label so users can still copy multiple lines.
+                let galley = ui
+                    .painter()
+                    .layout_job(highlight_pseudocode(&code.text, &self.syntax));
+                let background = ui.painter().add(egui::Shape::Noop);
+                let response =
+                    ui.add(egui::Label::new(galley.clone()).sense(egui::Sense::click_and_drag()));
+                let clip = ui.clip_rect();
+                let mut bands = Vec::new();
+                for &index in &selected {
+                    let Some(row) = galley.rows.get(index) else {
+                        continue;
+                    };
+                    let rect = row.rect().translate(response.rect.min.to_vec2());
+                    if reveal
+                        && index == selected[0]
+                        && (rect.top() < clip.top() + 3.0 || rect.bottom() > clip.bottom() - 3.0)
+                    {
+                        ui.scroll_to_rect(
+                            egui::Rect::from_center_size(
+                                egui::pos2(clip.center().x, rect.center().y),
+                                egui::vec2(1.0, rect.height()),
+                            ),
+                            Some(egui::Align::Center),
+                        );
+                    }
+                    let band = egui::Rect::from_x_y_ranges(clip.x_range(), rect.y_range());
+                    bands.push(egui::Shape::rect_filled(
+                        band,
+                        2.0,
+                        self.syntax.selection_bg,
+                    ));
+                    bands.push(egui::Shape::vline(
+                        band.left() + 2.0,
+                        band.y_range(),
+                        egui::Stroke::new(3.0, self.syntax.link),
+                    ));
+                }
+                ui.painter().set(background, egui::Shape::Vec(bands));
+
+                let (origin, destination) = response
+                    .hover_pos()
+                    .and_then(|pos| {
+                        source_hit(code, &starts, &galley, pos - response.rect.min, cursor)
+                    })
+                    .unwrap_or_default();
+                let origin = origin.filter(|&a| {
+                    self.project.as_ref().is_some_and(|p| {
+                        a >= entry
+                            && p.memory_map.is_executable(a)
+                            && p.memory_map.segment_at(a).map(|s| s.start)
+                                == p.memory_map.segment_at(entry).map(|s| s.start)
+                    })
+                });
+                if response.clicked() {
+                    if let Some(to) = destination
+                        && (!linked || origin.is_none() || response.double_clicked())
+                    {
+                        jump = Some((origin.unwrap_or(cursor), to));
+                    } else {
+                        selection = origin;
+                    }
+                }
+                if let Some(to) = destination {
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if linked && let Some(from) = origin {
+                            format!("Select {from:08X} · Double-click to follow {to:08X}")
+                        } else {
+                            format!("Follow reference to {to:08X}")
+                        });
+                } else if let Some(from) = origin {
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Select instruction {from:08X}"));
+                }
+
+                // The context menu outlives the original hover.
+                let menu_id = response.id.with(("source_target", entry));
+                if response.secondary_clicked() {
+                    ui.data_mut(|d| d.insert_temp(menu_id, (origin, destination)));
+                }
+                response.context_menu(|ui| {
+                    let (target, link) = ui
+                        .data(|d| d.get_temp::<(Option<u64>, Option<u64>)>(menu_id))
+                        .unwrap_or_default();
+                    if let Some(address) = target
+                        && ui
+                            .button(format!("Show {address:08X} in Disassembly"))
+                            .clicked()
+                    {
+                        selection = Some(address);
+                        self.deferred_tab = Some(Tab::Disassembly);
+                        ui.close();
+                    }
+                    if ui.button("Show Inference Evidence").clicked() {
+                        self.trigger_inference_view = true;
+                        ui.close();
+                    }
+                    if self.debugger_remote.is_some() {
+                        ui.separator();
+                        if ui
+                            .add_enabled(link.is_some(), egui::Button::new("Run to Cursor"))
+                            .clicked()
+                        {
+                            pending_run_to = link;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+
+        if let Some((from, to)) = jump {
+            self.follow_reference(from, to);
+            ui.ctx().request_repaint();
+        } else if let Some(address) = selection {
+            self.select_and_reveal_instruction(address);
+            ui.ctx().request_repaint();
+        }
         if let Some(addr) = pending_run_to {
             self.debugger_run_to_cursor(addr);
         }
@@ -170,6 +306,57 @@ impl SleuthreApp {
             ),
         }
     }
+}
+
+fn valid_span(code: &DecompiledCode, ann: &SourceAnnotation) -> bool {
+    ann.start < ann.end && code.text.get(ann.start..ann.end).is_some()
+}
+
+/// A statement's source is independent of the function or global under the pointer.
+/// The renderer records UTF-8 bytes, while egui lays out one glyph per character.
+fn source_hit(
+    code: &DecompiledCode,
+    starts: &[usize],
+    galley: &egui::Galley,
+    pos: egui::Vec2,
+    cursor: u64,
+) -> Option<(Option<u64>, Option<u64>)> {
+    let line = galley.rows.partition_point(|row| row.max_y() <= pos.y);
+    let row = galley.rows.get(line)?;
+    let start = *starts.get(line)?;
+    let column = row
+        .glyphs
+        .partition_point(|g| g.pos.x + g.advance_width <= pos.x - row.pos.x);
+    let byte = code
+        .text
+        .get(start..)?
+        .char_indices()
+        .take(row.glyphs.len())
+        .nth(column)
+        .map(|(i, _)| start + i);
+    let mut origin = None;
+    let mut destination = None;
+    for ann in &code.annotations {
+        if !valid_span(code, ann) {
+            continue;
+        }
+        match ann.kind {
+            AnnotationKind::Instruction(a) if ann.start == start => {
+                // A folded statement may represent several instructions. Keep
+                // the current one if it already belongs to this line.
+                if origin.is_none() || cursor == a {
+                    origin = Some(a);
+                }
+            }
+            AnnotationKind::Function(a) | AnnotationKind::Global(a)
+                if byte.is_some_and(|i| (ann.start..ann.end).contains(&i)) =>
+            {
+                destination = Some(a);
+            }
+            _ => {}
+        }
+    }
+    Some((origin, destination))
 }
 
 fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::LayoutJob {
@@ -196,7 +383,7 @@ fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::Layout
         "void", "char", "float", "double", "bool",
     ];
 
-    for line in code.lines() {
+    for line in code.split_terminator('\n') {
         let trimmed = line.trim_start();
 
         if trimmed.starts_with("//") {
@@ -267,7 +454,7 @@ fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::Layout
                 let start = pos;
                 pos += 1;
                 while pos < line.len() && line_bytes[pos] != b'"' {
-                    if line_bytes[pos] == b'\\' {
+                    if line_bytes[pos] == b'\\' && pos + 1 < line.len() {
                         pos += 1;
                     }
                     pos += 1;

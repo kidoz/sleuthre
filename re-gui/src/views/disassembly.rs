@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::app::{SleuthreApp, Tab};
+use crate::app::{CodeComparison, SleuthreApp, Tab};
 
 const DISASM_CACHE_SIZE: usize = 2000;
 
@@ -36,7 +36,7 @@ impl SleuthreApp {
         self.disasm_cache_base = self.current_address;
     }
 
-    pub(crate) fn show_disassembly(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn show_disassembly(&mut self, ui: &mut egui::Ui, linked: bool) {
         if self.project.is_none() {
             self.show_welcome(ui);
             return;
@@ -76,7 +76,14 @@ impl SleuthreApp {
                     segment.map_or_else(|| "Unmapped".into(), |s| s.name.clone())
                 };
                 let show_actions = width >= 480.0 && executable;
-                let reserved = if show_actions { 212.0 } else { 58.0 };
+                let show_compare = !linked && width >= 590.0 && executable;
+                let reserved = if show_compare {
+                    300.0
+                } else if show_actions {
+                    212.0
+                } else {
+                    58.0
+                };
                 ui.allocate_ui_with_layout(
                     egui::vec2((ui.available_width() - reserved).max(24.0), 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -98,6 +105,14 @@ impl SleuthreApp {
                             .clicked()
                         {
                             self.deferred_tab = Some(Tab::HexView);
+                        }
+                        if show_compare
+                            && ui
+                                .button("Compare")
+                                .on_hover_text("Compare with pseudocode · Shift+F5")
+                                .clicked()
+                        {
+                            self.compare_requested = Some(CodeComparison::Pair);
                         }
                         if show_actions {
                             if ui
@@ -141,6 +156,7 @@ impl SleuthreApp {
             return;
         }
 
+        let mut selection = None;
         let mut follow = None;
         let mut rename = None;
         let mut comment = None;
@@ -151,27 +167,30 @@ impl SleuthreApp {
 
         let row_height = super::code_row_height(ui);
         let mut scroll = egui::ScrollArea::vertical();
+        let reveal = std::mem::take(&mut self.reveal_disassembly);
         if moved {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll.show_rows(ui, row_height, total_rows, |ui, range| {
+            if reveal
+                && let Ok(index) = self
+                    .disasm_cache
+                    .binary_search_by_key(&cursor, |i| i.address)
+            {
+                let step = row_height + ui.spacing().item_spacing.y;
+                let y = ui.max_rect().top() + (index as f32 - range.start as f32) * step;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.max_rect().left(), y),
+                    egui::vec2(1.0, row_height),
+                );
+                if rect.top() < ui.clip_rect().top() + 2.0
+                    || rect.bottom() > ui.clip_rect().bottom() - 2.0
+                {
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                }
+            }
             for i in range {
                 let insn = &self.disasm_cache[i];
-                let is_simd = insn
-                    .groups
-                    .iter()
-                    .any(|g| g == "sse" || g == "mmx" || g == "avx");
-                let mn = insn.mnemonic.to_lowercase();
-                let is_branch = mn.starts_with('j') || mn == "call" || mn == "ret";
-
-                let mnemonic_color = if is_simd {
-                    self.syntax.simd
-                } else if is_branch {
-                    self.syntax.keyword
-                } else {
-                    self.syntax.mnemonic
-                };
-
                 let addr = insn.address;
                 let selected = self.focused_address.unwrap_or(self.current_address) == addr;
                 let full_bytes = insn
@@ -180,19 +199,14 @@ impl SleuthreApp {
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let op_color = if insn.op_str.starts_with("0x")
-                    || insn.op_str.starts_with(|c: char| c.is_ascii_digit())
-                {
-                    self.syntax.number
-                } else {
-                    self.syntax.text
-                };
                 let mut row = egui::text::LayoutJob::default();
                 let font = egui::TextStyle::Monospace.resolve(ui.style());
                 let mut append = |text: &str, color| {
                     row.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
                 };
                 let target = super::preview::target(project, addr);
+                let (mnemonic_color, op_color) =
+                    self.syntax.instruction_colors(insn, target.is_some());
                 let name = target
                     .and_then(|to| super::preview::name(project, &self.imports_by_address, to));
                 append(
@@ -216,14 +230,7 @@ impl SleuthreApp {
                     }
                 }
                 append(&format!("{:<7} ", insn.mnemonic), mnemonic_color);
-                append(
-                    &insn.op_str,
-                    if target.is_some() {
-                        self.syntax.link
-                    } else {
-                        op_color
-                    },
-                );
+                append(&insn.op_str, op_color);
                 if let Some(to) = target {
                     if let Some(name) = name {
                         append(
@@ -259,10 +266,7 @@ impl SleuthreApp {
                     follow = Some((addr, to));
                 }
                 if response.clicked() || response.secondary_clicked() {
-                    self.focused_address = Some(addr);
-                    self.hex_selected_addr = None;
-                    self.hex_evidence = None;
-                    self.scroll_to_evidence = true;
+                    selection = Some(addr);
                 }
                 let response = response.on_hover_ui(|ui| {
                     ui.monospace(format!("{addr:08X}  {full_bytes}"));
@@ -341,6 +345,10 @@ impl SleuthreApp {
             }
         });
 
+        if let Some(address) = selection {
+            self.select_instruction(address);
+            ui.ctx().request_repaint();
+        }
         if let Some((origin, to)) = follow {
             self.follow_reference(origin, to);
         }

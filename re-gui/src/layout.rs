@@ -1,14 +1,17 @@
 use eframe::egui;
 use egui_dock::TabViewer;
 
-use crate::views::preview;
-
 use crate::app::{
-    CommandAction, CommandBarResult, CommandBarResultKind, FunctionSortColumn, FunctionTypeFilter,
-    NavBandLayer, SleuthreApp, Tab,
+    CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, FunctionSortColumn,
+    FunctionTypeFilter, NavBandLayer, SleuthreApp, Tab,
 };
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
+use crate::views::preview;
 
+const COMPARE_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::F5);
+const GRAPH_COMPARE_LABEL: &str = "Compare with graph";
+const COMPARE_LABEL: &str = "Compare disassembly and pseudocode";
 const SAVE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
 const SAVE_AS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
@@ -33,6 +36,9 @@ const REDO_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
 );
 
 struct SleuthreTabViewer<'a> {
+    listing_visible: bool,
+    graph_visible: bool,
+    pseudo_visible: bool,
     app: &'a mut SleuthreApp,
 }
 
@@ -43,15 +49,23 @@ impl TabViewer for SleuthreTabViewer<'_> {
         egui::Id::unique(*tab)
     }
 
+    fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
+        // These views manage their own scroll offsets to reveal the selection.
+        [!matches!(tab, Tab::Disassembly | Tab::Decompiler | Tab::Graph); 2]
+    }
+
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         tab.to_string().into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
-            Tab::Disassembly => self.app.show_disassembly(ui),
+            Tab::Disassembly => self.app.show_disassembly(ui, self.pseudo_visible),
             Tab::Graph => self.app.show_graph(ui),
-            Tab::Decompiler => self.app.show_decompiler(ui),
+            Tab::Decompiler => {
+                self.app
+                    .show_decompiler(ui, self.listing_visible, self.graph_visible)
+            }
             Tab::HexView => self.app.show_hex_view(ui),
             Tab::Triage => self.app.show_triage(ui),
             Tab::Strings => self.app.show_strings(ui),
@@ -201,7 +215,7 @@ impl eframe::App for SleuthreApp {
                 self.open_command_bar(&ctx, "");
             }
             if !editing_text
-                && self.active_tab == Tab::Disassembly
+                && matches!(self.active_tab, Tab::Disassembly | Tab::Graph)
                 && self.disasm.is_some()
                 && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
                 && ctx.memory(|m| m.focused().is_none())
@@ -213,8 +227,15 @@ impl eframe::App for SleuthreApp {
             {
                 self.jump_to(target);
             }
+            if !editing_text && ctx.input_mut(|i| i.consume_shortcut(&COMPARE_SHORTCUT)) {
+                self.compare_requested = self.can_compare_code().then_some(CodeComparison::Pair);
+            }
             ctx.input(|i| {
-                if !editing_text && self.project.is_some() && i.key_pressed(egui::Key::F5) {
+                if !editing_text
+                    && self.project.is_some()
+                    && i.modifiers.is_none()
+                    && i.key_pressed(egui::Key::F5)
+                {
                     self.trigger_decompile = true;
                 }
                 if !editing_text && i.modifiers.is_none() {
@@ -968,6 +989,10 @@ impl SleuthreApp {
             CommandAction::Decompile => {
                 self.trigger_decompile = true;
             }
+            CommandAction::CompareCode => self.compare_requested = Some(CodeComparison::Pair),
+            CommandAction::CompareWithGraph => {
+                self.compare_requested = Some(CodeComparison::WithGraph)
+            }
             CommandAction::ToggleOutput => {
                 self.output_panel_visible = !self.output_panel_visible;
             }
@@ -989,10 +1014,17 @@ impl SleuthreApp {
             ("Search", CommandAction::Search, true),
             ("Re-Analyze", CommandAction::Reanalyze, true),
             ("Decompile Current Function", CommandAction::Decompile, true),
+            (COMPARE_LABEL, CommandAction::CompareCode, true),
+            (GRAPH_COMPARE_LABEL, CommandAction::CompareWithGraph, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
             ("Show Analysis Findings", CommandAction::Findings, true),
         ] {
-            if requires_project && self.project.is_none() {
+            if (requires_project && self.project.is_none())
+                || (matches!(
+                    action,
+                    CommandAction::CompareCode | CommandAction::CompareWithGraph
+                ) && !self.can_compare_code())
+            {
                 continue;
             }
             if fuzzy_match(label, action_query) {
@@ -1203,6 +1235,30 @@ impl SleuthreApp {
                     .clicked()
                 {
                     self.trigger_decompile = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        self.can_compare_code(),
+                        egui::Button::new(COMPARE_LABEL)
+                            .shortcut_text(ctx.format_shortcut(&COMPARE_SHORTCUT)),
+                    )
+                    .on_disabled_hover_text("Select a supported executable address")
+                    .clicked()
+                {
+                    self.compare_requested = Some(CodeComparison::Pair);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        self.can_compare_code(),
+                        egui::Button::new(GRAPH_COMPARE_LABEL),
+                    )
+                    .on_hover_text("Show Disassembly, Graph and Pseudocode together")
+                    .on_disabled_hover_text("Select a supported executable address")
+                    .clicked()
+                {
+                    self.compare_requested = Some(CodeComparison::WithGraph);
                     ui.close();
                 }
                 ui.separator();
@@ -1424,6 +1480,7 @@ impl SleuthreApp {
                         (PALETTE_SHORTCUT, "Command palette"),
                         (BOOKMARK_SHORTCUT, "Bookmark"),
                         (SEARCH_SHORTCUT, "Search"),
+                        (COMPARE_SHORTCUT, COMPARE_LABEL),
                         (UNDO_SHORTCUT, "Undo"),
                         (REDO_SHORTCUT, "Redo"),
                     ] {
@@ -2697,7 +2754,68 @@ impl SleuthreApp {
             });
     }
 
+    fn can_compare_code(&self) -> bool {
+        self.disasm.is_some() && self.code_target().is_some()
+    }
+
+    fn compare_code_views(&mut self, available_width: f32, mode: CodeComparison) {
+        use egui_dock::{Node, Split};
+
+        self.reveal_disassembly = true;
+        self.revealed_pseudocode = None;
+        self.revealed_graph = None;
+        self.focus_or_open_tab(Tab::Disassembly);
+
+        // Only split tabs that share a pane. A user-arranged split stays in place.
+        let tabs: &[Tab] = match mode {
+            CodeComparison::Pair => &[Tab::Disassembly, Tab::Decompiler],
+            CodeComparison::WithGraph => &[Tab::Disassembly, Tab::Decompiler, Tab::Graph],
+        };
+        for (index, &tab) in tabs.iter().enumerate().skip(1) {
+            let Some(listing) = self.dock_state.find_tab(&Tab::Disassembly) else {
+                return;
+            };
+            let node = listing.node_path();
+            if let Some(path) = self.dock_state.find_tab(&tab) {
+                let shared = tabs[..index].iter().any(|other| {
+                    self.dock_state
+                        .find_tab(other)
+                        .is_some_and(|p| p.node_path() == path.node_path())
+                });
+                if !shared {
+                    continue;
+                }
+                self.dock_state.remove_tab(path);
+            }
+            let width = self
+                .dock_state
+                .leaf(node)
+                .ok()
+                .map(|leaf| leaf.rect().width())
+                .filter(|w| *w > 0.0)
+                .unwrap_or(available_width);
+            let (split, fraction) = match tab {
+                Tab::Graph => (Split::Below, 0.46),
+                _ if width >= 760.0 => (Split::Right, 0.5),
+                _ if mode == CodeComparison::WithGraph => (Split::Below, 0.65),
+                _ => (Split::Below, 0.5),
+            };
+            self.dock_state
+                .split(node, split, fraction, Node::leaf(tab));
+        }
+        // Splitting changes node paths, so look up each tab again.
+        for &tab in tabs.iter().rev() {
+            self.focus_or_open_tab(tab);
+        }
+    }
+
     fn show_central_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(mode) = self.compare_requested.take()
+            && self.can_compare_code()
+        {
+            self.compare_code_views(ui.available_width(), mode);
+        }
+
         // Use std::mem::take to temporarily extract dock_state for the viewer
         let mut dock_state = std::mem::replace(
             &mut self.dock_state,
@@ -2710,7 +2828,19 @@ impl SleuthreApp {
         style.tab.active.text_color = self.syntax.text;
         style.tab.inactive.text_color = self.syntax.text_dim;
         style.tab.tab_body.inner_margin = egui::Margin::symmetric(8, 6);
-        let mut viewer = SleuthreTabViewer { app: self };
+        let visible = |tab| {
+            dock_state.find_tab(&tab).is_some_and(|path| {
+                dock_state
+                    .leaf(path.node_path())
+                    .is_ok_and(|leaf| !leaf.collapsed && leaf.active == path.tab)
+            })
+        };
+        let mut viewer = SleuthreTabViewer {
+            app: self,
+            listing_visible: visible(Tab::Disassembly),
+            graph_visible: visible(Tab::Graph),
+            pseudo_visible: visible(Tab::Decompiler),
+        };
 
         egui_dock::DockArea::new(&mut dock_state)
             .style(style)
@@ -2721,6 +2851,9 @@ impl SleuthreApp {
             self.active_tab = *tab;
         }
         self.dock_state = dock_state;
+        if self.compare_requested.is_some() {
+            ui.ctx().request_repaint();
+        }
         if let Some(tab) = self.deferred_tab.take() {
             self.focus_or_open_tab(tab);
             ui.ctx().request_repaint();

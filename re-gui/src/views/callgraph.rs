@@ -1,5 +1,5 @@
 use crate::app::SleuthreApp;
-use crate::views::graph_utils::{GenericGraph, GraphEdge, GraphNode};
+use crate::views::graph_utils::{GenericGraph, GraphEdge, GraphLine, GraphNode};
 use eframe::egui;
 use re_core::analysis::xrefs::XrefType;
 use std::collections::{HashMap, HashSet};
@@ -41,9 +41,8 @@ impl SleuthreApp {
                         .unwrap_or_else(|| format!("sub_{:X}", addr));
                     let idx = gg.graph.add_node(GraphNode {
                         title: name,
-                        lines: vec![format!("0x{:X}", addr)],
+                        lines: vec![GraphLine::Text(format!("0x{:X}", addr))],
                         address: addr,
-                        instruction_addresses: vec![addr],
                     });
                     e.insert(idx);
                     idx

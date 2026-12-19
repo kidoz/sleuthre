@@ -1,5 +1,5 @@
 use crate::app::{GraphLayoutMode, SleuthreApp};
-use crate::views::graph_utils::{GenericGraph, GraphEdge, GraphNode};
+use crate::views::graph_utils::{GenericGraph, GraphEdge, GraphLine, GraphNode};
 use eframe::egui;
 use petgraph::visit::EdgeRef;
 use re_core::analysis::cfg::EdgeKind;
@@ -15,52 +15,66 @@ impl SleuthreApp {
             }
         };
 
-        // Layout controls
+        let cursor = self.cursor();
+        let mut reveal = self.revealed_graph != Some(cursor);
+        self.revealed_graph = Some(cursor);
+        let in_graph = cfg
+            .graph
+            .node_weights()
+            .any(|block| block.instructions.contains(&cursor));
+        let layout = self.graph_options.layout_mode;
         let fit = ui
             .horizontal_wrapped(|ui| {
-                ui.label("Layout:");
-                ui.selectable_value(
-                    &mut self.graph_options.layout_mode,
-                    GraphLayoutMode::Hierarchical,
-                    "Hierarchical",
-                );
-                ui.selectable_value(
-                    &mut self.graph_options.layout_mode,
-                    GraphLayoutMode::Compact,
-                    "Compact",
-                );
-                ui.separator();
-                ui.checkbox(&mut self.graph_options.show_edge_labels, "Edge labels");
-                ui.checkbox(&mut self.graph_options.show_minimap, "Minimap");
-                if ui.available_size_before_wrap().x < 220.0 {
-                    ui.end_row();
+                let compact = ui.available_width() < 610.0;
+                if compact {
+                    ui.menu_button("Layout", |ui| graph_controls(ui, &mut self.graph_options));
                 } else {
-                    ui.separator();
+                    graph_controls(ui, &mut self.graph_options);
                 }
-                GenericGraph::zoom_controls(ui, &mut self.graph_zoom)
+                if ui.available_size_before_wrap().x < 200.0 {
+                    ui.end_row();
+                }
+                let fit = GenericGraph::zoom_controls(ui, &mut self.graph_zoom);
+                if in_graph {
+                    if ui
+                        .button("Locate")
+                        .on_hover_text(format!("Reveal instruction {cursor:08X}"))
+                        .clicked()
+                    {
+                        reveal = true;
+                    }
+                } else {
+                    ui.weak("Outside graph").on_hover_text(format!(
+                        "{cursor:08X} is outside the current control-flow graph."
+                    ));
+                }
+                fit
             })
             .inner;
         ui.separator();
 
         let mut gg = GenericGraph::new();
+        gg.reveal_selection = reveal || layout != self.graph_options.layout_mode;
         let mut node_map = std::collections::HashMap::new();
 
         for node_idx in cfg.graph.node_indices() {
             let block = &cfg.graph[node_idx];
             let mut lines = Vec::new();
-            for &insn_addr in &block.instructions {
-                if let Ok(insn) = disasm.disassemble_one(&project.memory_map, insn_addr) {
-                    lines.push(format!(
-                        "{:08X}  {:<8} {}",
-                        insn.address, insn.mnemonic, insn.op_str
-                    ));
+            for &address in &block.instructions {
+                if let Ok(insn) = disasm.disassemble_one(&project.memory_map, address) {
+                    let linked = super::preview::target(project, address).is_some();
+                    lines.push(GraphLine::Instruction {
+                        address,
+                        colors: self.syntax.instruction_colors(&insn, linked),
+                        mnemonic: insn.mnemonic,
+                        operands: insn.op_str,
+                    });
                 }
             }
             let gg_node = GraphNode {
                 title: format!("Block 0x{:X}", block.start_address),
                 lines,
                 address: block.start_address,
-                instruction_addresses: block.instructions.clone(),
             };
             let gg_idx = gg.graph.add_node(gg_node);
             node_map.insert(node_idx, gg_idx);
@@ -99,8 +113,7 @@ impl SleuthreApp {
             .and_then(|idx| node_map.get(idx))
             .copied();
 
-        let cursor = self.cursor();
-        if let Some(addr) = gg.show_with_options(
+        if let Some(click) = gg.show_with_options(
             ui,
             &mut self.graph_zoom,
             &self.syntax,
@@ -108,7 +121,30 @@ impl SleuthreApp {
             &self.graph_options,
             fit,
         ) {
-            self.jump_to(addr);
+            if click.follow
+                && let Some(to) = super::preview::target(project, click.address)
+            {
+                self.follow_reference(click.address, to);
+            } else {
+                self.select_and_reveal_instruction(click.address);
+            }
+            ui.ctx().request_repaint();
         }
     }
+}
+
+fn graph_controls(ui: &mut egui::Ui, options: &mut crate::app::GraphOptions) {
+    ui.selectable_value(
+        &mut options.layout_mode,
+        GraphLayoutMode::Hierarchical,
+        "Hierarchical",
+    );
+    ui.selectable_value(
+        &mut options.layout_mode,
+        GraphLayoutMode::Compact,
+        "Compact",
+    );
+    ui.separator();
+    ui.checkbox(&mut options.show_edge_labels, "Edge labels");
+    ui.checkbox(&mut options.show_minimap, "Minimap");
 }

@@ -40,6 +40,10 @@ pub(crate) struct SleuthreApp {
     pub(crate) approval_queue_open: bool,
     pub(crate) decompiled_code: re_core::il::hlil::DecompiledCode,
     pub(crate) trigger_decompile: bool,
+    pub(crate) compare_requested: Option<CodeComparison>,
+    pub(crate) revealed_graph: Option<u64>,
+    pub(crate) reveal_disassembly: bool,
+    pub(crate) revealed_pseudocode: Option<u64>,
     /// When set, focus/open the Inference Evidence tab on the next frame.
     /// Cross-links inside tab UIs must defer: during tab rendering
     /// `dock_state` is swapped for a placeholder, so a direct
@@ -488,6 +492,12 @@ pub(crate) enum NavBandLayer {
 }
 
 #[derive(PartialEq, Clone, Copy)]
+pub(crate) enum CodeComparison {
+    Pair,
+    WithGraph,
+}
+
+#[derive(PartialEq, Clone, Copy)]
 pub(crate) enum GraphLayoutMode {
     Hierarchical,
     Compact,
@@ -526,6 +536,8 @@ pub(crate) enum CommandAction {
     Search,
     Reanalyze,
     Decompile,
+    CompareCode,
+    CompareWithGraph,
     ToggleOutput,
     Findings,
 }
@@ -597,6 +609,10 @@ impl Default for SleuthreApp {
                 annotations: vec![],
             },
             trigger_decompile: false,
+            compare_requested: None,
+            revealed_graph: None,
+            reveal_disassembly: false,
+            revealed_pseudocode: None,
             trigger_inference_view: false,
             command_input: String::new(),
             import_filter: String::new(),
@@ -1167,6 +1183,7 @@ impl SleuthreApp {
         self.project = Some(project);
         self.debugger_unwinder = None;
         self.deferred_tab = None;
+        self.compare_requested = None;
         self.focus_or_open_tab(Tab::Disassembly);
         self.merge_dialog = None;
         self.raw_dialog = None;
@@ -1209,7 +1226,34 @@ impl SleuthreApp {
             .then(|| self.function_at_cursor().unwrap_or(address))
     }
 
+    pub(crate) fn select_instruction(&mut self, address: u64) {
+        self.focused_address = Some(address);
+        // An explicit re-selection also locates the row after manual scrolling.
+        self.revealed_graph = None;
+        self.revealed_pseudocode = None;
+        self.hex_selected_addr = None;
+        self.hex_evidence = None;
+        self.scroll_to_evidence = true;
+    }
+
+    /// Selecting a row in another code view should keep the listing and history intact.
+    pub(crate) fn select_and_reveal_instruction(&mut self, address: u64) {
+        if self.disasm_cache_base != self.current_address
+            || self
+                .disasm_cache
+                .binary_search_by_key(&address, |insn| insn.address)
+                .is_err()
+        {
+            self.current_address = address;
+        }
+        self.select_instruction(address);
+        self.reveal_disassembly = true;
+    }
+
     pub(crate) fn reset_navigation_views(&mut self) {
+        self.revealed_graph = None;
+        self.reveal_disassembly = false;
+        self.revealed_pseudocode = None;
         self.hex_evidence = None;
         self.hex_selected_addr = None;
         self.scroll_to_evidence = true;
@@ -1227,6 +1271,20 @@ impl SleuthreApp {
         if self.cfg_target == target {
             return;
         }
+        // A raw snippet has no function record. Keep its graph while selecting
+        // instructions already in it, including branches back to earlier blocks.
+        if let Some(address) = self.focused_address
+            && target == Some(address)
+            && self.function_at_cursor().is_none()
+            && self.current_cfg.as_ref().is_some_and(|cfg| {
+                cfg.graph
+                    .node_weights()
+                    .any(|block| block.instructions.contains(&address))
+            })
+        {
+            return;
+        }
+        self.revealed_graph = None;
         self.cfg_target = target;
         self.current_cfg = None;
         if let (Some(project), Some(disasm), Some(entry)) = (&self.project, &self.disasm, target) {
@@ -1313,7 +1371,22 @@ impl SleuthreApp {
         if target.is_some() && target == self.decompiled_target {
             return;
         }
+        // Raw code can have no function record. Selecting a mapped statement
+        // inside that snippet should keep the existing decompilation visible.
+        if self.decompiled_target.is_some()
+            && self.focused_address.is_some()
+            && let Some(address) = target
+            && address == self.cursor()
+            && self.function_at_cursor().is_none()
+            && self.decompiled_code.annotations.iter().any(|a| {
+                matches!(a.kind,
+                re_core::il::hlil::AnnotationKind::Instruction(origin) if origin == address)
+            })
+        {
+            return;
+        }
         self.decompiled_target = target;
+        self.revealed_pseudocode = None;
         self.decompiled_code = Default::default();
         let (Some(project), Some(disasm), Some(entry)) = (&mut self.project, &self.disasm, target)
         else {
@@ -1532,11 +1605,15 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {text}"));
+        click_at(app, ctx, 800.0, pos);
+    }
+
+    fn click_at(app: &mut SleuthreApp, ctx: &egui::Context, width: f32, pos: egui::Pos2) {
         for pressed in [true, false] {
             draw(
                 app,
                 ctx,
-                800.0,
+                width,
                 vec![
                     egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
@@ -1883,11 +1960,294 @@ mod tests {
         assert!(!app.command_bar_active);
     }
 
+    fn compare_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::F5,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }
+    }
+
+    #[test]
+    fn compare_reuses_tabs_and_keeps_both_visible_at_different_widths() {
+        for width in [800.0, 1280.0] {
+            let mut app = fixture();
+            let ctx = egui::Context::default();
+            app.focus_or_open_tab(Tab::Decompiler);
+            app.focus_or_open_tab(Tab::Strings);
+            draw(&mut app, &ctx, width, vec![]);
+            draw(&mut app, &ctx, width, vec![compare_key()]);
+            draw(&mut app, &ctx, width, vec![]);
+            let rect = |app: &SleuthreApp, tab| {
+                let path = app.dock_state.find_tab(&tab).unwrap();
+                let leaf = app.dock_state.leaf(path.node_path()).unwrap();
+                assert_eq!(leaf.active, path.tab);
+                leaf.viewport
+            };
+            let listing = rect(&app, Tab::Disassembly);
+            let pseudo = rect(&app, Tab::Decompiler);
+            if width == 800.0 {
+                assert!(listing.bottom() < pseudo.top());
+            } else {
+                assert!(listing.right() < pseudo.left());
+            }
+            app.compare_requested = Some(CodeComparison::Pair);
+            draw(&mut app, &ctx, width, vec![]);
+            assert_eq!(rect(&app, Tab::Disassembly), listing);
+            assert_eq!(rect(&app, Tab::Decompiler), pseudo);
+            assert_eq!(app.dock_state.iter_all_tabs().count(), 3);
+            assert!(app.dock_state.find_tab(&Tab::Strings).is_some());
+        }
+    }
+
+    #[test]
+    fn graph_comparison_reuses_existing_panes_and_other_tabs() {
+        for width in [800.0, 1280.0] {
+            let mut app = fixture();
+            let ctx = egui::Context::default();
+            app.focus_or_open_tab(Tab::Graph);
+            app.focus_or_open_tab(Tab::Strings);
+            app.compare_requested = Some(CodeComparison::Pair);
+            draw(&mut app, &ctx, width, vec![]);
+            let mut previous = None;
+            for _ in 0..2 {
+                app.compare_requested = Some(CodeComparison::WithGraph);
+                draw(&mut app, &ctx, width, vec![]);
+                draw(&mut app, &ctx, width, vec![]);
+                let panes = [Tab::Disassembly, Tab::Graph, Tab::Decompiler].map(|tab| {
+                    let path = app.dock_state.find_tab(&tab).unwrap();
+                    let leaf = app.dock_state.leaf(path.node_path()).unwrap();
+                    assert_eq!(leaf.active, path.tab);
+                    assert!(leaf.viewport.height() > 45.0);
+                    leaf.viewport
+                });
+                assert!(panes[0].bottom() < panes[1].top());
+                assert!(!panes[2].intersects(panes[0]) && !panes[2].intersects(panes[1]));
+                if let Some(old) = previous {
+                    assert_eq!(panes, old);
+                }
+                previous = Some(panes);
+                assert_eq!(app.dock_state.iter_all_tabs().count(), 4);
+                assert!(app.dock_state.find_tab(&Tab::Strings).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn graph_row_selects_exact_instruction_then_follows_reference() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let width = 1280.0;
+        app.graph_zoom = 0.9;
+        app.compare_requested = Some(CodeComparison::WithGraph);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let path = app.dock_state.find_tab(&Tab::Graph).unwrap();
+        let graph = app.dock_state.leaf(path.node_path()).unwrap().viewport;
+        let call = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text().starts_with("14000100B  call")
+                        && graph.contains(t.visual_bounding_rect().center()) =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("call inside first block");
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        click_at(&mut app, &ctx, width, call);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.cursor(), 0x14000100b);
+        assert_eq!(app.current_address, 0x140001000);
+        assert_eq!(app.cfg_target, Some(0x140001000));
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Line 7"))
+        );
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect.contains(call) && r.fill == app.syntax.selection_bg))
+        );
+        click_at(&mut app, &ctx, width, call);
+        assert_eq!(app.cursor(), 0x140003038);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x14000100b)
+        );
+    }
+
+    #[test]
+    fn pseudocode_selection_reveals_instruction_in_offscreen_graph_block() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let width = 1280.0;
+        app.compare_requested = Some(CodeComparison::WithGraph);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let path = app.dock_state.find_tab(&Tab::Graph).unwrap();
+        let graph = app.dock_state.leaf(path.node_path()).unwrap().viewport;
+        let selection_bg = app.syntax.selection_bg;
+        let visible_return = |frame: &egui::FullOutput| {
+            frame.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                let rect = t.visual_bounding_rect();
+                (t.galley.text().starts_with("140001015  ret")
+                    && graph.intersect(s.clip_rect).contains_rect(rect))
+                .then_some(rect.center())
+            })
+        };
+        assert!(visible_return(&frame).is_none());
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("// Decompiled") => {
+                    Some(t.pos + t.galley.rows[7].rect().center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, width, pos);
+        assert_eq!(app.cursor(), 0x140001015);
+        for _ in 0..35 {
+            let frame = draw(&mut app, &ctx, width, vec![]);
+            if let Some(center) = visible_return(&frame) {
+                assert!(frame.shapes.iter().any(|band| matches!(&band.shape,
+                    egui::Shape::Rect(r) if r.rect.contains(center) && r.fill == selection_bg)));
+                return;
+            }
+        }
+        panic!("Return instruction did not come into view");
+    }
+
+    #[test]
+    fn compare_reveals_offscreen_selection_in_both_panes() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.decompile_current_function();
+        let code = &app.decompiled_code;
+        let (address, line) = code
+            .annotations
+            .iter()
+            .rev()
+            .find_map(|ann| match ann.kind {
+                re_core::il::hlil::AnnotationKind::Instruction(a) => {
+                    Some((a, code.text[..ann.start].lines().count()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(line > 30);
+        let prefix = format!("{address:08X} ");
+        app.select_instruction(address);
+        app.compare_requested = Some(CodeComparison::Pair);
+        for _ in 0..35 {
+            let frame = draw(&mut app, &ctx, 1280.0, vec![]);
+            let mut listing_visible = false;
+            let mut source_visible = false;
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text().starts_with(&prefix) {
+                        listing_visible |=
+                            shape.clip_rect.contains(t.visual_bounding_rect().center());
+                    } else if t.galley.text().starts_with("// Decompiled") {
+                        let pos = t.pos + t.galley.rows[line].rect().center().to_vec2();
+                        source_visible = shape.clip_rect.y_range().contains(pos.y);
+                    }
+                }
+            }
+            if listing_visible && source_visible {
+                return;
+            }
+        }
+        panic!(
+            "Selection at {address:08X}, line {} stayed offscreen",
+            line + 1
+        );
+    }
+
+    #[test]
+    fn compare_links_instructions_and_source_lines_in_both_directions() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let width = 1280.0;
+        app.compare_requested = Some(CodeComparison::Pair);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let has_label = |frame: &egui::FullOutput, label: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+        };
+        assert!(has_label(&frame, "No matching statement"));
+        let row = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("140001015 ") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, width, row);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.cursor(), 0x140001015);
+        assert!(has_label(&frame, "Line 8"));
+        let call = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("// Decompiled") => {
+                    let row = &t.galley.rows[6];
+                    Some(t.pos + row.rect().center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Separate the listing click from the double-click on the symbol.
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        draw(&mut app, &ctx, width, vec![]);
+        click_at(&mut app, &ctx, width, call);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.cursor(), 0x14000100b);
+        assert_eq!(app.current_address, 0x140001000);
+        assert!(has_label(&frame, "Line 7"));
+        click_at(&mut app, &ctx, width, call);
+        assert_eq!(app.cursor(), 0x140003038);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(0x14000100b)
+        );
+    }
+
     #[test]
     fn short_code_segment_displays_the_entry_instructions() {
         let mut app = fixture();
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| app.show_disassembly(ui))
+        ctx.run_ui(Default::default(), |ui| app.show_disassembly(ui, false))
             .textures_delta
             .clear();
         assert_eq!(
@@ -1904,9 +2264,11 @@ mod tests {
         assert!(app.decompiled_code.text.contains("entry_point"));
         app.follow_reference(app.current_address, 0x140002000);
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| app.show_decompiler(ui))
-            .textures_delta
-            .clear();
+        ctx.run_ui(Default::default(), |ui| {
+            app.show_decompiler(ui, false, false)
+        })
+        .textures_delta
+        .clear();
         assert!(!app.decompiled_code.text.contains("entry_point"));
         assert!(app.decompiled_code.annotations.is_empty());
     }

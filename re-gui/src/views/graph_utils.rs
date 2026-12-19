@@ -3,11 +3,72 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub enum GraphLine {
+    Text(String),
+    Instruction {
+        address: u64,
+        mnemonic: String,
+        operands: String,
+        colors: (egui::Color32, egui::Color32),
+    },
+}
+
+impl GraphLine {
+    fn width_chars(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Instruction {
+                address,
+                mnemonic,
+                operands,
+                ..
+            } => {
+                let digits = (u64::BITS - address.leading_zeros()).div_ceil(4) as usize;
+                digits.max(8) + 2 + mnemonic.len().max(7) + 1 + operands.len()
+            }
+        }
+    }
+
+    fn job(
+        &self,
+        font: egui::FontId,
+        syntax: &crate::theme::SyntaxColors,
+        cursor: u64,
+        dimmed: bool,
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::default();
+        let mut append = |text: &str, color| {
+            let color = if dimmed { syntax.text_dim } else { color };
+            job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
+        };
+        match self {
+            Self::Text(text) => append(text, syntax.text),
+            Self::Instruction {
+                address,
+                mnemonic,
+                operands,
+                colors,
+            } => {
+                append(
+                    &format!("{address:08X}  "),
+                    if *address == cursor {
+                        syntax.link
+                    } else {
+                        syntax.address
+                    },
+                );
+                append(&format!("{mnemonic:<7} "), colors.0);
+                append(operands, colors.1);
+            }
+        }
+        job
+    }
+}
+
 pub struct GraphNode {
     pub title: String,
-    pub lines: Vec<String>,
+    pub lines: Vec<GraphLine>,
     pub address: u64,
-    pub instruction_addresses: Vec<u64>,
 }
 
 pub struct GraphEdge {
@@ -16,7 +77,13 @@ pub struct GraphEdge {
     pub label: Option<String>,
 }
 
+pub struct GraphClick {
+    pub address: u64,
+    pub follow: bool,
+}
+
 pub struct GenericGraph {
+    pub reveal_selection: bool,
     pub graph: DiGraph<GraphNode, GraphEdge>,
     pub entry_node: Option<NodeIndex>,
 }
@@ -25,6 +92,7 @@ impl GenericGraph {
     pub fn new() -> Self {
         Self {
             graph: DiGraph::new(),
+            reveal_selection: false,
             entry_node: None,
         }
     }
@@ -50,6 +118,7 @@ impl GenericGraph {
             },
             fit,
         )
+        .map(|click| click.address)
     }
 
     pub fn zoom_controls(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
@@ -76,8 +145,8 @@ impl GenericGraph {
         current_addr: u64,
         options: &crate::app::GraphOptions,
         fit: bool,
-    ) -> Option<u64> {
-        let mut jump_to = None;
+    ) -> Option<GraphClick> {
+        let mut selection = None;
 
         if self.graph.node_count() == 0 {
             ui.label("Empty graph.");
@@ -137,10 +206,13 @@ impl GenericGraph {
         let mut node_sizes: HashMap<NodeIndex, egui::Vec2> = HashMap::new();
         for node_idx in self.graph.node_indices() {
             let node = &self.graph[node_idx];
-            let max_chars = node
-                .title
-                .len()
-                .max(node.lines.iter().map(|l| l.len()).max().unwrap_or(0));
+            let max_chars = node.title.len().max(
+                node.lines
+                    .iter()
+                    .map(GraphLine::width_chars)
+                    .max()
+                    .unwrap_or(0),
+            );
             let content_w = max_chars as f32 * char_width + node_padding;
             let w = content_w.max(min_node_width) * zoom_val;
             let h = (node.lines.len() as f32 * 19.0 * zoom_val) + 28.0 * zoom_val;
@@ -237,13 +309,15 @@ impl GenericGraph {
 
                 let node_data = &self.graph[node_idx];
                 if node_data.address == current_addr
-                    || node_data.instruction_addresses.contains(&current_addr)
+                    || node_data.lines.iter().any(|line| matches!(line, GraphLine::Instruction { address, .. } if *address == current_addr))
                 {
                     selected_node = Some(node_idx);
                 }
             }
 
-            let mouse_pos = response.hover_pos();
+            let mouse_pos = ui
+                .input(|input| input.pointer.hover_pos())
+                .filter(|pos| response.contains_pointer() && ui.clip_rect().contains(*pos));
             let hovered_node = mouse_pos.and_then(|mp| {
                 node_rects
                     .iter()
@@ -476,7 +550,10 @@ impl GenericGraph {
                 let rect = node_rects[&node_idx];
                 let node = &self.graph[node_idx];
 
-                let is_dimmed = active_node.is_some() && !highlight_nodes.contains(&node_idx);
+                let selected = Some(node_idx) == selected_node;
+                // Keep the selected row legible while inspecting another path.
+                let is_dimmed =
+                    !selected && active_node.is_some() && !highlight_nodes.contains(&node_idx);
                 let bg_color = if is_dimmed {
                     let c = syntax.block_bg;
                     egui::Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), 100)
@@ -484,7 +561,7 @@ impl GenericGraph {
                     syntax.block_bg
                 };
 
-                let border = if Some(node_idx) == active_node {
+                let border = if selected || Some(node_idx) == active_node {
                     egui::Stroke::new(2.0 * zoom_val, syntax.link)
                 } else {
                     egui::Stroke::new(1.0 * zoom_val, syntax.block_border)
@@ -493,11 +570,14 @@ impl GenericGraph {
                 painter.rect_filled(rect, 4.0, bg_color);
                 painter.rect_stroke(rect, 4.0, border, egui::StrokeKind::Outside);
 
-                // Check for click to navigate
-                let node_resp =
-                    ui.interact(rect, ui.scope_id().with(node_idx), egui::Sense::click());
+                let node_resp = ui
+                    .interact(rect, ui.scope_id().with(node_idx), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if node_resp.clicked() {
-                    jump_to = Some(node.address);
+                    selection = Some(GraphClick {
+                        address: node.address,
+                        follow: false,
+                    });
                 }
 
                 painter.text(
@@ -509,21 +589,49 @@ impl GenericGraph {
                 );
 
                 for (i, line) in node.lines.iter().enumerate() {
-                    painter.text(
-                        rect.min
-                            + egui::vec2(
-                                4.0 * zoom_val,
-                                22.0 * zoom_val + i as f32 * 19.0 * zoom_val,
-                            ),
-                        egui::Align2::LEFT_TOP,
-                        line,
-                        egui::FontId::monospace(13.0 * zoom_val),
-                        if is_dimmed {
-                            syntax.text_dim
-                        } else {
-                            syntax.text
-                        },
+                    let row = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(2.0, 20.0 + i as f32 * 19.0) * zoom_val,
+                        egui::vec2(rect.width() - 4.0 * zoom_val, 19.0 * zoom_val),
                     );
+                    if let GraphLine::Instruction { address, .. } = *line {
+                        let hovered = node_resp.hover_pos().is_some_and(|p| row.contains(p));
+                        if node_resp.clicked()
+                            && node_resp
+                                .interact_pointer_pos()
+                                .is_some_and(|p| row.contains(p))
+                        {
+                            selection = Some(GraphClick {
+                                address,
+                                // Two quick clicks on different rows share a block ID.
+                                follow: address == current_addr && node_resp.double_clicked(),
+                            });
+                        }
+                        if address == current_addr {
+                            if self.reveal_selection && !fit {
+                                // Keep the address visible even in a very wide block.
+                                let clip = ui.clip_rect();
+                                let mut target = row;
+                                target.max.x =
+                                    target.right().min(target.left() + clip.width() * 0.9);
+                                if !clip.contains_rect(target) {
+                                    ui.scroll_to_rect(target, Some(egui::Align::Center));
+                                }
+                            }
+                            painter.rect_filled(row, 2.0, syntax.selection_bg);
+                            painter.vline(
+                                row.left() + zoom_val,
+                                row.y_range(),
+                                egui::Stroke::new(3.0 * zoom_val, syntax.link),
+                            );
+                        } else if hovered {
+                            painter.rect_filled(row, 2.0, syntax.selection_bg.gamma_multiply(0.55));
+                        }
+                    }
+                    if !painter.clip_rect().intersects(row) {
+                        continue;
+                    }
+                    let job = line.job(egui::FontId::monospace(13.0 * zoom_val), syntax, current_addr, is_dimmed);
+                    painter.galley(row.min + egui::vec2(4.0, 2.0) * zoom_val, painter.layout_job(job), syntax.text);
                 }
             }
 
@@ -567,11 +675,7 @@ impl GenericGraph {
                             ),
                             egui::vec2((size.x * scale).max(2.0), (size.y * scale).max(1.0)),
                         );
-                        let color = if self.graph[node_idx].address == current_addr
-                            || self.graph[node_idx]
-                                .instruction_addresses
-                                .contains(&current_addr)
-                        {
+                        let color = if Some(node_idx) == selected_node {
                             syntax.link
                         } else {
                             egui::Color32::from_rgb(100, 100, 100)
@@ -582,7 +686,7 @@ impl GenericGraph {
             }
         });
 
-        jump_to
+        selection
     }
 }
 
