@@ -680,14 +680,14 @@ fn prune_unreachable_statements(stmts: &mut Vec<HlilStmt>) {
     let mut result = Vec::with_capacity(stmts.len());
     let mut dead = false;
     for mut stmt in std::mem::take(stmts) {
-        if matches!(stmt, HlilStmt::Label(_)) {
+        if matches!(stmt.statement(), HlilStmt::Label(_)) {
             dead = false;
         } else if dead {
             continue;
         }
 
         // Recurse into nested bodies of kept statements.
-        match &mut stmt {
+        match stmt.statement_mut() {
             HlilStmt::If {
                 then_body,
                 else_body,
@@ -710,7 +710,7 @@ fn prune_unreachable_statements(stmts: &mut Vec<HlilStmt>) {
         }
 
         let terminates = matches!(
-            stmt,
+            stmt.statement(),
             HlilStmt::Return(_)
                 | HlilStmt::Goto(_)
                 | HlilStmt::IndirectGoto(_)
@@ -742,7 +742,7 @@ fn eliminate_redundant_gotos(stmts: &mut Vec<HlilStmt>) {
     // First recurse so inner bodies are simplified before we look across the
     // boundary between a body's tail and the following label.
     for stmt in stmts.iter_mut() {
-        match stmt {
+        match stmt.statement_mut() {
             HlilStmt::If {
                 then_body,
                 else_body,
@@ -769,13 +769,13 @@ fn eliminate_redundant_gotos(stmts: &mut Vec<HlilStmt>) {
     // first `Label` reachable as the next statement.
     let mut i = 0;
     while i < stmts.len() {
-        let next_label = match stmts.get(i + 1) {
+        let next_label = match stmts.get(i + 1).map(HlilStmt::statement) {
             Some(HlilStmt::Label(addr)) => Some(*addr),
             _ => None,
         };
 
         // Shape 1: bare `goto L;` right before `L:`.
-        if let HlilStmt::Goto(addr) = &stmts[i]
+        if let HlilStmt::Goto(addr) = stmts[i].statement()
             && next_label == Some(*addr)
         {
             stmts.remove(i);
@@ -788,7 +788,7 @@ fn eliminate_redundant_gotos(stmts: &mut Vec<HlilStmt>) {
             then_body,
             else_body,
             ..
-        } = &mut stmts[i]
+        } = stmts[i].statement_mut()
             && let Some(label) = next_label
         {
             drop_trailing_goto_to(then_body, label);
@@ -801,7 +801,7 @@ fn eliminate_redundant_gotos(stmts: &mut Vec<HlilStmt>) {
 
 /// Drop a `goto label` that is the last statement of `body`.
 fn drop_trailing_goto_to(body: &mut Vec<HlilStmt>, label: u64) {
-    if let Some(HlilStmt::Goto(addr)) = body.last()
+    if let Some(HlilStmt::Goto(addr)) = body.last().map(HlilStmt::statement)
         && *addr == label
     {
         body.pop();
@@ -824,7 +824,7 @@ fn remove_unused_labels(stmts: &mut Vec<HlilStmt>) {
 
     // Recurse
     for stmt in stmts {
-        match stmt {
+        match stmt.statement_mut() {
             HlilStmt::If {
                 then_body,
                 else_body,
@@ -852,7 +852,7 @@ fn remove_unused_labels(stmts: &mut Vec<HlilStmt>) {
 
 fn collect_used_labels(stmts: &[HlilStmt], used: &mut HashSet<u64>) {
     for stmt in stmts {
-        match stmt {
+        match stmt.statement() {
             HlilStmt::Goto(addr) => {
                 used.insert(*addr);
             }
@@ -889,27 +889,29 @@ fn fold_return_values(stmts: &mut Vec<HlilStmt>) {
             if let HlilStmt::Assign {
                 dest: HlilExpr::Var(name),
                 ..
-            } = &stmts[i]
+            } = stmts[i].statement()
             {
-                name.starts_with("result") && matches!(&stmts[i + 1], HlilStmt::Return(None))
+                name.starts_with("result")
+                    && matches!(stmts[i + 1].statement(), HlilStmt::Return(None))
             } else {
                 false
             }
         };
         if should_fold {
-            let src = if let HlilStmt::Assign { src, .. } = &stmts[i] {
+            let src = if let HlilStmt::Assign { src, .. } = stmts[i].statement() {
                 src.clone()
             } else {
                 unreachable!()
             };
-            stmts[i] = HlilStmt::Return(Some(src));
-            stmts.remove(i + 1);
+            let ret = stmts.remove(i + 1);
+            *stmts[i].statement_mut() = HlilStmt::Return(Some(src));
+            stmts[i].merge_origins(&ret);
         }
         i += 1;
     }
     // Recurse into nested bodies.
     for stmt in stmts.iter_mut() {
-        match stmt {
+        match stmt.statement_mut() {
             HlilStmt::If {
                 then_body,
                 else_body,
@@ -945,23 +947,26 @@ fn detect_for_loops(stmts: &mut Vec<HlilStmt>) {
     let mut i = 0;
     while i + 1 < stmts.len() {
         // Pattern: Assign followed by While whose body ends with an Assign
-        let should_convert = matches!(&stmts[i], HlilStmt::Assign { .. })
-            && matches!(&stmts[i + 1], HlilStmt::While { body, .. } if body.len() >= 2 && matches!(body.last(), Some(HlilStmt::Assign { .. })));
+        let should_convert = matches!(stmts[i].statement(), HlilStmt::Assign { .. })
+            && matches!(stmts[i + 1].statement(), HlilStmt::While { body, .. } if body.len() >= 2 && matches!(body.last().map(HlilStmt::statement), Some(HlilStmt::Assign { .. })));
 
         if should_convert {
-            let init = Box::new(stmts[i].clone());
-            if let HlilStmt::While { cond, body } = &stmts[i + 1] {
-                let update = Box::new(body.last().unwrap().clone());
+            let init = Box::new(stmts[i].statement().clone());
+            if let HlilStmt::While { cond, body } = stmts[i + 1].statement() {
+                let update = body.last().expect("loop body length checked above");
+                let update = Box::new(update.clone());
                 let loop_body = body[..body.len() - 1].to_vec();
                 let cond = cond.clone();
 
-                stmts[i] = HlilStmt::For {
+                let loop_stmt = stmts.remove(i + 1);
+                stmts[i].merge_origins(&loop_stmt);
+                stmts[i].merge_origins(&update);
+                *stmts[i].statement_mut() = HlilStmt::For {
                     init,
                     cond,
                     update,
                     body: loop_body,
                 };
-                stmts.remove(i + 1);
                 continue;
             }
         }
@@ -970,7 +975,7 @@ fn detect_for_loops(stmts: &mut Vec<HlilStmt>) {
 
     // Recurse into nested structures
     for stmt in stmts.iter_mut() {
-        match stmt {
+        match stmt.statement_mut() {
             HlilStmt::If {
                 then_body,
                 else_body,
@@ -1031,6 +1036,7 @@ fn lift_stack_refs_in_stmt(
     stmt: &mut HlilStmt,
     stack_map: &HashMap<(StackBase, i64), StackVariable>,
 ) {
+    let stmt = stmt.statement_mut();
     match stmt {
         HlilStmt::Assign { dest, src } => {
             lift_stack_refs_in_expr(dest, stack_map);
@@ -1109,7 +1115,8 @@ fn lift_stack_refs_in_stmt(
             }
             lift_stack_refs(default, stack_map);
         }
-        HlilStmt::Break
+        HlilStmt::Located { .. }
+        | HlilStmt::Break
         | HlilStmt::Continue
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
@@ -1184,7 +1191,7 @@ fn resolve_symbols(stmts: &mut [HlilStmt], symbols: &HashMap<u64, String>) {
 }
 
 fn resolve_symbols_in_stmt(stmt: &mut HlilStmt, symbols: &HashMap<u64, String>) {
-    match stmt {
+    match stmt.statement_mut() {
         HlilStmt::Assign { dest, src } => {
             resolve_symbols_in_expr(dest, symbols);
             resolve_symbols_in_expr(src, symbols);
@@ -1240,7 +1247,8 @@ fn resolve_symbols_in_stmt(stmt: &mut HlilStmt, symbols: &HashMap<u64, String>) 
             }
             resolve_symbols(default, symbols);
         }
-        HlilStmt::Break
+        HlilStmt::Located { .. }
+        | HlilStmt::Break
         | HlilStmt::Continue
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
@@ -1294,6 +1302,7 @@ fn resolve_globals(stmts: &mut [HlilStmt], types: &TypeManager) {
 }
 
 fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
+    let stmt = stmt.statement_mut();
     match stmt {
         HlilStmt::Store { addr, value } => {
             resolve_globals_in_expr(addr, types);
@@ -1350,7 +1359,8 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
             }
             resolve_globals(default, types);
         }
-        HlilStmt::Break
+        HlilStmt::Located { .. }
+        | HlilStmt::Break
         | HlilStmt::Continue
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
@@ -1545,7 +1555,7 @@ fn infer_types_in_stmt(
     inferred_types: &mut HashMap<String, TypeRef>,
     types: &TypeManager,
 ) {
-    match stmt {
+    match stmt.statement() {
         HlilStmt::Assign { dest, src } => {
             // Propagate type from src to dest
             if let HlilExpr::Var(name) = dest
@@ -1612,7 +1622,8 @@ fn infer_types_in_stmt(
             }
             infer_local_types(default, inferred_types, types);
         }
-        HlilStmt::Break
+        HlilStmt::Located { .. }
+        | HlilStmt::Break
         | HlilStmt::Continue
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
@@ -1700,7 +1711,7 @@ fn infer_types_in_expr(
 
 fn collect_ssa_vars_stmts(stmts: &[HlilStmt], found: &mut HashSet<String>) {
     for stmt in stmts {
-        match stmt {
+        match stmt.statement() {
             HlilStmt::Assign { dest, src } => {
                 collect_ssa_vars_expr(dest, found);
                 collect_ssa_vars_expr(src, found);
@@ -1756,7 +1767,8 @@ fn collect_ssa_vars_stmts(stmts: &[HlilStmt], found: &mut HashSet<String>) {
                 }
                 collect_ssa_vars_stmts(default, found);
             }
-            HlilStmt::Break
+            HlilStmt::Located { .. }
+            | HlilStmt::Break
             | HlilStmt::Continue
             | HlilStmt::Label(_)
             | HlilStmt::Goto(_)
@@ -1824,6 +1836,15 @@ pub fn structure_function_ex(
     memory: &crate::memory::MemoryMap,
     arch: crate::arch::Architecture,
 ) -> StructuredFunction {
+    structure_with_origins(func, memory, arch, false)
+}
+
+fn structure_with_origins(
+    func: &MlilFunction,
+    memory: &crate::memory::MemoryMap,
+    arch: crate::arch::Architecture,
+    track_origins: bool,
+) -> StructuredFunction {
     let mut jump_targets = HashSet::new();
     for inst in &func.instructions {
         for stmt in &inst.stmts {
@@ -1874,7 +1895,10 @@ pub fn structure_function_ex(
 
     let mut stmts = structure_range(
         &func.instructions,
-        &ControlFlowContext::default(),
+        &ControlFlowContext {
+            track_origins,
+            ..Default::default()
+        },
         &jump_targets,
         &dispatches,
     );
@@ -1896,6 +1920,7 @@ fn structure_range(
 
     while i < insts.len() {
         let inst = &insts[i];
+        let located = |stmt| ctx.locate(inst.address, stmt);
 
         // Emit label if this address is a jump target
         if jump_targets.contains(&inst.address) {
@@ -1906,7 +1931,7 @@ fn structure_range(
         // blocks; the blocks themselves are emitted where the walk reaches
         // them, labeled because their addresses are jump targets.
         if let Some(dispatch) = dispatches.get(&inst.address) {
-            stmts.push(HlilStmt::Switch {
+            stmts.push(located(HlilStmt::Switch {
                 cond: hlil::mlil_to_hlil_expr(&dispatch.index),
                 cases: dispatch
                     .targets
@@ -1915,7 +1940,7 @@ fn structure_range(
                     .map(|(n, &target)| (n as u64, vec![HlilStmt::Goto(target)]))
                     .collect(),
                 default: vec![],
-            });
+            }));
             i += 1;
             continue;
         }
@@ -1933,6 +1958,7 @@ fn structure_range(
             };
 
             let loop_ctx = ControlFlowContext {
+                track_origins: ctx.track_origins,
                 loop_head: Some(head_addr),
                 loop_exit: exit_addr,
             };
@@ -1944,7 +1970,10 @@ fn structure_range(
                 dispatches,
             );
             let cond = hlil::mlil_to_hlil_expr(&back_branch.cond);
-            stmts.push(HlilStmt::DoWhile { body, cond });
+            stmts.push(ctx.locate(
+                insts[back_branch.branch_idx].address,
+                HlilStmt::DoWhile { body, cond },
+            ));
             i = back_branch.branch_idx + 1;
             continue;
         }
@@ -1961,13 +1990,14 @@ fn structure_range(
             let cond = negate_branch_condition(hlil::mlil_to_hlil_expr(&branch_stmt.0));
 
             let loop_ctx = ControlFlowContext {
+                track_origins: ctx.track_origins,
                 loop_head: Some(insts[i].address),
                 loop_exit: Some(*exit_addr),
             };
 
             let body =
                 structure_range(&insts[i + 1..eidx - 1], &loop_ctx, jump_targets, dispatches);
-            stmts.push(HlilStmt::While { cond, body });
+            stmts.push(located(HlilStmt::While { cond, body }));
             i = eidx;
             continue;
         }
@@ -1993,27 +2023,27 @@ fn structure_range(
                     structure_range(&insts[taken_idx..join_idx], ctx, jump_targets, dispatches);
                 let else_body =
                     structure_range(&insts[i + 1..taken_idx - 1], ctx, jump_targets, dispatches);
-                stmts.push(HlilStmt::If {
+                stmts.push(located(HlilStmt::If {
                     cond,
                     then_body,
                     else_body,
-                });
+                }));
                 i = join_idx;
             } else {
                 let then_body =
                     structure_range(&insts[i + 1..taken_idx], ctx, jump_targets, dispatches);
-                stmts.push(HlilStmt::If {
+                stmts.push(located(HlilStmt::If {
                     cond: negate_branch_condition(cond),
                     then_body,
                     else_body: vec![],
-                });
+                }));
                 i = taken_idx;
             }
             continue;
         }
 
         // Default: lower each statement individually
-        stmts.extend(lower_mlil_stmts(&inst.stmts, ctx));
+        stmts.extend(lower_mlil_stmts(&inst.stmts, ctx).into_iter().map(located));
         i += 1;
     }
 
@@ -2651,8 +2681,22 @@ fn try_array_access(
 
 #[derive(Debug, Clone, Default)]
 struct ControlFlowContext {
+    track_origins: bool,
     loop_head: Option<u64>,
     loop_exit: Option<u64>,
+}
+
+impl ControlFlowContext {
+    fn locate(&self, address: u64, statement: HlilStmt) -> HlilStmt {
+        if self.track_origins {
+            HlilStmt::Located {
+                addresses: vec![address],
+                statement: Box::new(statement),
+            }
+        } else {
+            statement
+        }
+    }
 }
 
 /// Lower MLIL statements into HLIL statements.
@@ -2769,7 +2813,7 @@ pub fn decompile(
         .unwrap_or_default();
     let (mut info, stack_map) =
         analyze_function_signature(&mlil, instructions, arch, symbols, type_info, types, cc);
-    let structured = structure_function_ex(&mlil, memory, arch);
+    let structured = structure_with_origins(&mlil, memory, arch, true);
     let has_unresolved_indirect_jump = structured.has_unresolved_indirect_jump;
     let mut hlil_stmts = structured.stmts;
     detect_for_loops(&mut hlil_stmts);
@@ -2878,7 +2922,7 @@ fn resolve_vtable_calls_in_stmt(
     symbols: &HashMap<u64, String>,
     arch: crate::arch::Architecture,
 ) {
-    match stmt {
+    match stmt.statement_mut() {
         HlilStmt::Assign { src, .. } => {
             resolve_vtable_calls_in_expr(src, inferred_types, types, memory, symbols, arch);
         }
@@ -3093,7 +3137,7 @@ fn collect_struct_pointer_bases(stmts: &[HlilStmt]) -> HashSet<String> {
 }
 
 fn collect_offset_accesses_stmt(stmt: &HlilStmt, out: &mut HashMap<String, HashSet<u64>>) {
-    match stmt {
+    match stmt.statement() {
         HlilStmt::Assign { dest, src } => {
             collect_offset_accesses_expr(dest, out);
             collect_offset_accesses_expr(src, out);
@@ -3207,7 +3251,7 @@ fn fold_field_accesses_stmt(
     types: &TypeManager,
     struct_ptrs: &HashSet<String>,
 ) {
-    match stmt {
+    match stmt.statement_mut() {
         HlilStmt::Assign { dest, src } => {
             fold_field_accesses_expr(dest, type_info, inferred_types, types, struct_ptrs);
             fold_field_accesses_expr(src, type_info, inferred_types, types, struct_ptrs);
@@ -3269,7 +3313,8 @@ fn fold_field_accesses_stmt(
             }
             fold_field_accesses_inner(default, type_info, inferred_types, types, struct_ptrs);
         }
-        HlilStmt::Break
+        HlilStmt::Located { .. }
+        | HlilStmt::Break
         | HlilStmt::Continue
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
@@ -3383,7 +3428,7 @@ fn combine_nested_if_statements(stmts: &mut [HlilStmt]) {
             cond,
             then_body,
             else_body,
-        } = &mut stmts[i]
+        } = stmts[i].statement_mut()
         {
             combine_nested_if_statements(then_body);
             combine_nested_if_statements(else_body);
@@ -3395,7 +3440,7 @@ fn combine_nested_if_statements(stmts: &mut [HlilStmt]) {
                     cond: inner_cond,
                     then_body: inner_then,
                     else_body: inner_else,
-                } = &then_body[0]
+                } = then_body[0].statement()
                 && inner_else.is_empty()
             {
                 let combined_cond = HlilExpr::BinOp {
@@ -3404,8 +3449,9 @@ fn combine_nested_if_statements(stmts: &mut [HlilStmt]) {
                     right: Box::new(inner_cond.clone()),
                 };
                 let new_then = inner_then.clone();
-                *stmts[i].as_if_mut().unwrap().0 = combined_cond;
-                *stmts[i].as_if_mut().unwrap().1 = new_then;
+                *cond = combined_cond;
+                let inner = std::mem::replace(then_body, new_then);
+                stmts[i].merge_origins(&inner[0]);
                 // Don't increment i, try to combine again if there's another level
                 continue;
             }
@@ -3415,14 +3461,9 @@ fn combine_nested_if_statements(stmts: &mut [HlilStmt]) {
 }
 
 impl HlilStmt {
-    fn as_if_mut(&mut self) -> Option<(&mut HlilExpr, &mut Vec<HlilStmt>, &mut Vec<HlilStmt>)> {
-        match self {
-            HlilStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => Some((cond, then_body, else_body)),
-            _ => None,
+    fn merge_origins(&mut self, other: &Self) {
+        if let Self::Located { addresses, .. } = self {
+            addresses.extend_from_slice(other.origins());
         }
     }
 }
@@ -4031,6 +4072,86 @@ mod tests {
         );
         assert!(!code.text.contains("retry_count"), "leaked: {}", code.text);
         assert!(code.text.contains("var_8"), "expected heuristic name");
+    }
+
+    #[test]
+    fn statement_origins_survive_folding_without_turning_into_links() {
+        let code = decompile(
+            "résultat",
+            &[
+                make_insn(0x1000, "mov", "eax, 42"),
+                make_insn(0x1005, "ret", ""),
+            ],
+            crate::arch::Architecture::X86_64,
+            &HashMap::new(),
+            None,
+            &TypeManager::default(),
+            &crate::memory::MemoryMap::default(),
+            &HashMap::new(),
+        );
+        let origins: Vec<_> = code
+            .annotations
+            .iter()
+            .filter_map(|ann| {
+                if let hlil::AnnotationKind::Instruction(address) = ann.kind {
+                    Some((address, code.text[ann.start..ann.end].trim()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(origins.len(), 2, "{code:?}");
+        assert_eq!(origins[0].0, 0x1000);
+        assert_eq!(origins[1].0, 0x1005);
+        assert!(origins[0].1.starts_with("return "));
+        assert_eq!(origins[0].1, origins[1].1);
+        assert!(code.dependencies().0.is_empty());
+    }
+
+    #[test]
+    fn nested_statements_map_to_their_own_lines() {
+        let ctx = ControlFlowContext {
+            track_origins: true,
+            ..Default::default()
+        };
+        let mut stmts = vec![ctx.locate(
+            0x10,
+            HlilStmt::If {
+                cond: HlilExpr::Const(1),
+                then_body: vec![ctx.locate(
+                    0x20,
+                    HlilStmt::If {
+                        cond: HlilExpr::Const(2),
+                        then_body: vec![ctx.locate(
+                            0x30,
+                            HlilStmt::DoWhile {
+                                cond: HlilExpr::Const(3),
+                                body: vec![ctx.locate(0x24, HlilStmt::Break)],
+                            },
+                        )],
+                        else_body: vec![],
+                    },
+                )],
+                else_body: vec![],
+            },
+        )];
+        combine_nested_if_statements(&mut stmts);
+        let code = hlil::render_pseudocode("nested", &stmts);
+        let lines: HashMap<_, _> = code
+            .annotations
+            .iter()
+            .filter_map(|ann| {
+                if let hlil::AnnotationKind::Instruction(address) = ann.kind {
+                    Some((address, code.text[ann.start..ann.end].trim()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(lines[&0x10].starts_with("if ("));
+        assert_eq!(lines[&0x10], lines[&0x20]);
+        assert_eq!(lines[&0x24], "break;");
+        assert!(lines[&0x30].starts_with("} while ("));
     }
 
     #[test]

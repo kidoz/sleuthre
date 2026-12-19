@@ -60,6 +60,12 @@ pub enum HlilExpr {
 /// A high-level statement.
 #[derive(Debug, Clone)]
 pub enum HlilStmt {
+    /// Source instructions of a statement. Rewrites that merge statements keep
+    /// all their origins, while synthetic statements have no location.
+    Located {
+        addresses: Vec<u64>,
+        statement: Box<HlilStmt>,
+    },
     Assign {
         dest: HlilExpr,
         src: HlilExpr,
@@ -107,7 +113,30 @@ pub enum HlilStmt {
     Comment(String),
 }
 
-/// Information about a specific range of characters in the decompiled output.
+impl HlilStmt {
+    pub(crate) fn statement(&self) -> &Self {
+        match self {
+            Self::Located { statement, .. } => statement,
+            stmt => stmt,
+        }
+    }
+
+    pub(crate) fn statement_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Located { statement, .. } => statement,
+            stmt => stmt,
+        }
+    }
+
+    pub(crate) fn origins(&self) -> &[u64] {
+        match self {
+            Self::Located { addresses, .. } => addresses,
+            _ => &[],
+        }
+    }
+}
+
+/// A half-open range of UTF-8 byte offsets in the decompiled output.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceAnnotation {
     pub start: usize,
@@ -117,6 +146,8 @@ pub struct SourceAnnotation {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AnnotationKind {
+    /// Instruction that produced this statement, distinct from a link destination.
+    Instruction(u64),
     /// Jump to a function address.
     Function(u64),
     /// Jump to a global variable address.
@@ -573,7 +604,7 @@ fn format_c_integer_literal(v: u64) -> String {
 
 fn stmt_list_terminates(stmts: &[HlilStmt]) -> bool {
     matches!(
-        stmts.last(),
+        stmts.last().map(HlilStmt::statement),
         Some(HlilStmt::Return(_))
             | Some(HlilStmt::Break)
             | Some(HlilStmt::Continue)
@@ -582,8 +613,34 @@ fn stmt_list_terminates(stmts: &[HlilStmt]) -> bool {
 }
 
 fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
-    w.write_indent();
+    if !matches!(stmt, HlilStmt::Located { .. }) {
+        w.write_indent();
+    }
     match stmt {
+        HlilStmt::Located {
+            addresses,
+            statement,
+        } => {
+            let start = w.code.text.len();
+            write_stmt(w, statement);
+            // Highlight just the condition line of a control structure, never its body.
+            let rendered = w.code.text[start..].trim_end_matches('\n');
+            let offset = if matches!(statement.as_ref(), HlilStmt::DoWhile { .. }) {
+                rendered.rfind('\n').map_or(0, |i| i + 1)
+            } else {
+                0
+            };
+            let line = rendered[offset..].lines().next().unwrap_or_default();
+            if !line.is_empty() {
+                w.code
+                    .annotations
+                    .extend(addresses.iter().map(|&address| SourceAnnotation {
+                        start: start + offset,
+                        end: start + offset + line.len(),
+                        kind: AnnotationKind::Instruction(address),
+                    }));
+            }
+        }
         HlilStmt::Assign { dest, src } => {
             write_expr(w, dest);
             w.write(" = ");
@@ -755,7 +812,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
 }
 
 fn write_stmt_inline(w: &mut SourceWriter, stmt: &HlilStmt) {
-    match stmt {
+    match stmt.statement() {
         HlilStmt::Assign { dest, src } => {
             write_expr(w, dest);
             w.write(" = ");
