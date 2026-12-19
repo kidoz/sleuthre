@@ -67,6 +67,31 @@ Jumping to a function scrolls it into view if it matches the filters. Sleuthre s
 search text, filters and sorting locally for up to 16 projects. Drag the column dividers
 to resize the address, size and reference columns. Widths apply across projects.
 
+### Bookmarks and history
+
+Click **Browse…** beside Bookmarks or **History** beside the toolbar navigation
+arrows. In a narrow window the History button is **▼**. Both lists are available
+from the **Jump** menu and the command palette.
+
+![Navigation history showing two visits to the same instruction and a preview of the current visit](../screenshots/bookmarks-history.png)
+
+This example uses sample notes and visits. History lists the most recent jumps first
+for the current session. **Current** marks the active history entry. **Back 2** and
+**Forward 2** mean two navigation steps from that entry, even when a filter hides
+intervening visits. Opening an earlier visit preserves the forward entries. A new
+jump from there starts a new path.
+
+- Filter by hexadecimal address, location name, section or bookmark note. Switch
+  between **Bookmarks** and **History** to apply the same filter to either list.
+- Click once or use the arrow keys to preview a location without navigating.
+  **Page Up** and **Page Down** move through longer lists. Press **Escape** to close.
+- Double-click or press **Enter** to open code in Disassembly or data in Hex View.
+  Unmapped locations remain visible with navigation disabled.
+- Choose **Bookmark…** to save a visit or **Edit note** to change or remove a
+  bookmark. **Bookmark current** saves the workspace cursor when it differs from
+  the preview. The editor returns you to the filtered list. Undo restores changes
+  to bookmarks and their notes.
+
 ### Reading and annotating disassembly
 
 ![An instruction with a string preview, a comment and two outgoing reference records](../screenshots/disassembly-references.png)
@@ -301,7 +326,9 @@ See [Project format](project-format.md#saving) for file locations and revision c
 | Item | Shortcut | Action |
 |---|---|---|
 | **Go to Address** | `Ctrl+G` / `Cmd+G` | Open the command bar for an address or function name |
-| **Bookmark** | `Ctrl+D` / `Cmd+D` | Add a bookmark at the selected address |
+| **Bookmark** | `Ctrl+D` / `Cmd+D` | Add or edit a bookmark at the selected address |
+| **Browse Bookmarks…** | `Ctrl+Shift+D` / `Cmd+Shift+D` | [Find bookmarks and edit notes](#bookmarks-and-history) |
+| **Navigation History…** | `Ctrl+Shift+H` / `Cmd+Shift+H` | [Preview and revisit previous jumps](#bookmarks-and-history) |
 
 ### Search
 
@@ -365,6 +392,8 @@ while a text field has focus.
 | `Ctrl+P` / `Cmd+P` | Command palette |
 | `Ctrl+F` / `Cmd+F` | Search |
 | `Ctrl+D` / `Cmd+D` | Bookmark |
+| `Ctrl+Shift+D` / `Cmd+Shift+D` | Browse bookmarks |
+| `Ctrl+Shift+H` / `Cmd+Shift+H` | Navigation history |
 | `Ctrl+Z` / `Cmd+Z` | Undo |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo |
 | `Alt+Left` | Navigate back |
