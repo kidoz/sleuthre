@@ -438,7 +438,7 @@ mod tests {
         app.restore_workspace(dir.path().join("workspace.json"));
         assert_eq!(app.theme_mode, ThemeMode::Solarized);
         assert!(app.workspace.compact && app.workspace.inspector);
-        assert_eq!(app.workspace.recovery, [recovery.clone()]);
+        assert_eq!(app.workspace.recovery, std::slice::from_ref(&recovery));
         app.load_project_from_path(&recovery);
         assert!(!app.workspace.named);
         assert_eq!(app.project.as_ref().unwrap().bookmarks[&16], "start");
