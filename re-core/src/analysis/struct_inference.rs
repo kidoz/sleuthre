@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 /// Offsets at or above this are treated as address-like constants, not fields.
 const MAX_FIELD_OFFSET: u64 = 0x10000;
 
-/// A register needs an access at or beyond this offset to become a candidate
-/// (dereferences below it are just as likely plain pointer indirection).
+/// A lone access below this offset is likely plain pointer indirection.
+/// Two distinct offsets are sufficient even for small records.
 const MIN_QUALIFYING_OFFSET: u64 = 8;
 
 /// Whether a field access read or wrote memory.
@@ -108,6 +108,24 @@ impl StructCandidate {
         format!("struct_{:x}_{}", self.function, self.base)
     }
 
+    /// A single C member cannot represent overlapping storage or competing
+    /// access widths without an explicit union or bitfield decision.
+    pub fn layout_size(&self) -> Option<usize> {
+        let mut end = 0;
+        for f in &self.fields {
+            if f.offset < end
+                || f.offset >= MAX_FIELD_OFFSET
+                || !matches!(f.size, 1 | 2 | 4 | 8)
+                || f.accesses.is_empty()
+                || f.accesses.iter().any(|a| a.size != f.size)
+            {
+                return None;
+            }
+            end = f.offset.checked_add(u64::from(f.size))?;
+        }
+        (end != 0).then_some(end as usize)
+    }
+
     /// Build a concrete struct type from the recorded evidence. Field names
     /// use the decompiler's `field_<offset>` scheme so accepted candidates
     /// render identically to the synthetic folding, but typed.
@@ -127,7 +145,7 @@ impl StructCandidate {
         let size = self
             .fields
             .iter()
-            .map(|f| (f.offset + u64::from(f.size.max(1))) as usize)
+            .map(|f| f.offset.saturating_add(u64::from(f.size.max(1))) as usize)
             .max()
             .unwrap_or(0);
         CompoundType::Struct {
@@ -173,34 +191,64 @@ fn candidate_confidence(fields: &[FieldEvidence]) -> f32 {
 
 /// If `addr` is `reg + const` (either operand order) with a field-sized
 /// offset, return the base register and offset.
-fn base_plus_offset(llil: &LlilFunction, addr: ExprId) -> Option<(&str, u64)> {
-    let LlilExpr::BinOp {
-        op: BinOp::Add,
-        left,
-        right,
-    } = &llil.exprs[addr]
-    else {
-        return None;
-    };
-    let (reg, off) = match (&llil.exprs[*left], &llil.exprs[*right]) {
-        (LlilExpr::Reg(r), LlilExpr::Const(c)) | (LlilExpr::Const(c), LlilExpr::Reg(r)) => (r, *c),
+pub(super) fn base_plus_offset(llil: &LlilFunction, addr: ExprId) -> Option<(&str, u64)> {
+    let (reg, off) = match &llil.exprs[addr] {
+        LlilExpr::Reg(r) => (r, 0),
+        LlilExpr::BinOp {
+            op: BinOp::Add,
+            left,
+            right,
+        } => match (&llil.exprs[*left], &llil.exprs[*right]) {
+            (LlilExpr::Reg(r), LlilExpr::Const(c)) | (LlilExpr::Const(c), LlilExpr::Reg(r)) => {
+                (r, *c)
+            }
+            _ => return None,
+        },
         _ => return None,
     };
     // Stack accesses are locals, not struct fields; huge offsets are
     // absolute-address arithmetic.
-    if reg.ends_with("sp") || reg.ends_with("bp") || off >= MAX_FIELD_OFFSET {
+    if reg.ends_with("sp")
+        || reg.ends_with("bp")
+        || matches!(reg.as_str(), "x29" | "fp" | "rip" | "eip" | "pc")
+        || off >= MAX_FIELD_OFFSET
+    {
         return None;
     }
     Some((reg.as_str(), off))
 }
 
+#[derive(Default)]
+struct Accesses {
+    fields: BTreeMap<String, BTreeMap<u64, FieldEvidence>>,
+    copies: BTreeMap<String, String>,
+}
+
+impl Accesses {
+    fn assign(&mut self, reg: &str, src: &LlilExpr) {
+        use crate::il::mlil::canonical_register;
+        if self.copies.is_empty() && !matches!(src, LlilExpr::Reg(_)) {
+            return;
+        }
+        let dest = canonical_register(reg);
+        if matches!(src,LlilExpr::Reg(r) if r==reg && dest==reg) {
+            return;
+        }
+        self.copies.retain(|to, from| to != &dest && from != &dest);
+        if let LlilExpr::Reg(source) = src
+            && dest == reg
+            && canonical_register(source) == *source
+            && matches!(source.as_bytes().first(), Some(b'r' | b'x'))
+            && !matches!(source.as_str(), "rsp" | "rbp" | "x29" | "rip")
+        {
+            let base = self.copies.get(source).unwrap_or(source).clone();
+            self.copies.insert(dest, base);
+        }
+    }
+}
+
 /// Record every `Load` reachable from `expr` as a read access.
-fn collect_loads(
-    llil: &LlilFunction,
-    expr: ExprId,
-    address: u64,
-    out: &mut BTreeMap<String, BTreeMap<u64, FieldEvidence>>,
-) {
+fn collect_loads(llil: &LlilFunction, expr: ExprId, address: u64, out: &mut Accesses) {
     match &llil.exprs[expr] {
         LlilExpr::Load { addr, size } => {
             if let Some((reg, off)) = base_plus_offset(llil, *addr) {
@@ -228,14 +276,11 @@ fn collect_loads(
     }
 }
 
-fn record_access(
-    out: &mut BTreeMap<String, BTreeMap<u64, FieldEvidence>>,
-    reg: &str,
-    offset: u64,
-    site: AccessSite,
-) {
+fn record_access(out: &mut Accesses, reg: &str, offset: u64, site: AccessSite) {
+    let base = out.copies.get(reg).map_or(reg, String::as_str);
     let field = out
-        .entry(reg.to_string())
+        .fields
+        .entry(base.to_string())
         .or_default()
         .entry(offset)
         .or_insert_with(|| FieldEvidence {
@@ -253,9 +298,24 @@ fn candidates_for_llil(
     function: u64,
     function_name: &str,
 ) -> Vec<StructCandidate> {
-    let mut accesses: BTreeMap<String, BTreeMap<u64, FieldEvidence>> = BTreeMap::new();
+    let mut accesses = Accesses::default();
+    // Copies can only be combined within a straight-line block.
+    let mut targets = std::collections::BTreeSet::new();
+    let mut track = true;
+    for stmt in llil.instructions.iter().flat_map(|i| &i.stmts) {
+        if let LlilStmt::BranchIf { target, .. } | LlilStmt::Jump { target } = stmt {
+            if let LlilExpr::Const(to) = llil.exprs[*target] {
+                targets.insert(to);
+            } else {
+                track = false;
+            }
+        }
+    }
 
     for inst in &llil.instructions {
+        if targets.contains(&inst.address) {
+            accesses.copies.clear();
+        }
         for stmt in &inst.stmts {
             match stmt {
                 LlilStmt::Store { addr, value, size } => {
@@ -274,8 +334,11 @@ fn candidates_for_llil(
                     collect_loads(llil, *addr, inst.address, &mut accesses);
                     collect_loads(llil, *value, inst.address, &mut accesses);
                 }
-                LlilStmt::SetReg { src, .. } => {
+                LlilStmt::SetReg { src, dest } => {
                     collect_loads(llil, *src, inst.address, &mut accesses);
+                    if track {
+                        accesses.assign(dest, &llil.exprs[*src]);
+                    }
                 }
                 LlilStmt::Jump { target } | LlilStmt::Call { target } => {
                     collect_loads(llil, *target, inst.address, &mut accesses);
@@ -286,16 +349,26 @@ fn candidates_for_llil(
                 }
                 LlilStmt::Return | LlilStmt::Nop | LlilStmt::Unimplemented { .. } => {}
             }
+            if !matches!(
+                stmt,
+                LlilStmt::SetReg { .. } | LlilStmt::Store { .. } | LlilStmt::Nop
+            ) {
+                accesses.copies.clear();
+            }
         }
     }
 
     let mut candidates = Vec::new();
-    for (reg, fields) in accesses {
+    for (reg, fields) in accesses.fields {
         let max_offset = fields.keys().next_back().copied().unwrap_or(0);
-        if max_offset < MIN_QUALIFYING_OFFSET {
+        if max_offset < MIN_QUALIFYING_OFFSET && fields.len() < 2 {
             continue;
         }
-        let fields: Vec<FieldEvidence> = fields.into_values().collect();
+        let mut fields: Vec<FieldEvidence> = fields.into_values().collect();
+        for field in &mut fields {
+            field.accesses.sort_unstable();
+            field.accesses.dedup();
+        }
         let confidence = candidate_confidence(&fields);
         candidates.push(StructCandidate {
             function,

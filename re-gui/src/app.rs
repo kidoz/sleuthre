@@ -1959,6 +1959,56 @@ mod tests {
     }
 
     #[test]
+    fn edit_a_recovered_member_from_the_evidence_panel() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let entry = 0x140001000;
+        let width = 1280.;
+        let p = app.project.as_mut().unwrap();
+        let bytes = [0x8b, 1, 0x89, 0x41, 8, 0xc3];
+        p.memory_map.write_data(entry, &bytes).unwrap();
+        p.edit_function(
+            entry,
+            re_core::project::FunctionChange::Resize(entry + bytes.len() as u64),
+        )
+        .unwrap();
+        p.struct_candidates = re_core::analysis::struct_inference::infer_struct_candidates(
+            &p.memory_map,
+            &p.functions,
+            p.arch,
+        );
+        p.struct_candidates.retain(|c| c.function == entry);
+        app.inference_expanded.insert((entry, "rcx".into()));
+        app.focus_or_open_tab(Tab::InferenceEvidence);
+        click_at_width(&mut app, &ctx, width, "Accept");
+        click_at_width(&mut app, &ctx, width, "Edit field");
+        assert_eq!(app.active_tab, Tab::Structures);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert!(graph_text(&frame, "Save field").is_some());
+        draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![egui::Event::Text("total".into())],
+        );
+        click_at_width(&mut app, &ctx, width, "Save field");
+        let p = app.project.as_mut().unwrap();
+        let ds = p.disassembler().unwrap();
+        let code = p.decompile_at(&ds, entry).unwrap().text;
+        assert!(
+            code.contains("->total") && code.contains("->field_8 ="),
+            "{code}"
+        );
+        p.undo().unwrap();
+        assert!(
+            p.decompile_at(&ds, entry)
+                .unwrap()
+                .text
+                .contains("->field_0")
+        );
+    }
+
+    #[test]
     fn structures_inline_edit_and_cancel_keep_the_exact_field_target() {
         let mut app = structures_fixture();
         let ctx = egui::Context::default();

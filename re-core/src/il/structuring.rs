@@ -217,6 +217,15 @@ fn analyze_function_signature(
         }
     }
 
+    if let Some(info) = type_info {
+        for (ty, name) in &mut params {
+            if let Some(t) = info.var_types.get(name) {
+                *ty = t.display_name();
+                collect_required_types(t, &mut required_types);
+            }
+        }
+    }
+
     let mut stack_vars = recover_locals(instructions, arch);
 
     // Debug info, when present, is authoritative over the heuristic scan: an
@@ -1151,7 +1160,7 @@ fn lift_stack_refs_in_stmt(
             lift_stack_refs_in_expr(dest, stack_map);
             lift_stack_refs_in_expr(src, stack_map);
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             // First, process sub-expressions normally
             lift_stack_refs_in_expr(addr, stack_map);
             lift_stack_refs_in_expr(value, stack_map);
@@ -1305,7 +1314,7 @@ fn resolve_symbols_in_stmt(stmt: &mut HlilStmt, symbols: &HashMap<u64, String>) 
             resolve_symbols_in_expr(dest, symbols);
             resolve_symbols_in_expr(src, symbols);
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             resolve_symbols_in_expr(addr, symbols);
             resolve_symbols_in_expr(value, symbols);
         }
@@ -1413,7 +1422,7 @@ fn resolve_globals(stmts: &mut [HlilStmt], types: &TypeManager) {
 fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
     let stmt = stmt.statement_mut();
     match stmt {
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             resolve_globals_in_expr(addr, types);
             resolve_globals_in_expr(value, types);
         }
@@ -1478,7 +1487,7 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
 
     // Post-pass: convert Store to Assign when address is a known global variable
     let replace_with = match &*stmt {
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             if let HlilExpr::Global(addr_val, name) = addr {
                 if types.global_variables.contains_key(addr_val) {
                     Some(HlilStmt::Assign {
@@ -1675,7 +1684,7 @@ fn infer_types_in_stmt(
             infer_types_in_expr(dest, inferred_types, types);
             infer_types_in_expr(src, inferred_types, types);
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             if let HlilExpr::Var(name) = addr {
                 inferred_types.entry(name.clone()).or_insert_with(|| {
                     TypeRef::Pointer(Box::new(TypeRef::Primitive(PrimitiveType::Void)))
@@ -1825,7 +1834,7 @@ fn collect_ssa_vars_stmts(stmts: &[HlilStmt], found: &mut HashSet<String>) {
                 collect_ssa_vars_expr(dest, found);
                 collect_ssa_vars_expr(src, found);
             }
-            HlilStmt::Store { addr, value } => {
+            HlilStmt::Store { addr, value, .. } => {
                 collect_ssa_vars_expr(addr, found);
                 collect_ssa_vars_expr(value, found);
             }
@@ -2832,8 +2841,9 @@ fn lower_mlil_stmts(stmts: &[MlilStmt], ctx: &ControlFlowContext) -> Vec<HlilStm
                     src: hlil::mlil_to_hlil_expr(src),
                 });
             }
-            MlilStmt::Store { addr, value, .. } => {
+            MlilStmt::Store { addr, value, size } => {
                 result.push(HlilStmt::Store {
+                    size: *size,
                     addr: hlil::mlil_to_hlil_expr(addr),
                     value: hlil::mlil_to_hlil_expr(value),
                 });
@@ -2997,7 +3007,28 @@ pub(crate) fn decompile_with_calls(
     }
     detect_for_loops(&mut hlil_stmts);
     if let Some(reg) = abi_return_regs(arch, cc).first() {
-        fold_register_returns(&mut hlil_stmts, &hlil::register_display_name(reg));
+        let register = hlil::register_display_name(reg);
+        fold_register_returns(&mut hlil_stmts, &register);
+        // A trailing store leaves the return register intact. Keep the
+        // assignment in place so a load is never repeated after the store.
+        if info.return_type != "void"
+            && let Some((ret, body)) = hlil_stmts.split_last_mut()
+            && matches!(ret.statement(), HlilStmt::Return(None))
+            && let Some(def) = body
+                .iter()
+                .rev()
+                .find(|s| !matches!(s.statement(), HlilStmt::Store { .. }))
+            && let HlilStmt::Assign {
+                dest: HlilExpr::Var(name),
+                ..
+            } = def.statement()
+            && (name == &register
+                || name
+                    .strip_prefix(&register)
+                    .is_some_and(|s| s.starts_with('_')))
+        {
+            *ret.statement_mut() = HlilStmt::Return(Some(HlilExpr::Var(name.clone())));
+        }
     }
 
     // Phase 1 Improvements:
@@ -3023,6 +3054,10 @@ pub(crate) fn decompile_with_calls(
     infer_local_types(&hlil_stmts, &mut inferred_types, types);
     if let Some((name, true)) = accumulator {
         inferred_types.insert(name, TypeRef::Primitive(PrimitiveType::U32));
+    }
+
+    if let Some(info) = type_info {
+        inferred_types.extend(info.var_types.clone());
     }
 
     // Phase 4: Resolve indirect calls through known C++ vtables. After this
@@ -3064,6 +3099,21 @@ pub(crate) fn decompile_with_calls(
 
     // 4. Collect remaining SSA variables and declare them
     let mut known_vars: HashSet<&str> = HashSet::new();
+    // Respect analyst/debug parameter names in both the declaration and
+    // body without changing the register identities used for data flow.
+    if let Some(sig) = type_info
+        .and_then(|ti| ti.signature.as_ref())
+        .filter(|s| !s.source.is_inferred())
+    {
+        for (reg, p) in abi_arg_regs(arch, cc).iter().zip(&sig.parameters) {
+            if struct_pointer(&p.type_ref, types).is_some() {
+                expressions
+                    .parameter_names
+                    .insert(hlil::register_display_name(reg), p.name.clone());
+            }
+        }
+        known_vars.extend(expressions.parameter_names.keys().map(String::as_str));
+    }
     for (_, name) in &info.params {
         known_vars.insert(name);
     }
@@ -3334,7 +3384,7 @@ fn collect_offset_accesses_stmt(stmt: &HlilStmt, out: &mut HashMap<String, HashS
             collect_offset_accesses_expr(dest, out);
             collect_offset_accesses_expr(src, out);
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             collect_offset_accesses_expr(addr, out);
             collect_offset_accesses_expr(value, out);
         }
@@ -3436,6 +3486,82 @@ fn collect_offset_accesses_expr(expr: &HlilExpr, out: &mut HashMap<String, HashS
     }
 }
 
+pub(crate) fn struct_pointer<'a>(
+    ty: &TypeRef,
+    types: &'a TypeManager,
+) -> Option<&'a [crate::types::StructField]> {
+    let TypeRef::Pointer(inner) = ty else {
+        return None;
+    };
+    let TypeRef::Named(name) = inner.as_ref() else {
+        return None;
+    };
+    let crate::types::CompoundType::Struct { fields, .. } = types.get_type(name)? else {
+        return None;
+    };
+    Some(fields)
+}
+
+// Distinguish an unknown base from a known layout with a missing or
+// differently-sized field. Never invent member names for the latter.
+fn typed_access(
+    addr: &HlilExpr,
+    size: u8,
+    inferred: &HashMap<String, TypeRef>,
+    types: &TypeManager,
+) -> Option<HlilExpr> {
+    let (base, offset) = match addr {
+        HlilExpr::Var(_) => (addr, 0),
+        HlilExpr::BinOp {
+            op: crate::il::llil::BinOp::Add,
+            left,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (b, HlilExpr::Const(k)) | (HlilExpr::Const(k), b) => (b, *k),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let HlilExpr::Var(reg) = base else {
+        return None;
+    };
+    let ty = inferred.get(reg)?;
+    let fields = struct_pointer(ty, types)?;
+    if fields
+        .iter()
+        .any(|f| matches!(f.type_ref, TypeRef::Named(_) | TypeRef::Array { .. }))
+    {
+        return try_struct_field_access(base, offset, None, inferred, types);
+    }
+    if let Some(f) = fields.iter().find(|f| f.offset as u64 == offset)
+        && f.bit_size.is_none()
+        && matches!(f.type_ref, TypeRef::Primitive(_) | TypeRef::Pointer(_))
+        && types.size_of(&f.type_ref) == usize::from(size)
+    {
+        return Some(HlilExpr::FieldAccess {
+            base: Box::new(base.clone()),
+            field_name: f.name.clone(),
+            is_ptr: true,
+        });
+    }
+    // Preserve the byte offset and original width after a field moves or
+    // changes size. Adding an offset to a struct pointer would scale it.
+    let bytes = HlilExpr::Cast {
+        signed: false,
+        bits: 64,
+        operand: Box::new(base.clone()),
+    };
+    let address = HlilExpr::BinOp {
+        op: crate::il::llil::BinOp::Add,
+        left: Box::new(bytes),
+        right: Box::new(HlilExpr::Const(offset)),
+    };
+    Some(HlilExpr::Deref {
+        addr: Box::new(address),
+        size,
+    })
+}
+
 fn fold_field_accesses_stmt(
     stmt: &mut HlilStmt,
     type_info: Option<&FunctionTypeInfo>,
@@ -3443,14 +3569,21 @@ fn fold_field_accesses_stmt(
     types: &TypeManager,
     struct_ptrs: &HashSet<String>,
 ) {
-    match stmt.statement_mut() {
+    let stmt = stmt.statement_mut();
+    match stmt {
         HlilStmt::Assign { dest, src } => {
             fold_field_accesses_expr(dest, type_info, inferred_types, types, struct_ptrs);
             fold_field_accesses_expr(src, type_info, inferred_types, types, struct_ptrs);
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, size } => {
             fold_field_accesses_expr(addr, type_info, inferred_types, types, struct_ptrs);
             fold_field_accesses_expr(value, type_info, inferred_types, types, struct_ptrs);
+            if let Some(dest) = typed_access(addr, *size, inferred_types, types) {
+                *stmt = HlilStmt::Assign {
+                    dest,
+                    src: value.clone(),
+                };
+            }
         }
         HlilStmt::Expr(e) => {
             fold_field_accesses_expr(e, type_info, inferred_types, types, struct_ptrs)
@@ -3523,8 +3656,12 @@ fn fold_field_accesses_expr(
 ) {
     // Post-order traversal
     match expr {
-        HlilExpr::Deref { addr, .. } => {
+        HlilExpr::Deref { addr, size } => {
             fold_field_accesses_expr(addr, type_info, inferred_types, types, struct_ptrs);
+            if let Some(access) = typed_access(addr, *size, inferred_types, types) {
+                *expr = access;
+                return;
+            }
 
             if let HlilExpr::BinOp { op, left, right } = &**addr
                 && *op == crate::il::llil::BinOp::Add
@@ -5385,6 +5522,7 @@ mod tests {
         );
 
         let mut stmts = vec![HlilStmt::Store {
+            size: 4,
             addr: HlilExpr::Const(0x404000),
             value: HlilExpr::Const(42),
         }];

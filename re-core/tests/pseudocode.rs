@@ -555,3 +555,98 @@ fn split_can_reach_an_earlier_address_via_a_backward_jump() {
     let mut p = reopen(p);
     assert_eq!(code(&mut p).matches("later").count(), 3);
 }
+
+fn recover(p: &mut Project) {
+    use re_core::analysis::pipeline::{AnalysisConfig, reanalyze_with_cancellation};
+    let config = AnalysisConfig {
+        discover_functions: false,
+        recursive_descent: false,
+        run_analysis_passes: true,
+        type_propagation: true,
+        ..Default::default()
+    };
+    reanalyze_with_cancellation(p, &config, None, |_| {}).unwrap();
+}
+
+#[test]
+fn reject_ambiguous_layouts_and_detect_small_pairs() {
+    for (last, valid) in [(4, true), (2, false)] {
+        let mut p = sample(Architecture::X86_64, vec![0x8b, 7, 0x89, 0x47, last, 0xc3]);
+        recover(&mut p);
+        assert_eq!(p.struct_candidates.len(), 1);
+        assert_eq!(
+            p.accept_struct_candidate(ENTRY, "rdi", "Pair").is_some(),
+            valid
+        );
+    }
+    let mut p = sample(
+        Architecture::X86_64,
+        vec![0x8b, 0x47, 8, 0x88, 0x47, 8, 0xc3],
+    );
+    recover(&mut p);
+    assert_eq!(p.struct_candidates.len(), 1);
+    assert!(p.accept_struct_candidate(ENTRY, "rdi", "Mixed").is_none());
+}
+
+#[test]
+fn layout_tracks_full_register_copies_but_not_partial_or_clobbered_addresses() {
+    // mov rcx,rdi; mov eax,[rcx]; mov [rdi+8],eax
+    for (copy, expected) in [
+        (vec![0x48, 0x89, 0xf9], 2),
+        (vec![0x89, 0xf9], 1),
+        (vec![0x48, 0x89, 0xf9, 0x31, 0xc9], 1),
+    ] {
+        let mut bytes = copy;
+        bytes.extend([0x8b, 1, 0x89, 0x47, 8, 0xc3]);
+        let mut p = sample(Architecture::X86_64, bytes);
+        recover(&mut p);
+        let c = p
+            .struct_candidates
+            .iter()
+            .find(|c| c.base == "rdi")
+            .unwrap();
+        assert_eq!(c.fields.len(), expected, "{c:?}");
+        if expected == 2 {
+            p.accept_struct_candidate(ENTRY, "rdi", "Pair").unwrap();
+            let text = code(&mut p);
+            assert!(
+                text.contains("dst->field_0") && text.contains("dst->field_8"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_parameter_names_survive_recovery_and_moved_fields_use_byte_offsets() {
+    use re_core::types::{CompoundType, FunctionParameter, parse_type_str};
+    let mut p = sample(Architecture::X86_64, vec![0x8b, 7, 0x89, 0x47, 8, 0xc3]);
+    recover(&mut p);
+    let mut sig = signature("copy", "uint32_t");
+    sig.parameters.push(FunctionParameter {
+        name: "item".into(),
+        type_ref: parse_type_str("uint64_t"),
+    });
+    p.types.function_signatures.insert(ENTRY, sig);
+    p.accept_struct_candidate(ENTRY, "rdi", "Pair").unwrap();
+    let before = code(&mut p);
+    assert!(
+        before.contains("Pair* item")
+            && before.contains("item->field_8 =")
+            && before.contains("item->field_0"),
+        "{before}"
+    );
+    let CompoundType::Struct { fields, .. } = p.types.get_type("Pair").unwrap() else {
+        panic!()
+    };
+    let mut field = fields[1].clone();
+    field.offset = 12;
+    p.edit_field("Pair", Some(1), Some((field, 16))).unwrap();
+    let moved = code(&mut p);
+    assert!(
+        !moved.contains("item->field_8") && moved.contains("(uint64_t)item + 8"),
+        "{moved}"
+    );
+    p.undo().unwrap();
+    assert_eq!(code(&mut p), before);
+}

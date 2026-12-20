@@ -36,6 +36,7 @@ impl SleuthreApp {
             return;
         };
         let candidates = &project.struct_candidates;
+        let mut edit_field = None;
 
         ui.horizontal(|ui| {
             ui.heading("Inference Evidence");
@@ -132,7 +133,9 @@ impl SleuthreApp {
 
                     match cand.status {
                         EvidenceStatus::Proposed => {
-                            if ui.small_button("Accept").clicked() {
+                            if ui.add_enabled(cand.layout_size().is_some(),egui::Button::new("Accept").small())
+                                .on_disabled_hover_text("Resolve overlapping fields or inconsistent access widths before accepting this layout.")
+                                .clicked() {
                                 let type_name = self
                                     .inference_type_names
                                     .get(&key)
@@ -190,6 +193,15 @@ impl SleuthreApp {
                                 ui.add(egui::TextEdit::singleline(name).desired_width(220.0));
                             });
                         }
+                        if let Some(size)=cand.layout_size(){
+                            let used:usize=cand.fields.iter().map(|f|usize::from(f.size)).sum();
+                            ui.weak(format!("{size} bytes observed · {} bytes without accesses",size-used));
+                        }else{
+                            ui.colored_label(INFERRED_AMBER,"No unambiguous layout for these accesses.");
+                        }
+                        if cand.status==EvidenceStatus::Accepted{
+                            ui.weak("Re-analyze with type propagation to update related functions.");
+                        }
                         egui::Grid::new(("inference_fields", cand.function, &cand.base))
                             .striped(true)
                             .min_col_width(60.0)
@@ -220,9 +232,20 @@ impl SleuthreApp {
                                         .monospace()
                                         .size(11.0),
                                     );
-                                    ui.label("");
-                                    ui.label("");
-                                    ui.label("");
+                                    if cand.status==EvidenceStatus::Accepted
+                                        && let Some(owner)=&cand.accepted_type
+                                        && let Some(re_core::types::CompoundType::Struct{fields,..})=project.types.get_type(owner)
+                                        && let Some((index,f))=fields.iter().enumerate().find(|(_,f)|f.offset as u64==field.offset){
+                                        ui.monospace(&f.name);
+                                        ui.monospace(f.type_ref.display_name());
+                                        if ui.small_button("Edit field").clicked(){
+                                            edit_field=Some((owner.clone(),index));
+                                        }
+                                    }else{
+                                        ui.monospace(format!("field_{:x}",field.offset));
+                                        ui.label("");
+                                        ui.label("");
+                                    }
                                     ui.end_row();
 
                                     for access in &field.accesses {
@@ -273,6 +296,17 @@ impl SleuthreApp {
             }
         });
 
+        if let Some((owner, index)) = edit_field {
+            if self.structures.edit_recovered_field(project, &owner, index) {
+                self.deferred_tab = Some(crate::app::Tab::Structures);
+            } else {
+                self.add_toast(
+                    crate::app::ToastKind::Warning,
+                    "Finish the current structure edit first.".into(),
+                );
+            }
+        }
+
         // Apply deferred accept/reject/reset now that the candidate borrow
         // has ended; both wrappers are undoable and return a log description.
         if let Some(action) = self.pending_inference_action.take() {
@@ -299,6 +333,11 @@ impl SleuthreApp {
                 self.output.push_str(&desc);
                 self.output.push('\n');
                 self.add_toast(crate::app::ToastKind::Success, desc);
+            } else {
+                self.add_toast(
+                    crate::app::ToastKind::Warning,
+                    "Check the layout and choose a valid structure name.".into(),
+                );
             }
         }
 

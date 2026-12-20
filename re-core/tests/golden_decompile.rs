@@ -739,3 +739,48 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn recovered_structure_c_preserves_offsets_and_store_width() {
+    use re_core::{
+        analysis::struct_inference::infer_struct_candidates,
+        project::{FunctionChange, Project},
+        types::CompoundType,
+    };
+    let mut p = Project::new("copy".into(), "fixture".into());
+    p.arch = Architecture::X86_64;
+    let bytes = [0x8b, 7, 0x89, 0x47, 8, 0xc3];
+    p.memory_map = disassemble(&bytes).1;
+    p.edit_function(BASE, FunctionChange::Create(BASE + bytes.len() as u64))
+        .unwrap();
+    p.functions.functions.get_mut(&BASE).unwrap().name = "copy_field".into();
+    p.struct_candidates = infer_struct_candidates(&p.memory_map, &p.functions, p.arch);
+    p.accept_struct_candidate(BASE, "rdi", "Record").unwrap();
+    let CompoundType::Struct { fields, .. } = p.types.get_type("Record").unwrap() else {
+        panic!()
+    };
+    let mut field = fields[1].clone();
+    field.name = "copy".into();
+    p.edit_field("Record", Some(1), Some((field, 12))).unwrap();
+    let text = p
+        .decompile_at(&p.disassembler().unwrap(), BASE)
+        .unwrap()
+        .text;
+    assert!(text.contains("dst->copy ="), "{text}");
+    run_generated_c(
+        text + r#"
+#include <stddef.h>
+_Static_assert(sizeof(Record) == 12, "wrong structure size");
+_Static_assert(offsetof(Record, copy) == 8, "wrong member offset");
+int main(void) {
+    for (unsigned i = 0; i < 100; ++i) {
+        Record r = { .field_0 = i * 0x1040302u, ._gap_4 = {1,2,3,4}, .copy = 0 };
+        if (copy_field(&r) != r.field_0) return 3;
+        if (r.copy != i * 0x1040302u || r.field_0 != r.copy) return 1;
+        for (unsigned j = 0; j < 4; ++j) if (r._gap_4[j] != j + 1) return 2;
+    }
+    return 0;
+}
+"#,
+    );
+}

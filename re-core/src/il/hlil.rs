@@ -71,6 +71,7 @@ pub enum HlilStmt {
         src: HlilExpr,
     },
     Store {
+        size: u8,
         addr: HlilExpr,
         value: HlilExpr,
     },
@@ -557,7 +558,7 @@ pub(super) fn render_with_origins(
     if !info.required_types.is_empty() {
         for type_name in &info.required_types {
             if let Some(cty) = types.get_type(type_name) {
-                write_type_definition(&mut w, cty);
+                write_type_definition(&mut w, cty, types);
                 w.newline();
             }
         }
@@ -608,7 +609,11 @@ pub(super) fn render_with_origins(
     w.finish()
 }
 
-fn write_type_definition(w: &mut SourceWriter, cty: &crate::types::CompoundType) {
+fn write_type_definition(
+    w: &mut SourceWriter,
+    cty: &crate::types::CompoundType,
+    types: &crate::types::TypeManager,
+) {
     use crate::types::CompoundType;
     match cty {
         CompoundType::Struct { name, fields, .. } | CompoundType::Union { name, fields, .. } => {
@@ -617,12 +622,37 @@ fn write_type_definition(w: &mut SourceWriter, cty: &crate::types::CompoundType)
             } else {
                 "union"
             };
+            // Scalar layouts recovered from machine accesses need explicit
+            // gaps and packed offsets, even on a differently aligned host.
+            let packed = kind == "struct"
+                && fields.iter().all(|f| {
+                    f.bit_size.is_none()
+                        && matches!(
+                            f.type_ref,
+                            crate::types::TypeRef::Primitive(_) | crate::types::TypeRef::Pointer(_)
+                        )
+                });
+            if packed {
+                w.write("#pragma pack(push, 1)\n");
+            }
+            w.write("typedef ");
             w.write(kind);
             w.write(" ");
-            w.write(name);
+            w.write_annotated(name, AnnotationKind::Type(name.clone()));
             w.write(" {\n");
             w.indent();
+            let mut end = 0;
+            let gap = |w: &mut SourceWriter, at: usize, next: usize| {
+                if packed && next > at {
+                    w.write_indent();
+                    w.write(&format!("uint8_t _gap_{at:x}[{}];\n", next - at));
+                }
+            };
             for field in fields {
+                gap(w, end, field.offset);
+                if packed {
+                    end = field.offset.saturating_add(types.size_of(&field.type_ref));
+                }
                 w.write_indent();
                 w.write_annotated(
                     &field.type_ref.display_name(),
@@ -632,8 +662,14 @@ fn write_type_definition(w: &mut SourceWriter, cty: &crate::types::CompoundType)
                 w.write(&field.name);
                 w.write(";\n");
             }
+            gap(w, end, cty.size(types.arch));
             w.unindent();
-            w.write("};\n");
+            w.write("} ");
+            w.write(name);
+            w.write(";\n");
+            if packed {
+                w.write("#pragma pack(pop)\n");
+            }
         }
         CompoundType::Enum { name, variants, .. } => {
             w.write("enum ");
@@ -737,7 +773,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             write_mapped(w, src);
             w.write(";\n");
         }
-        HlilStmt::Store { addr, value } => {
+        HlilStmt::Store { addr, value, .. } => {
             w.write("*");
             write_expr_prec(w, addr, 10);
             w.write(" = ");
@@ -974,7 +1010,13 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
 fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option<Calculation> {
     match expr {
         HlilExpr::Var(name) => {
-            w.write_annotated(name, AnnotationKind::Local(name.clone()));
+            let shown = w
+                .expressions
+                .parameter_names
+                .get(name)
+                .unwrap_or(name)
+                .clone();
+            w.write_annotated(&shown, AnnotationKind::Local(shown.clone()));
         }
         HlilExpr::Global(addr, name) => {
             w.write_annotated(name, AnnotationKind::Global(*addr));

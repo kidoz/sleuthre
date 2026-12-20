@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "8";
+const DECOMPILER_CACHE_VERSION: &str = "9";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -916,9 +916,16 @@ impl Project {
             .struct_candidates
             .iter()
             .find(|c| c.function == function && c.base == base)?;
-        if cand.status == EvidenceStatus::Accepted {
+        if cand.status == EvidenceStatus::Accepted
+            || pseudocode::validate_name(type_name).is_err()
+            || self
+                .types
+                .get_type(type_name)
+                .is_some_and(|ty| !matches!(ty, crate::types::CompoundType::Struct { .. }))
+        {
             return None;
         }
+        cand.layout_size()?;
         let materialized = if self.types.get_type(type_name).is_none() {
             Some(cand.materialize_type(type_name))
         } else {

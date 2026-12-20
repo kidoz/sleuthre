@@ -777,6 +777,27 @@ impl SleuthreApp {
 }
 
 impl Browser {
+    pub(super) fn edit_recovered_field(
+        &mut self,
+        project: &Project,
+        name: &str,
+        index: usize,
+    ) -> bool {
+        if self.draft.is_some() || self.dialog.is_some() {
+            return false;
+        }
+        let Some(ty) = project.types.get_type(name) else {
+            return false;
+        };
+        if fields(ty).get(index).is_none() {
+            return false;
+        }
+        self.show_type(project, name);
+        self.expanded = Some(index);
+        self.draft = Some(Draft::new(project, ty, Some(index)));
+        true
+    }
+
     pub(super) fn show_type(&mut self, project: &Project, name: &str) {
         self.query.clear();
         self.kind = None;

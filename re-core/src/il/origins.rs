@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Expressions {
+    pub parameter_names: HashMap<String, String>,
     pub sites: HashMap<(u64, u64), Vec<u64>>,
     pub folds: HashMap<u64, (u64, super::hlil::Calculation)>,
 }

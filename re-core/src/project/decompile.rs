@@ -145,20 +145,34 @@ impl Project {
             .functions
             .get_function(address)
             .map_or("sub_unknown", |f| f.name.as_str());
-        let info = self
-            .types
-            .function_signatures
-            .get(&address)
-            .map(|signature| FunctionTypeInfo {
-                signature: Some(signature.clone()),
-                var_types: Default::default(),
-            });
+        let mut info = FunctionTypeInfo {
+            signature: self.types.function_signatures.get(&address).cloned(),
+            ..Default::default()
+        };
+        // A reviewed layout is useful before any signature exists. Bind it
+        // to the same register spelling that the lifted body actually uses.
+        let display = |reg: &str| {
+            crate::il::hlil::register_display_name(&crate::il::mlil::canonical_register(reg))
+        };
+        use crate::types::{CompoundType, TypeRef};
+        for c in &self.struct_candidates {
+            if c.function == address
+                && c.status == super::EvidenceStatus::Accepted
+                && let Some(name) = &c.accepted_type
+                && matches!(self.types.get_type(name), Some(CompoundType::Struct { .. }))
+            {
+                info.var_types.insert(
+                    display(&c.base),
+                    TypeRef::Pointer(Box::new(TypeRef::Named(name.clone()))),
+                );
+            }
+        }
         crate::il::structuring::decompile_with_calls(
             name,
             instructions,
             self.arch,
             &symbols,
-            info.as_ref(),
+            Some(&info),
             &self.types,
             &self.memory_map,
             &conventions,

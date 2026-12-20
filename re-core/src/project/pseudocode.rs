@@ -24,7 +24,7 @@ fn invalid(s: &str) -> Error {
     Error::Analysis(s.to_string())
 }
 
-fn validate_name(s: &str) -> Result<()> {
+pub(super) fn validate_name(s: &str) -> Result<()> {
     const RESERVED: &str = concat!(
         "auto break case char const continue default do double else enum extern float for ",
         "goto if inline int long register restrict return short signed sizeof static struct ",

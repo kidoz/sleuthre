@@ -68,6 +68,24 @@ Virtual dispatch resolution runs before field folding. If field folding ran firs
 the vtable load into a synthetic field access and the resolver would no longer recognize the
 pattern.
 
+### Recover and edit a structure
+
+1. Open **Inference Evidence** and expand a register. Review each access, including its
+   address, direction and width. A pair of distinct offsets can identify small records
+   such as two adjacent 32-bit fields. A single access needs an offset of at least eight.
+   Full-width register copies can contribute evidence within one basic block.
+2. Enter a type name and select **Accept**. The layout spans byte zero through the end
+   of the last observed member. Gaps represent bytes with no recorded access. The actual
+   object may be larger. Overlaps, mixed widths and unsupported access sizes prevent
+   automatic acceptance. An existing struct with the same name keeps its definition.
+3. Choose **Edit field** beside an accepted member. In **Structures**, adjust its name,
+   type or offset and choose **Save field**. Pseudocode uses the same member name for
+   reads and writes. Moving a scalar field or changing its width can leave an access
+   unmatched. That access retains its original width and byte offset.
+
+Accepting a candidate can retype an existing parameter. Undo reverses the acceptance.
+Reset changes the review status and keeps the materialized definition.
+
 ### Types across calls
 
 When a function returns a value that another function receives through an argument register,
