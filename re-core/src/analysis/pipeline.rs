@@ -160,7 +160,7 @@ pub struct AnalysisResult {
     pub summary: String,
 }
 
-fn platform_string(arch: Architecture, format: BinaryFormat) -> String {
+pub(crate) fn platform_string(arch: Architecture, format: BinaryFormat) -> String {
     let os = match format {
         BinaryFormat::Elf => "linux",
         BinaryFormat::Pe => "windows",

@@ -441,3 +441,58 @@ fn find_c_compiler() -> Option<PathBuf> {
     }
     None
 }
+
+/// Only this reviewed, project-owned loop is compiled and executed. A regression
+/// that loses the counter update must fail instead of hanging the test runner.
+#[test]
+fn generated_loop_returns_the_accumulated_value() {
+    let source = decompile_case("loop_sum", &loop_sum_code(), &no_symbols());
+    assert!(source.contains("return result;"), "{source}");
+    let Some(cc) = find_c_compiler() else {
+        assert!(std::env::var_os("SLEUTHRE_REQUIRE_CC").is_none());
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("sleuthre_loop_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("loop.c");
+    let exe = dir.join(format!("loop{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(
+        &input,
+        source
+            + r#"
+int main(void) {
+    return loop_sum(1) != 1 || loop_sum(2) != 3 || loop_sum(5) != 15
+        || loop_sum(100000) != 705082704u;
+}
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(cc)
+        .args(["-std=c11", "-Werror=uninitialized", "-Werror=return-type"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut child = std::process::Command::new(&exe).spawn().unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed().as_secs() >= 5 {
+            child.kill().unwrap();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    std::fs::remove_file(exe).unwrap();
+    std::fs::remove_file(input).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(status.success(), "wrong loop result or timeout: {status}");
+}

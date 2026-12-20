@@ -163,6 +163,20 @@ fn partial_and_whole_file_mappings_hash_all_original_bytes() {
 }
 
 #[test]
+fn pe_preview_recovers_the_win64_argument_and_excludes_unreachable_bytes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_re-cli"))
+        .args(["decompile", "--address", "0x140001000"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures/triage.pe"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("OutputDebugStringA(0x140002000LL);"));
+    assert!(text.trim_end().ends_with("return;\n}"));
+    assert!(!text.contains("goto"));
+}
+
+#[test]
 fn replay_verifies_a_saved_snapshot_and_rejects_another_file() {
     use re_core::analysis::pipeline::{AnalysisMode, analyze_binary_with_triage};
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures");

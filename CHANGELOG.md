@@ -4,6 +4,7 @@
 
 - Replay saved analysis snapshots in Triage or with `re-cli replay`, checking the original input and comparing reports without applying changes.
 - Reopen struct candidates for review when their access evidence changes, retaining the previous evidence and materialized types.
+- Improve pseudocode for Windows x64 calls, unreachable trailing instructions and simple loops returning an accumulator.
 
 ## [0.8.0] - 2026-12-20
 

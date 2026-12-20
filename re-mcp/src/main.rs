@@ -1696,6 +1696,13 @@ mod tests {
                 .get("result")
                 .is_some()
         );
+        let code = call("get_decompilation", json!({"address": 0x140001000_u64}));
+        let text = code["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("OutputDebugStringA(0x140002000LL);"),
+            "{text}"
+        );
+        assert!(text.trim_end().ends_with("return;\n}"));
         for (args, extension) in [(json!({}), "json"), (json!({"format": "markdown"}), "md")] {
             let response = call("get_triage_report", args);
             assert_eq!(

@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "4";
+const DECOMPILER_CACHE_VERSION: &str = "5";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -1415,6 +1415,12 @@ impl Project {
         {
             project.binary_format = format;
         }
+        project
+            .type_libs
+            .load_for_platform(&crate::analysis::pipeline::platform_string(
+                project.arch,
+                project.binary_format,
+            ));
         if let Some(value) = db.get_metadata("raw_mapping")? {
             let mapping: Option<RawImageMapping> = serde_json::from_str(&value)
                 .map_err(|e| Error::Database(format!("Invalid raw mapping: {e}")))?;

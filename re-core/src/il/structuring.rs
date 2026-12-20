@@ -519,35 +519,59 @@ fn is_zero_const(expr: &MlilExpr) -> bool {
     matches!(expr, MlilExpr::Const(0))
 }
 
-/// Recover register-passed call arguments (x86-64 SysV, ARM64 AAPCS).
-///
-/// At each call with no already-recovered (stack) arguments, takes the maximal
-/// ABI-order prefix of argument registers (`rdi, rsi, …` / `x0, x1, …`) that
-/// were assigned earlier in the same basic block, in their current reaching-def
-/// version. This is the standard first-pass heuristic: without callee prototypes
-/// it can over- or under-count, and it only considers definitions in the call's
-/// own block (reset at branch targets). Must run after [`version_defs_and_uses`]
-/// so the injected argument variables name their reaching definitions.
-fn recover_register_call_args(func: &mut MlilFunction, arch: crate::arch::Architecture) {
-    // Callee conventions are unknown at this point, so use the platform
-    // default register file (SysV / AAPCS64) from the shared ABI model.
-    let arg_regs: &[&str] = match arch {
-        crate::arch::Architecture::X86_64 => {
-            abi_registers(arch, CallingConvention::SysVAmd64, BinaryFormat::Raw)
+/// Follow direct edges before lifting dead bytes into parameters or jump tables.
+/// A reachable computed transfer may enter any later block. Keep the entire
+/// range in that case so the switch recovery pass sees all possible cases.
+fn retain_reachable(func: &mut MlilFunction) {
+    let instructions = &func.instructions;
+    let mut seen = vec![false; instructions.len()];
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        let Some(inst) = instructions.get(i) else {
+            continue;
+        };
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
         }
-        crate::arch::Architecture::Arm64 => {
-            abi_registers(arch, CallingConvention::ArmAapcs, BinaryFormat::Raw)
+        let mut falls_through = true;
+        for stmt in &inst.stmts {
+            match stmt {
+                MlilStmt::BranchIf { target, .. } | MlilStmt::Jump { target } => {
+                    let MlilExpr::Const(addr) = target else {
+                        return;
+                    };
+                    if let Ok(index) = instructions.binary_search_by_key(addr, |ins| ins.address) {
+                        pending.push(index);
+                    }
+                    if matches!(stmt, MlilStmt::Jump { .. }) {
+                        falls_through = false;
+                    }
+                }
+                MlilStmt::Return => falls_through = false,
+                _ => {}
+            }
         }
-        // x86 (cdecl/stdcall) passes on the stack — handled during MLIL stack
-        // reconstruction. Other targets are not modeled here.
-        _ => None,
+        if falls_through {
+            pending.push(i + 1);
+        }
     }
-    .map(|abi| abi.arg_regs)
-    .unwrap_or_default();
-    if arg_regs.is_empty() {
+    let mut live = seen.into_iter();
+    func.instructions.retain(|_| live.next().unwrap_or(false));
+}
+
+/// Recover the register prefix defined in this block using the caller's or
+/// callee's calling convention and a non-variadic prototype's arity.
+pub(crate) fn recover_register_call_args(
+    func: &mut MlilFunction,
+    arch: crate::arch::Architecture,
+    caller: CallingConvention,
+    convention: impl Fn(u64) -> Option<CallingConvention>,
+    types: &TypeManager,
+) {
+    use crate::arch::Architecture;
+    if !matches!(arch, Architecture::X86_64 | Architecture::Arm64) {
         return;
     }
-
     let mut targets: HashSet<u64> = HashSet::new();
     for inst in &func.instructions {
         for stmt in &inst.stmts {
@@ -563,29 +587,52 @@ fn recover_register_call_args(func: &mut MlilFunction, arch: crate::arch::Archit
     }
 
     // Latest version of each argument register defined in the current block.
-    let mut defined: HashMap<String, u32> = HashMap::new();
+    let mut defined = HashMap::new();
     for inst in &mut func.instructions {
         if targets.contains(&inst.address) {
             defined.clear();
         }
         for stmt in &mut inst.stmts {
             match stmt {
-                MlilStmt::Call { args, .. } if args.is_empty() => {
-                    let mut recovered = Vec::new();
-                    for reg in arg_regs {
-                        match defined.get(*reg) {
-                            Some(&version) => recovered.push(MlilExpr::Var(SsaVar {
-                                name: (*reg).to_string(),
+                MlilStmt::Call { target, args } => {
+                    let address = match target {
+                        MlilExpr::Const(addr) => Some(*addr),
+                        MlilExpr::Load { addr, .. } => match addr.as_ref() {
+                            MlilExpr::Const(addr) => Some(*addr),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let cc = address
+                        .and_then(&convention)
+                        .filter(|cc| *cc != CallingConvention::Unknown)
+                        .unwrap_or(caller);
+                    let count = address
+                        .and_then(|a| types.function_signatures.get(&a))
+                        .filter(|sig| !sig.is_variadic && !sig.source.is_inferred())
+                        .map_or(usize::MAX, |sig| sig.parameters.len());
+                    if args.is_empty()
+                        && let Some(abi) = resolve_abi(arch, cc)
+                    {
+                        for &reg in abi.arg_regs.iter().take(count) {
+                            let Some(&(version, _)) = defined.get(reg) else {
+                                break;
+                            };
+                            args.push(MlilExpr::Var(SsaVar {
+                                name: reg.into(),
                                 version,
-                            })),
-                            None => break,
+                            }));
                         }
                     }
-                    *args = recovered;
+                    defined.clear();
                 }
                 MlilStmt::Assign { dest, .. } => {
-                    defined.insert(dest.name.clone(), dest.version);
+                    defined.insert(dest.name.clone(), (dest.version, inst.address));
                 }
+                MlilStmt::Jump { .. }
+                | MlilStmt::BranchIf { .. }
+                | MlilStmt::Return
+                | MlilStmt::Unimplemented { .. } => defined.clear(),
                 _ => {}
             }
         }
@@ -2796,26 +2843,57 @@ pub fn decompile(
     }
     let llil = crate::il::lift_function(arch, name, instructions[0].address, instructions);
     let mut mlil = crate::il::mlil::lower_to_mlil(&llil);
-    // Structural cleanup first (operates on names, before versioning), then
-    // version defs and uses together so each use names its reaching definition.
-    crate::il::mlil::reconstruct_stack_operations(&mut mlil);
-    crate::il::mlil::version_defs_and_uses(&mut mlil);
-    recover_register_call_args(&mut mlil, arch);
-    recover_x86_this_arguments(&mut mlil, arch, conventions);
-    crate::il::mlil::propagate_values(&mut mlil);
-    crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
-
     // The function's own convention drives parameter/return detection; its
     // entry is the first instruction's address.
     let cc = conventions
         .get(&instructions[0].address)
         .copied()
         .unwrap_or_default();
+    if matches!(
+        arch,
+        crate::arch::Architecture::X86
+            | crate::arch::Architecture::X86_64
+            | crate::arch::Architecture::Arm64
+    ) {
+        retain_reachable(&mut mlil);
+    }
+    // Structural cleanup first (operates on names, before versioning), then
+    // version defs and uses together so each use names its reaching definition.
+    crate::il::mlil::reconstruct_stack_operations(&mut mlil);
+    crate::il::mlil::version_defs_and_uses(&mut mlil);
+    recover_register_call_args(&mut mlil, arch, cc, |a| conventions.get(&a).copied(), types);
+    recover_x86_this_arguments(&mut mlil, arch, conventions);
+    crate::il::mlil::propagate_values(&mut mlil);
+    crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
+
     let (mut info, stack_map) =
         analyze_function_signature(&mlil, instructions, arch, symbols, type_info, types, cc);
+    let accumulator = abi_return_regs(arch, cc).first().and_then(|reg| {
+        let address = crate::il::mlil::merge_return_accumulator(&mut mlil, reg)?;
+        let narrow = instructions.iter().any(|ins| {
+            ins.address == address && matches!(ins.op_str.split(',').next(), Some("eax" | "w0"))
+        });
+        Some((hlil::register_display_name(reg), narrow))
+    });
     let structured = structure_with_origins(&mlil, memory, arch, true);
     let has_unresolved_indirect_jump = structured.has_unresolved_indirect_jump;
     let mut hlil_stmts = structured.stmts;
+    if let Some((name, narrow)) = &accumulator
+        && let Some(last) = hlil_stmts.last_mut()
+        && matches!(last.statement(), HlilStmt::Return(None))
+    {
+        if type_info.and_then(|ti| ti.signature.as_ref()).is_none() {
+            info.return_type = if *narrow {
+                "uint32_t"
+            } else {
+                default_word_type(arch)
+            }
+            .into();
+        }
+        if info.return_type != "void" {
+            *last.statement_mut() = HlilStmt::Return(Some(HlilExpr::Var(name.clone())));
+        }
+    }
     detect_for_loops(&mut hlil_stmts);
     fold_return_values(&mut hlil_stmts);
 
@@ -2832,6 +2910,9 @@ pub fn decompile(
     // 3. Infer local types (Phase 3)
     let mut inferred_types = HashMap::new();
     infer_local_types(&hlil_stmts, &mut inferred_types, types);
+    if let Some((name, true)) = accumulator {
+        inferred_types.insert(name, TypeRef::Primitive(PrimitiveType::U32));
+    }
 
     // Phase 4: Resolve indirect calls through known C++ vtables. After this
     // pass, `(*(void(**)())(obj+0x10))()` becomes `Widget_OnPaint(obj)` when
@@ -3790,7 +3871,13 @@ mod tests {
         let llil = crate::il::lift_function(crate::arch::Architecture::X86_64, "t", 0x1000, &insns);
         let mut m = crate::il::mlil::lower_to_mlil(&llil);
         crate::il::mlil::version_defs_and_uses(&mut m);
-        recover_register_call_args(&mut m, crate::arch::Architecture::X86_64);
+        recover_register_call_args(
+            &mut m,
+            crate::arch::Architecture::X86_64,
+            CallingConvention::Unknown,
+            |_| None,
+            &TypeManager::default(),
+        );
         let args = m
             .instructions
             .iter()
@@ -3817,7 +3904,13 @@ mod tests {
         let llil = crate::il::lift_function(crate::arch::Architecture::X86_64, "t", 0x1000, &insns);
         let mut m = crate::il::mlil::lower_to_mlil(&llil);
         crate::il::mlil::version_defs_and_uses(&mut m);
-        recover_register_call_args(&mut m, crate::arch::Architecture::X86_64);
+        recover_register_call_args(
+            &mut m,
+            crate::arch::Architecture::X86_64,
+            CallingConvention::Unknown,
+            |_| None,
+            &TypeManager::default(),
+        );
 
         let args = m
             .instructions
@@ -3907,7 +4000,13 @@ mod tests {
         let llil = crate::il::lift_function(crate::arch::Architecture::X86, "t", 0x1000, &insns);
         let mut m = crate::il::mlil::lower_to_mlil(&llil);
         crate::il::mlil::version_defs_and_uses(&mut m);
-        recover_register_call_args(&mut m, crate::arch::Architecture::X86);
+        recover_register_call_args(
+            &mut m,
+            crate::arch::Architecture::X86,
+            CallingConvention::Unknown,
+            |_| None,
+            &TypeManager::default(),
+        );
         let args = m
             .instructions
             .iter()

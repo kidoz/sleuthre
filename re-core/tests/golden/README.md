@@ -14,7 +14,7 @@ in-memory and reproducible from the repository alone.
 | --- | --- |
 | `arith_return` | straight-line arithmetic on register parameters plus return-value folding |
 | `branch_select` | `if`/`else` recovery from a compare-and-branch pair (relational folding) |
-| `loop_sum` | back-edge detection and loop structuring |
+| `loop_sum` | back-edge detection, loop-carried accumulator and 32-bit return value |
 | `call_args` | call-argument recovery from ABI registers, plus symbol resolution of the callee |
 | `field_access` | typeless struct-pointer folding to `base->field_<offset>` at two distinct offsets |
 | `stack_locals` | frame-relative local recovery, location-based naming, and stack-slot lifting |
@@ -24,6 +24,10 @@ in-memory and reproducible from the repository alone.
 ```sh
 cargo test -p re-core --test golden_decompile
 ```
+
+With a C compiler available, the suite also compiles and runs the generated `loop_sum`
+fixture against four expected results, including 32-bit wraparound. Set `SLEUTHRE_REQUIRE_CC=1`
+to require this check. Only this project-owned fixture enters the execution test.
 
 ## Updating
 

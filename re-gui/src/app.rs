@@ -5813,6 +5813,16 @@ mod tests {
     #[test]
     fn compare_reveals_offscreen_selection_in_both_panes() {
         let mut app = fixture();
+        // Keep a genuinely long reachable function. The PE fixture ends at
+        // its first return, so padding following it cannot supply extra rows.
+        let mut bytes = [0x89, 0x07].repeat(80); // mov [rdi], eax
+        bytes.push(0xc3);
+        app.project
+            .as_mut()
+            .unwrap()
+            .memory_map
+            .write_data(0x140001000, &bytes)
+            .unwrap();
         let ctx = egui::Context::default();
         app.decompile_current_function();
         let code = &app.decompiled_code;

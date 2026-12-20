@@ -867,6 +867,71 @@ pub fn propagate_values(func: &mut MlilFunction) {
     }
 }
 
+/// Merge an initializer and a loop-carried update after propagation. Restrict
+/// this to one straight-line loop with a single exit directly to a return.
+/// Multiple predecessors, calls and opaque effects need a real phi analysis.
+pub(super) fn merge_return_accumulator(func: &mut MlilFunction, reg: &str) -> Option<u64> {
+    let (ret, prefix) = func.instructions.split_last()?;
+    let (latch, body) = prefix.split_last()?;
+    let [
+        MlilStmt::BranchIf {
+            target: MlilExpr::Const(head),
+            ..
+        },
+    ] = latch.stmts.as_slice()
+    else {
+        return None;
+    };
+    if !matches!(ret.stmts.as_slice(), [MlilStmt::Return]) {
+        return None;
+    }
+    let head_index = body.iter().position(|ins| ins.address == *head)?;
+    let mut init = None;
+    let mut update = None;
+    for (i, inst) in body.iter().enumerate() {
+        for stmt in &inst.stmts {
+            match stmt {
+                MlilStmt::Assign { dest, src } if dest.name == reg => {
+                    if i < head_index {
+                        if init.replace(dest.clone()).is_some() {
+                            return None;
+                        }
+                    } else {
+                        let mut reads = std::collections::HashSet::new();
+                        collect_ssavars_in_expr(src, &mut reads);
+                        if !reads
+                            .iter()
+                            .any(|v| v.name == reg && v.version == VER_UNKNOWN)
+                            || update.replace((dest.clone(), inst.address)).is_some()
+                        {
+                            return None;
+                        }
+                    }
+                }
+                MlilStmt::Assign { .. } | MlilStmt::Store { .. } | MlilStmt::Nop => {}
+                _ => return None,
+            }
+        }
+    }
+    let (next, address) = update?;
+    let merged = MlilExpr::Var(SsaVar {
+        name: reg.into(),
+        version: 0,
+    });
+    let aliases = HashMap::from([(init?, merged.clone()), (next, merged)]);
+    for inst in &mut func.instructions {
+        for stmt in &mut inst.stmts {
+            if let MlilStmt::Assign { dest, .. } = stmt
+                && dest.name == reg
+            {
+                dest.version = 0;
+            }
+            for_each_use_expr_mut(stmt, |expr| substitute_values(expr, &aliases, &mut false));
+        }
+    }
+    Some(address)
+}
+
 /// Eliminate dead stores: remove assignments to registers that are never read.
 ///
 /// Liveness is keyed by register **name**, not by SSA version, because
