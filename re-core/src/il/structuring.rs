@@ -183,12 +183,32 @@ fn analyze_function_signature(
 
     // Override with propagated type info if available
     if let Some(sig) = type_info.and_then(|ti| ti.signature.as_ref()) {
-        return_type = sig.return_type.display_name();
-        params = sig
-            .parameters
-            .iter()
-            .map(|p| (p.type_ref.display_name(), p.name.clone()))
-            .collect();
+        if sig.source.is_inferred() {
+            // Partial signatures constrain only known slots. Keep register
+            // display names bound to the reads already present in the body.
+            if !matches!(
+                sig.return_type,
+                TypeRef::Primitive(crate::types::PrimitiveType::Void)
+            ) {
+                return_type = sig.return_type.display_name();
+            }
+            for (slot, (reg, p)) in abi_arg_regs(arch, cc)
+                .iter()
+                .zip(&sig.parameters)
+                .enumerate()
+            {
+                let name = hlil::register_display_name(reg);
+                params.retain(|(_, n)| n != &name);
+                params.insert(slot, (p.type_ref.display_name(), name));
+            }
+        } else {
+            return_type = sig.return_type.display_name();
+            params = sig
+                .parameters
+                .iter()
+                .map(|p| (p.type_ref.display_name(), p.name.clone()))
+                .collect();
+        }
 
         // Track required types from signature
         collect_required_types(&sig.return_type, &mut required_types);

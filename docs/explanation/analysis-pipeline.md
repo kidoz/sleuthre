@@ -30,8 +30,9 @@ The pipeline runs these stages in order, skipping any disabled by the current co
 9. **Debug information.** Extract DWARF from the binary. For PE, also look for a sibling PDB named
    by the debug directory or by a same-stem `.pdb`. Debug info adds names, types, locals, and
    source lines.
-10. **Type propagation.** Infer parameter and local types using call-flow facts, debug
-    information, and type libraries.
+10. **Type propagation.** Use register copies, memory transfers, resolved calls, debug information and type libraries to
+    [infer return and parameter types across calls](il-and-decompiler.md#types-across-calls).
+    Reanalysis replaces previous inferences when the evidence changes.
 11. **Analysis passes.** Run registered passes such as suspicious-name detection and struct
     inference.
 12. **Done.** The GUI also stores a triage report captured from the original bytes.

@@ -5,7 +5,7 @@ use crate::arch::Architecture;
 use crate::debuginfo::DebugInfo;
 use crate::disasm::Disassembler;
 use crate::il::mlil::{MlilExpr, MlilFunction, MlilStmt, apply_ssa, lower_to_mlil};
-use crate::il::ssa::{DefUse, Site, model_call_effects};
+use crate::il::ssa::{DefUse, model_call_effects};
 use crate::loader::{BinaryFormat, Import};
 use crate::memory::MemoryMap;
 use crate::typelib::TypeLibraryManager;
@@ -13,11 +13,6 @@ use crate::types::{
     FunctionParameter, FunctionSignature, PrimitiveType, SignatureSource, TypeManager, TypeRef,
 };
 use std::collections::BTreeMap;
-
-/// Backstop on backward-inference rounds. Inference is monotonic and converges
-/// in as many rounds as the longest resolvable call chain is deep; this cap
-/// just bounds pathological inputs (real chains are shallow).
-const MAX_INFERENCE_ROUNDS: usize = 8;
 
 /// Type information inferred for a single function.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +31,7 @@ pub struct FunctionIl {
     pub mlil: MlilFunction,
     pub defuse: DefUse,
     pub abi: AbiRegisters,
+    pub arch: Architecture,
 }
 
 impl FunctionIl {
@@ -49,13 +45,35 @@ impl FunctionIl {
         format: BinaryFormat,
         func: &Function,
     ) -> Option<FunctionIl> {
+        let (mut mlil, abi) = Self::lift(memory, disasm, arch, format, func, func.end_address)?;
+        apply_ssa(&mut mlil);
+        let defuse = DefUse::build(&mlil);
+        Some(Self {
+            mlil,
+            defuse,
+            abi,
+            arch,
+        })
+    }
+
+    /// The batch pass consumes copies and calls directly. No per-function
+    /// def-use index is needed when retaining only the call-flow facts.
+    pub(super) fn lift(
+        memory: &MemoryMap,
+        disasm: &Disassembler,
+        arch: Architecture,
+        format: BinaryFormat,
+        func: &Function,
+        stop: Option<u64>,
+    ) -> Option<(MlilFunction, AbiRegisters)> {
         let abi = abi_registers(arch, func.calling_convention, format)?;
-        let size = func
-            .end_address
-            .and_then(|end| end.checked_sub(func.start_address))
-            .map(|s| s as usize)
-            .unwrap_or(0x400)
-            .clamp(1, 0x4000);
+        let segment = memory.segment_at(func.start_address)?;
+        let offset = usize::try_from(func.start_address.checked_sub(segment.start)?).ok()?;
+        let remaining = segment.data.len().checked_sub(offset)?;
+        let end = stop.unwrap_or_else(|| func.start_address.saturating_add(0x400));
+        let size = usize::try_from(end.checked_sub(func.start_address)?.min(0x4000))
+            .ok()?
+            .min(remaining);
         let insns = disasm
             .disassemble_range_fast(memory, func.start_address, size)
             .ok()?;
@@ -64,11 +82,14 @@ impl FunctionIl {
         }
         let llil = crate::il::lift_function(arch, &func.name, func.start_address, &insns);
         let mut mlil = lower_to_mlil(&llil);
-        // Make call ABI effects explicit, then version definitions, then index.
+        if matches!(
+            arch,
+            Architecture::X86 | Architecture::X86_64 | Architecture::Arm64
+        ) {
+            crate::il::structuring::retain_reachable(&mut mlil);
+        }
         model_call_effects(&mut mlil, abi.arg_regs, abi.ret_reg);
-        apply_ssa(&mut mlil);
-        let defuse = DefUse::build(&mlil);
-        Some(FunctionIl { mlil, defuse, abi })
+        Some((mlil, abi))
     }
 }
 
@@ -77,9 +98,7 @@ impl FunctionIl {
 /// `producer`.
 ///
 /// This is the whole of what backward inference reads from the IL, and it does
-/// not depend on which signatures are known yet — so it is extracted once and
-/// the (large) IL dropped, instead of re-walking every function's IL on each
-/// inference round.
+/// not depend on which signatures are known yet. Extract once, then release the IL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallFlowFact {
     pub callee: u64,
@@ -89,49 +108,208 @@ pub struct CallFlowFact {
 
 /// Recover every [`CallFlowFact`] in one function's IL, appending to `out`.
 pub fn extract_call_flow_facts(il: &FunctionIl, out: &mut Vec<CallFlowFact>) {
-    let ret_reg = il.abi.ret_reg;
-    let arg_regs = il.abi.arg_regs;
-    for (inst_index, inst) in il.mlil.instructions.iter().enumerate() {
-        for (stmt_index, stmt) in inst.stmts.iter().enumerate() {
-            let Some(callee) = call_target(stmt) else {
-                continue;
+    extract_with_abi(
+        &il.mlil,
+        out,
+        il.arch.pointer_size(),
+        |_, _| Some(il.abi),
+        |_| None,
+    );
+}
+
+/// A table entry may only be read from its mapped, immutable extent.
+/// Both the declared extent and the backing bytes must cover the whole word.
+pub(super) fn read_pointer(
+    memory: &MemoryMap,
+    slot: u64,
+    width: usize,
+    order: crate::arch::Endianness,
+) -> Option<u64> {
+    use crate::memory::Permissions;
+    let seg = memory.segment_at(slot)?;
+    let offset = slot.checked_sub(seg.start)?;
+    if !seg.permissions.contains(Permissions::READ)
+        || seg.permissions.contains(Permissions::WRITE)
+        || offset.checked_add(width as u64)? > seg.size
+    {
+        return None;
+    }
+    let data = seg
+        .data
+        .get(usize::try_from(offset).ok()?..)?
+        .get(..width)?;
+    match width {
+        4 => Some(u64::from(order.read_u32(data))),
+        8 => Some(order.read_u64(data)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Return(u64),
+    Address(u64),
+}
+
+fn frame(name: &str) -> bool {
+    matches!(name, "rbp" | "rsp" | "ebp" | "esp" | "sp" | "x29" | "fp")
+}
+
+// Keep only exact, full-width spills. Changing bases may introduce an alias.
+fn location(addr: &MlilExpr) -> Option<(&str, i64)> {
+    use crate::il::llil::BinOp;
+    match addr {
+        MlilExpr::Var(v) if frame(&v.name) => Some((&v.name, 0)),
+        MlilExpr::Const(a) => Some(("", i64::try_from(*a).ok()?)),
+        MlilExpr::BinOp { op, left, right } => {
+            let (MlilExpr::Var(v), MlilExpr::Const(k)) = (left.as_ref(), right.as_ref()) else {
+                return None;
             };
-            let call_site = Site {
-                inst_index,
-                stmt_index,
-                address: inst.address,
+            if !frame(&v.name) {
+                return None;
+            }
+            let offset = match op {
+                BinOp::Add => *k as i64,
+                BinOp::Sub => (*k as i64).checked_neg()?,
+                _ => return None,
             };
-            for (slot, &arg_reg) in arg_regs.iter().enumerate() {
-                // The value in arg_reg at this call came from a copy of the
-                // return register, which was defined by an earlier call.
-                let Some(def_site) = il.defuse.reaching_def(arg_reg, call_site) else {
-                    continue;
+            Some((&v.name, offset))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Transfers<'a> {
+    registers: std::collections::HashMap<&'a str, Origin>,
+    base: &'a str,
+    slots: BTreeMap<i64, (u8, Origin)>,
+}
+
+impl<'a> Transfers<'a> {
+    fn value(
+        &self,
+        expr: &MlilExpr,
+        word: usize,
+        resolve: &impl Fn(u64) -> Option<u64>,
+    ) -> Option<Origin> {
+        match expr {
+            MlilExpr::Const(a) => Some(Origin::Address(*a)),
+            MlilExpr::Var(v) => self.registers.get(v.name.as_str()).copied(),
+            MlilExpr::Load { addr, size } if usize::from(*size) == word => {
+                if let Some((base, offset)) = location(addr)
+                    && self.base == base
+                    && let Some(&(width, origin)) = self.slots.get(&offset)
+                {
+                    return (*size == width).then_some(origin);
+                }
+                let MlilExpr::Const(a) = addr.as_ref() else {
+                    return None;
                 };
-                if !is_copy_from(stmt_at(il, def_site), arg_reg, ret_reg) {
-                    continue;
+                resolve(*a).map(Origin::Address)
+            }
+            _ => None,
+        }
+    }
+
+    fn store(&mut self, addr: &'a MlilExpr, size: u8, origin: Option<Origin>) {
+        let Some((base, start)) = location(addr) else {
+            self.slots.clear();
+            return;
+        };
+        if self.base != base || size == 0 {
+            self.slots.clear();
+            self.base = base;
+        }
+        // Stored entries are at most eight bytes. Invalidate partial writes too.
+        let range = start.saturating_sub(7)..=start.saturating_add(i64::from(size) - 1);
+        let kill: Vec<_> = self
+            .slots
+            .range(range)
+            .filter_map(|(&k, &(width, _))| (k.saturating_add(width.into()) > start).then_some(k))
+            .collect();
+        for k in kill {
+            self.slots.remove(&k);
+        }
+        if matches!(size, 4 | 8)
+            && let Some(value) = origin
+        {
+            self.slots.insert(start, (size, value));
+        }
+    }
+}
+
+/// Track copies within a basic block. The incoming ABI belongs to the called
+/// function. A local call override is intentionally isolated from global guesses.
+pub(super) fn extract_with_abi(
+    il: &MlilFunction,
+    out: &mut Vec<CallFlowFact>,
+    word: usize,
+    abi: impl Fn(u64, u64) -> Option<AbiRegisters>,
+    resolve: impl Fn(u64) -> Option<u64>,
+) {
+    let mut targets = std::collections::HashSet::new();
+    for stmt in il.instructions.iter().flat_map(|i| &i.stmts) {
+        if let MlilStmt::BranchIf { target, .. } | MlilStmt::Jump { target } = stmt {
+            let MlilExpr::Const(a) = target else { return };
+            targets.insert(*a);
+        }
+    }
+    let mut state = Transfers::default();
+    for inst in &il.instructions {
+        if targets.contains(&inst.address) {
+            state = Transfers::default();
+        }
+        for stmt in &inst.stmts {
+            match stmt {
+                MlilStmt::Assign {
+                    dest,
+                    src: MlilExpr::Call { target, .. },
+                } => {
+                    let old = std::mem::take(&mut state);
+                    if let Some(Origin::Address(callee)) = old.value(target, word, &resolve)
+                        && let Some(regs) = abi(inst.address, callee)
+                    {
+                        for (slot, &reg) in regs.arg_regs.iter().enumerate() {
+                            if let Some(&Origin::Return(producer)) = old.registers.get(reg) {
+                                out.push(CallFlowFact {
+                                    producer,
+                                    callee,
+                                    slot,
+                                });
+                            }
+                        }
+                        state.registers.insert(&dest.name, Origin::Return(callee));
+                    }
                 }
-                let Some(prod_site) = il.defuse.reaching_def(ret_reg, def_site) else {
-                    continue;
-                };
-                // `reaching_def` is a single-path approximation; only trust the
-                // producer→consumer link when no control-flow transfer sits
-                // between them, avoiding a branch-induced mis-link.
-                if control_flow_between(il, prod_site, call_site) {
-                    continue;
+                MlilStmt::Assign { dest, src } => {
+                    let origin = state.value(src, word, &resolve);
+                    if frame(&dest.name) {
+                        state.slots.clear();
+                    }
+                    state.registers.remove(dest.name.as_str());
+                    if let Some(origin) = origin {
+                        state.registers.insert(&dest.name, origin);
+                    }
                 }
-                if let Some(producer) = call_defining(stmt_at(il, prod_site), ret_reg) {
-                    out.push(CallFlowFact {
-                        callee,
-                        slot,
-                        producer,
-                    });
+                MlilStmt::Store { addr, value, size } => {
+                    state.store(addr, *size, state.value(value, word, &resolve))
                 }
+                MlilStmt::Nop => {}
+                _ => state = Transfers::default(),
             }
         }
     }
 }
 
-/// Propagates type information across function call sites.
+/// Infer only when the entire connected group of return values and argument
+/// positions agrees. A conflict discovered several calls away is still a veto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Endpoint {
+    Return(u64),
+    Parameter(u64, usize),
+}
+
 pub struct TypePropagator<'a> {
     functions: &'a FunctionManager,
     xrefs: &'a XrefManager,
@@ -169,8 +347,16 @@ impl<'a> TypePropagator<'a> {
     /// which lets each function's IL be dropped as soon as it is summarized.
     pub fn with_il(mut self, il: &'a BTreeMap<u64, FunctionIl>) -> Self {
         let mut facts = Vec::new();
+        let imports: std::collections::HashSet<_> =
+            self.imports.iter().map(|imp| imp.address).collect();
         for f in il.values() {
-            extract_call_flow_facts(f, &mut facts);
+            extract_with_abi(
+                &f.mlil,
+                &mut facts,
+                f.arch.pointer_size(),
+                |_, _| Some(f.abi),
+                |slot| imports.contains(&slot).then_some(slot),
+            );
         }
         self.il = Some(il);
         self.facts = facts;
@@ -194,10 +380,8 @@ impl<'a> TypePropagator<'a> {
     /// Algorithm:
     /// 1. **Seed** — use debug info signatures, then fall back to type library
     ///    lookup for imports.
-    /// 2. **Forward propagation** — for each Call xref where the target has a
-    ///    known signature, propagate parameter types to the call site.
-    /// 3. **Backward propagation** — if a function's return value flows into a
-    ///    typed context, infer its return type.
+    /// 2. **Unify** return and parameter slots connected by register transfers.
+    /// 3. **Forward** agreed signatures into per-caller hints.
     pub fn propagate(
         &self,
         debug_info: &DebugInfo,
@@ -214,7 +398,11 @@ impl<'a> TypePropagator<'a> {
                 info.signature = Some(sig.clone());
             }
             // Priority 2: existing type manager signatures
-            else if let Some(sig) = types.function_signatures.get(&addr) {
+            else if let Some(sig) = types
+                .function_signatures
+                .get(&addr)
+                .filter(|s| !s.source.is_inferred())
+            {
                 info.signature = Some(sig.clone());
             }
             // Priority 3: import name → type library lookup. Import names
@@ -238,7 +426,24 @@ impl<'a> TypePropagator<'a> {
             }
         }
 
-        // === Pass 2: Forward propagation ===
+        // Import slots need not have their own function record. Resolve them
+        // for inference only, without turning data addresses into functions.
+        let mut seeds = BTreeMap::new();
+        for imp in self.imports {
+            if let Some(sig) = self.type_libs.resolve_symbol(&imp.name) {
+                seeds.insert(imp.address, sig);
+            }
+        }
+        for (&addr, info) in &result {
+            if let Some(sig) = &info.signature {
+                seeds.insert(addr, sig);
+            }
+        }
+        let inferred = self.infer_signatures(&seeds);
+        for (addr, sig) in inferred {
+            result.entry(addr).or_default().signature = Some(sig);
+        }
+        // Forward resolved types to call sites.
         // For each call xref where the target has a known signature,
         // record the signature for the call site's caller function.
         for (&to_addr, xrefs) in &self.xrefs.to_address_xrefs {
@@ -269,173 +474,101 @@ impl<'a> TypePropagator<'a> {
             }
         }
 
-        // === Pass 3: Backward IL-based inference, iterated to a fixpoint ===
-        // Following values across calls, infer an untyped function's return
-        // type (its result flows into a typed callee's argument) and its
-        // parameter types (a typed value flows into its arguments). Each round
-        // can type new functions, which become evidence for the next round
-        // (resolving a call chain one hop deeper). Inference is monotonic —
-        // signatures are only ever added, never changed — so it converges;
-        // `MAX_INFERENCE_ROUNDS` is a backstop. A no-op without IL (`with_il`).
-        for _ in 0..MAX_INFERENCE_ROUNDS {
-            let ret_types = self.infer_return_types(&result);
-            let param_types = self.infer_param_types(&result);
-            let targets: std::collections::BTreeSet<u64> = ret_types
-                .keys()
-                .chain(param_types.keys())
-                .copied()
-                .collect();
-            let mut changed = false;
-            for addr in targets {
-                if result
-                    .get(&addr)
-                    .and_then(|i| i.signature.as_ref())
-                    .is_some()
-                {
-                    continue; // never override a seeded/forward/already-inferred signature
+        result
+    }
+
+    fn infer_signatures(
+        &self,
+        seeds: &BTreeMap<u64, &FunctionSignature>,
+    ) -> BTreeMap<u64, FunctionSignature> {
+        use Endpoint::*;
+        let mut links = BTreeMap::<Endpoint, Vec<Endpoint>>::new();
+        for fact in &self.facts {
+            if fact.slot >= 8
+                || seeds
+                    .get(&fact.callee)
+                    .is_some_and(|s| fact.slot >= s.parameters.len())
+                || seeds.get(&fact.producer).is_some_and(|s| {
+                    matches!(s.return_type, TypeRef::Primitive(PrimitiveType::Void))
+                })
+            {
+                continue;
+            }
+            let a = Return(fact.producer);
+            let b = Parameter(fact.callee, fact.slot);
+            links.entry(a).or_default().push(b);
+            links.entry(b).or_default().push(a);
+        }
+        let mut resolved = BTreeMap::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for &root in links.keys() {
+            if !visited.insert(root) {
+                continue;
+            }
+            let mut pending = vec![root];
+            let mut group = vec![];
+            let mut agreed = None;
+            let mut conflict = false;
+            while let Some(node) = pending.pop() {
+                group.push(node);
+                let known = match node {
+                    Return(a) => seeds.get(&a).map(|s| &s.return_type),
+                    Parameter(a, i) => seeds
+                        .get(&a)
+                        .and_then(|s| s.parameters.get(i))
+                        .map(|p| &p.type_ref),
+                };
+                if let Some(ty) = known {
+                    if agreed.is_some_and(|prev| prev != ty) {
+                        conflict = true;
+                    }
+                    agreed = Some(ty);
                 }
-                let ret = ret_types.get(&addr).cloned();
-                let params = param_types.get(&addr).cloned().unwrap_or_default();
-                if ret.is_none() && params.is_empty() {
-                    continue;
+                for &next in &links[&node] {
+                    if visited.insert(next) {
+                        pending.push(next);
+                    }
                 }
-                let name = self
-                    .functions
-                    .functions
-                    .get(&addr)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| format!("sub_{:x}", addr));
-                let parameters = params
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, type_ref)| FunctionParameter {
-                        name: format!("arg{}", i),
-                        type_ref,
-                    })
-                    .collect();
-                result.entry(addr).or_default().signature = Some(FunctionSignature {
-                    name,
-                    // `Void` is this codebase's "unknown" placeholder when only
-                    // the parameters could be recovered.
-                    return_type: ret.unwrap_or(TypeRef::Primitive(PrimitiveType::Void)),
+            }
+            if !conflict
+                && let Some(ty) = agreed
+                && !matches!(ty, TypeRef::Primitive(PrimitiveType::Void))
+            {
+                for node in group {
+                    resolved.insert(node, ty);
+                }
+            }
+        }
+        let mut inferred = BTreeMap::new();
+        for (&addr, f) in &self.functions.functions {
+            if seeds.contains_key(&addr) {
+                continue;
+            }
+            let ret = resolved.get(&Return(addr));
+            let mut parameters = vec![];
+            while let Some(ty) = resolved.get(&Parameter(addr, parameters.len())) {
+                parameters.push(FunctionParameter {
+                    name: format!("arg{}", parameters.len()),
+                    type_ref: (**ty).clone(),
+                });
+            }
+            if ret.is_none() && parameters.is_empty() {
+                continue;
+            }
+            inferred.insert(
+                addr,
+                FunctionSignature {
+                    name: f.name.clone(),
+                    return_type: ret
+                        .map_or(TypeRef::Primitive(PrimitiveType::Void), |ty| (**ty).clone()),
                     parameters,
                     calling_convention: String::new(),
                     is_variadic: false,
                     source: SignatureSource::Inferred,
-                });
-                changed = true;
-            }
-            if !changed {
-                break; // fixpoint reached
-            }
-        }
-
-        result
-    }
-
-    /// Backward return-type inference over the attached IL.
-    ///
-    /// For each caller's IL, find the pattern `g_ret = call G; arg = g_ret;
-    /// call H(arg, …)` where `H` already has a signature: the return value of
-    /// the (untyped) `G` is passed into a typed parameter of `H`, so `G`'s
-    /// return type is that parameter's type. Candidates are unified across all
-    /// call sites — a value is committed only when every site agrees.
-    ///
-    /// Uses [`DefUse::reaching_def`], a single-path approximation, so the
-    /// cross-site unification is the safeguard against control-flow surprises.
-    fn infer_return_types(
-        &self,
-        result: &BTreeMap<u64, FunctionTypeInfo>,
-    ) -> BTreeMap<u64, TypeRef> {
-        let mut candidates: BTreeMap<u64, Vec<TypeRef>> = BTreeMap::new();
-
-        for fact in &self.facts {
-            // The consuming call must already be typed, and the slot must be
-            // one of its declared (register-passed) parameters.
-            let Some(h_sig) = result.get(&fact.callee).and_then(|i| i.signature.as_ref()) else {
-                continue;
-            };
-            let Some(param) = h_sig.parameters.get(fact.slot) else {
-                continue;
-            };
-            candidates
-                .entry(fact.producer)
-                .or_default()
-                .push(param.type_ref.clone());
-        }
-
-        // Commit only callees that are untyped and whose evidence is unanimous.
-        let mut inferred = BTreeMap::new();
-        for (g_addr, types) in candidates {
-            if result
-                .get(&g_addr)
-                .and_then(|i| i.signature.as_ref())
-                .is_some()
-            {
-                continue;
-            }
-            let first = &types[0];
-            if types.iter().all(|t| t == first) {
-                inferred.insert(g_addr, first.clone());
-            }
+                },
+            );
         }
         inferred
-    }
-
-    /// Backward parameter-type inference over the attached IL.
-    ///
-    /// The mirror of [`Self::infer_return_types`]: when a typed value (here, the
-    /// return value of a call to an already-typed function `H`) is moved into an
-    /// argument register and passed to an untyped function `G`, that register's
-    /// slot gives `G`'s parameter type. Candidates are unified per `(callee,
-    /// slot)`; only a contiguous prefix of agreed-upon slots (arg0, arg1, …) is
-    /// emitted, so no placeholder parameters are invented for gaps.
-    fn infer_param_types(
-        &self,
-        result: &BTreeMap<u64, FunctionTypeInfo>,
-    ) -> BTreeMap<u64, Vec<TypeRef>> {
-        // (callee addr, arg slot) -> candidate types.
-        let mut candidates: BTreeMap<(u64, usize), Vec<TypeRef>> = BTreeMap::new();
-
-        for fact in &self.facts {
-            // The value flowing into the slot is typed only once the function
-            // that produced it has a signature.
-            let Some(h_sig) = result
-                .get(&fact.producer)
-                .and_then(|i| i.signature.as_ref())
-            else {
-                continue;
-            };
-            candidates
-                .entry((fact.callee, fact.slot))
-                .or_default()
-                .push(h_sig.return_type.clone());
-        }
-
-        // Unify each slot, then keep the contiguous prefix arg0, arg1, … .
-        let mut per_slot: BTreeMap<u64, BTreeMap<usize, TypeRef>> = BTreeMap::new();
-        for ((g_addr, slot), types) in candidates {
-            let first = &types[0];
-            if types.iter().all(|t| t == first) {
-                per_slot
-                    .entry(g_addr)
-                    .or_default()
-                    .insert(slot, first.clone());
-            }
-        }
-        let mut out = BTreeMap::new();
-        for (g_addr, slots) in per_slot {
-            let mut params = Vec::new();
-            let mut k = 0;
-            while let Some(t) = slots.get(&k) {
-                params.push(t.clone());
-                k += 1;
-            }
-            if !params.is_empty() {
-                out.insert(g_addr, params);
-            }
-        }
-        out
     }
 
     /// Find the import name for a given address, if any.
@@ -463,89 +596,6 @@ impl<'a> TypePropagator<'a> {
         }
         None
     }
-}
-
-/// Whether any control-flow transfer (jump, conditional branch, or return)
-/// appears strictly between the two sites in program order. Used to keep the
-/// single-path `reaching_def` links sound: if flow can divert between a value's
-/// producer and consumer, the linear "latest definition" may not be the one
-/// that actually reaches at runtime.
-fn control_flow_between(il: &FunctionIl, a: Site, b: Site) -> bool {
-    let a = (a.inst_index, a.stmt_index);
-    let b = (b.inst_index, b.stmt_index);
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    // Only instructions in `lo.0..=hi.0` can hold a statement between the two
-    // sites; skipping the rest keeps this linear in the gap, not in the
-    // function, which matters when it runs once per inference candidate.
-    let span = il
-        .mlil
-        .instructions
-        .iter()
-        .enumerate()
-        .skip(lo.0)
-        .take(hi.0.saturating_sub(lo.0) + 1);
-    for (ii, inst) in span {
-        for (si, stmt) in inst.stmts.iter().enumerate() {
-            let here = (ii, si);
-            if here > lo
-                && here < hi
-                && matches!(
-                    stmt,
-                    MlilStmt::Jump { .. }
-                        | MlilStmt::BranchIf { .. }
-                        | MlilStmt::Return
-                        // Unknown effects: the value may have been clobbered,
-                        // so producer/consumer links across it are unsound.
-                        | MlilStmt::Unimplemented { .. }
-                )
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The statement at `site` within a function's IL.
-fn stmt_at(il: &FunctionIl, site: Site) -> Option<&MlilStmt> {
-    il.mlil
-        .instructions
-        .get(site.inst_index)?
-        .stmts
-        .get(site.stmt_index)
-}
-
-/// If `stmt` is a (modelled) call to a direct target, return that address.
-/// Calls are `Assign { src: Call { target: Const(addr), .. }, .. }` after
-/// [`model_call_effects`].
-fn call_target(stmt: &MlilStmt) -> Option<u64> {
-    if let MlilStmt::Assign { src, .. } = stmt
-        && let MlilExpr::Call { target, .. } = src
-        && let MlilExpr::Const(addr) = target.as_ref()
-    {
-        return Some(*addr);
-    }
-    None
-}
-
-/// If `stmt` is a direct call that defines `ret_reg`, return the call target.
-fn call_defining(stmt: Option<&MlilStmt>, ret_reg: &str) -> Option<u64> {
-    let stmt = stmt?;
-    if let MlilStmt::Assign { dest, .. } = stmt
-        && dest.name == ret_reg
-    {
-        return call_target(stmt);
-    }
-    None
-}
-
-/// Whether `stmt` is `dest_reg = src_reg` (a plain register copy).
-fn is_copy_from(stmt: Option<&MlilStmt>, dest_reg: &str, src_reg: &str) -> bool {
-    matches!(
-        stmt,
-        Some(MlilStmt::Assign { dest, src: MlilExpr::Var(v) })
-            if dest.name == dest_reg && v.name == src_reg
-    )
 }
 
 #[cfg(test)]
@@ -864,7 +914,15 @@ mod tests {
         .unwrap();
         let defuse = DefUse::build(&mlil);
         let mut il_map = BTreeMap::new();
-        il_map.insert(0x1000, FunctionIl { mlil, defuse, abi });
+        il_map.insert(
+            0x1000,
+            FunctionIl {
+                mlil,
+                defuse,
+                abi,
+                arch: Architecture::X86_64,
+            },
+        );
 
         let mut functions = FunctionManager::default();
         for (a, name) in [(0x1000u64, "C"), (0x4000, "sub_4000"), (0x5000, "use_str")] {
@@ -973,7 +1031,15 @@ mod tests {
         .unwrap();
         let defuse = DefUse::build(&mlil);
         let mut il_map = BTreeMap::new();
-        il_map.insert(0x1000, FunctionIl { mlil, defuse, abi });
+        il_map.insert(
+            0x1000,
+            FunctionIl {
+                mlil,
+                defuse,
+                abi,
+                arch: Architecture::X86_64,
+            },
+        );
 
         let mut functions = FunctionManager::default();
         for (a, name) in [(0x1000u64, "C"), (0x4000, "sub_4000"), (0x5000, "use_str")] {
@@ -1077,7 +1143,15 @@ mod tests {
         .unwrap();
         let defuse = DefUse::build(&mlil);
         let mut il_map = BTreeMap::new();
-        il_map.insert(0x1000, FunctionIl { mlil, defuse, abi });
+        il_map.insert(
+            0x1000,
+            FunctionIl {
+                mlil,
+                defuse,
+                abi,
+                arch: Architecture::X86_64,
+            },
+        );
 
         let mut functions = FunctionManager::default();
         for (a, name) in [(0x1000u64, "C"), (0x4000, "sub_4000"), (0x5000, "make_str")] {
@@ -1179,7 +1253,15 @@ mod tests {
                 instructions: route(entry, callee, sink),
             };
             let defuse = DefUse::build(&mlil);
-            il_map.insert(entry, FunctionIl { mlil, defuse, abi });
+            il_map.insert(
+                entry,
+                FunctionIl {
+                    mlil,
+                    defuse,
+                    abi,
+                    arch: Architecture::X86_64,
+                },
+            );
         }
 
         let mut functions = FunctionManager::default();

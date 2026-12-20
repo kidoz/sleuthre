@@ -68,6 +68,23 @@ Virtual dispatch resolution runs before field folding. If field folding ran firs
 the vtable load into a synthetic field access and the resolver would no longer recognize the
 pattern.
 
+### Types across calls
+
+When a function returns a value that another function receives through an argument register,
+Sleuthre links the return type to that parameter. Within a basic block it follows register
+copies and matching pointer-width stores and loads at fixed stack or absolute addresses. An overlapping
+write, unknown store, frame change or intervening call can invalidate a saved value.
+For example, if two callers pass the results of different functions to the same parameter, a
+known return type can constrain both that parameter and the other return type. Conflicting
+evidence leaves the disputed slots unknown. A void return supplies no type evidence.
+
+Run **View → Re-Analyze…** with type propagation enabled to recompute inferred signatures.
+Manual signatures, debug information and library types remain authoritative. A call-site
+override stays local to that instruction. An indirect call can contribute evidence when its target resolves
+to a known function or import. This includes register-held addresses, spilled function
+pointers and pointer-sized entries in read-only tables. Unresolved calls and control-flow
+joins stop the transfer.
+
 ## Cache invalidation
 
 Decompiled functions are cached in the project. The cache tracks dependencies between annotations

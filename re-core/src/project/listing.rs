@@ -131,7 +131,7 @@ impl Project {
     pub fn listing_kind(&self, address: u64) -> ListingKind {
         self.listing.span(address, u64::MAX).1
     }
-    pub(super) fn code_limit(&self, addr: u64, end: u64) -> u64 {
+    pub(crate) fn code_limit(&self, addr: u64, end: u64) -> u64 {
         if self.listing.blocked(addr) {
             return addr;
         }
@@ -555,6 +555,10 @@ impl Project {
             changes,
             Refresh::Functions,
         )
+    }
+
+    pub(crate) fn call_overrides(&self) -> &BTreeMap<u64, CallPrototype> {
+        &self.listing.calls
     }
 
     pub fn call_prototype(&self, address: u64) -> Option<&CallPrototype> {

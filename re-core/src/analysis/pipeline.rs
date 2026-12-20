@@ -508,90 +508,7 @@ fn analyze_loaded_with_bytes(
     if config.type_propagation {
         check_cancelled(cancellation)?;
         on_progress(AnalysisStage::TypePropagation);
-        // Lift each function to IL (with call ABI effects + def-use) so the
-        // propagator can run backward inference across calls. Cancellation-aware;
-        // functions whose arch ABI is unmodelled or that fail to lift are skipped.
-        //
-        // Each function's IL is summarized into call-flow facts and then
-        // dropped: retaining every function's MLIL at once costs gigabytes on a
-        // large binary, and inference only ever reads the facts.
-        //
-        // Functions are independent, so the lift is split across threads. Each
-        // worker builds its own `Disassembler` (Capstone is `!Send`) and takes a
-        // contiguous chunk; concatenating the chunk results in order reproduces
-        // the sequential fact order exactly.
-        let mut call_flow_facts = Vec::new();
-        if let Some(ref decoder) = disasm {
-            let order = decoder.endianness;
-            let funcs: Vec<&crate::analysis::functions::Function> =
-                project.functions.functions.values().collect();
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(funcs.len())
-                .max(1);
-            let chunk_len = funcs.len().div_ceil(workers).max(1);
-            let memory = &project.memory_map;
-            let (arch, format) = (loaded.arch, loaded.format);
-            let per_chunk: Vec<Vec<crate::analysis::type_propagation::CallFlowFact>> =
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = funcs
-                        .chunks(chunk_len)
-                        .map(|chunk| {
-                            scope.spawn(move || {
-                                let mut out = Vec::new();
-                                let Ok(d) = Disassembler::with_endianness(arch, order) else {
-                                    return out;
-                                };
-                                for func in chunk {
-                                    if cancellation.is_some_and(AnalysisCancellation::is_cancelled)
-                                    {
-                                        break;
-                                    }
-                                    if let Some(il) =
-                                        FunctionIl::build(memory, &d, arch, format, func)
-                                    {
-                                        crate::analysis::type_propagation::extract_call_flow_facts(
-                                            &il, &mut out,
-                                        );
-                                    }
-                                }
-                                out
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_default())
-                        .collect()
-                });
-            // A cancellation observed mid-lift leaves the facts partial; fail
-            // here rather than propagating types from an incomplete picture.
-            check_cancelled(cancellation)?;
-            call_flow_facts = per_chunk.into_iter().flatten().collect();
-        }
-        let propagator = TypePropagator::new(
-            &project.functions,
-            &project.xrefs,
-            &project.type_libs,
-            &project.imports,
-        )
-        .with_call_flow_facts(call_flow_facts);
-        let type_info = propagator.propagate(&debug_info, &project.types);
-        for (&addr, info) in &type_info {
-            if let Some(ref sig) = info.signature {
-                project
-                    .types
-                    .function_signatures
-                    .entry(addr)
-                    .or_insert_with(|| sig.clone());
-                if let Some(func) = project.functions.functions.get_mut(&addr)
-                    && func.name.starts_with("sub_")
-                {
-                    func.name.clone_from(&sig.name);
-                }
-            }
-        }
+        propagate_types(&mut project, disasm.as_ref(), &debug_info, cancellation)?;
     }
 
     // --- Analysis passes ---
@@ -714,6 +631,158 @@ fn apply_exception_tables(
     project.functions.apply_runtime_functions(&entries)
 }
 
+fn propagate_types(
+    project: &mut Project,
+    disasm: Option<&Disassembler>,
+    debug_info: &debuginfo::DebugInfo,
+    cancellation: Option<&AnalysisCancellation>,
+) -> Result<()> {
+    // Lift each function to IL with explicit call ABI effects so the
+    // propagator can run backward inference across calls. Cancellation-aware;
+    // functions whose arch ABI is unmodelled or that fail to lift are skipped.
+    //
+    // Each function's IL is summarized into call-flow facts and then
+    // dropped: retaining every function's MLIL at once costs gigabytes on a
+    // large binary, and inference only ever reads the facts.
+    //
+    // Functions are independent, so the lift is split across threads. Each
+    // worker builds its own `Disassembler` (Capstone is `!Send`) and takes a
+    // contiguous chunk; concatenating the chunk results in order reproduces
+    // the sequential fact order exactly.
+    let mut call_flow_facts = Vec::new();
+    if let Some(decoder) = disasm {
+        let order = decoder.endianness;
+        let functions = &project.functions.functions;
+        let overrides = project.call_overrides();
+        let imports: std::collections::HashSet<_> =
+            project.imports.iter().map(|i| i.address).collect();
+        let imports = &imports;
+        let funcs: Vec<_> = functions
+            .values()
+            .filter_map(|func| {
+                use std::ops::Bound::{Excluded, Unbounded};
+                let start = func.start_address;
+                let next = functions
+                    .range((Excluded(start), Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(&a, _)| a);
+                let end = func
+                    .end_address
+                    .unwrap_or_else(|| start.saturating_add(0x400))
+                    .min(next)
+                    .min(start.saturating_add(0x4000));
+                if end <= start {
+                    return None;
+                }
+                let stop = project.code_limit(start, end);
+                (stop > start).then_some((func, stop))
+            })
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(funcs.len())
+            .max(1);
+        let chunk_len = funcs.len().div_ceil(workers).max(1);
+        let memory = &project.memory_map;
+        let (arch, format) = (project.arch, project.binary_format);
+        let per_chunk: Vec<Vec<crate::analysis::type_propagation::CallFlowFact>> =
+            std::thread::scope(|scope| -> Result<_> {
+                let handles: Vec<_> = funcs
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        scope.spawn(move || -> Result<_> {
+                            let mut out = Vec::new();
+                            let d = Disassembler::with_endianness(arch, order)?;
+                            for &(func, stop) in chunk {
+                                if cancellation.is_some_and(AnalysisCancellation::is_cancelled) {
+                                    break;
+                                }
+                                if let Some((il, _)) =
+                                    FunctionIl::lift(memory, &d, arch, format, func, Some(stop))
+                                {
+                                    crate::analysis::type_propagation::extract_with_abi(
+                                        &il,
+                                        &mut out,
+                                        arch.pointer_size(),
+                                        |site, target| {
+                                            if overrides.contains_key(&site)
+                                                || !(functions.contains_key(&target)
+                                                    || imports.contains(&target))
+                                            {
+                                                return None;
+                                            }
+                                            let cc = functions
+                                                .get(&target)
+                                                .map_or(func.calling_convention, |f| {
+                                                    f.calling_convention
+                                                });
+                                            super::abi::abi_registers(arch, cc, format)
+                                        },
+                                        |slot| {
+                                            if imports.contains(&slot) {
+                                                return Some(slot);
+                                            }
+                                            super::type_propagation::read_pointer(
+                                                memory,
+                                                slot,
+                                                arch.pointer_size(),
+                                                order,
+                                            )
+                                            .filter(|target| functions.contains_key(target))
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            crate::Error::Internal("Type analysis worker failed".into())
+                        })?
+                    })
+                    .collect()
+            })?;
+        // A cancellation observed mid-lift leaves the facts partial; fail
+        // here rather than propagating types from an incomplete picture.
+        check_cancelled(cancellation)?;
+        call_flow_facts = per_chunk.into_iter().flatten().collect();
+    }
+    let propagator = TypePropagator::new(
+        &project.functions,
+        &project.xrefs,
+        &project.type_libs,
+        &project.imports,
+    )
+    .with_call_flow_facts(call_flow_facts);
+    let type_info = propagator.propagate(debug_info, &project.types);
+    check_cancelled(cancellation)?;
+    // Guesses from an earlier run must never become their own evidence.
+    project
+        .types
+        .function_signatures
+        .retain(|_, s| !s.source.is_inferred());
+    for (&addr, info) in &type_info {
+        if let Some(ref sig) = info.signature {
+            project
+                .types
+                .function_signatures
+                .entry(addr)
+                .or_insert_with(|| sig.clone());
+            if let Some(func) = project.functions.functions.get_mut(&addr)
+                && func.name.starts_with("sub_")
+            {
+                func.name.clone_from(&sig.name);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_cancelled(cancellation: Option<&AnalysisCancellation>) -> Result<()> {
     if cancellation.is_some_and(AnalysisCancellation::is_cancelled) {
         return Err(crate::error::Error::Analysis(
@@ -830,28 +899,7 @@ fn reanalyze_inner(
     if config.type_propagation {
         check_cancelled(cancellation)?;
         on_progress(AnalysisStage::TypePropagation);
-        let propagator = TypePropagator::new(
-            &project.functions,
-            &project.xrefs,
-            &project.type_libs,
-            &project.imports,
-        );
-        let debug_info = Default::default();
-        let type_info = propagator.propagate(&debug_info, &project.types);
-        for (&addr, info) in &type_info {
-            if let Some(ref sig) = info.signature {
-                project
-                    .types
-                    .function_signatures
-                    .entry(addr)
-                    .or_insert_with(|| sig.clone());
-                if let Some(func) = project.functions.functions.get_mut(&addr)
-                    && func.name.starts_with("sub_")
-                {
-                    func.name.clone_from(&sig.name);
-                }
-            }
-        }
+        propagate_types(project, disasm.as_ref(), &Default::default(), cancellation)?;
     }
 
     let mut findings = Vec::new();
