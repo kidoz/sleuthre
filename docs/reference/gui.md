@@ -73,6 +73,26 @@ the last layout when you open a project after restarting.
 - **Reset layout…** restores the starting arrangement of the active built-in
   layout for the current window size. Save a copy first to keep your changes.
 
+### Undo and redo layout changes
+
+Choose **Layout → Undo Layout Change** or **Redo Layout Change**. The
+menu shows which part of the layout will change. You can also type
+`>undo layout` or `>redo layout` in the command palette.
+
+![Layout menu showing the next undo for tabs and panes and redo for tab pins](../screenshots/layout-history.png)
+
+For example, after closing several tabs together, undo once to restore the
+group, including its pins and the previously selected tab. Layout history
+also covers splits, swaps, divider changes, floating windows and panel
+visibility. Switching between open tabs leaves the history in place.
+Your current address and project edits stay unchanged. **Edit → Undo**
+and **Edit → Redo** still apply to project edits.
+
+Sleuthre keeps up to 32 changes in memory for the active layout. A new
+layout change clears redo. Switching projects or layouts, saving a new
+copy or restarting starts a fresh history. Exit Focus Mode to use these
+commands.
+
 ### Split and move tabs
 
 Right-click a tab, including a background tab, to change where it appears.
