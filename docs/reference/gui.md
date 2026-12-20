@@ -73,6 +73,35 @@ the last layout when you open a project after restarting.
 - **Reset layout…** restores the starting arrangement of the active built-in
   layout for the current window size. Save a copy first to keep your changes.
 
+### Split and move tabs
+
+Right-click a tab, including a background tab, to change where it appears.
+Use **Windows** or the command palette for the active tab. Leave Focus Mode
+first so the panes are visible.
+
+| Command | Result |
+|---|---|
+| **Split Right** | Move the tab into a new pane beside the original pane. |
+| **Split Below** | Move the tab into a new pane underneath the original pane. |
+| **Move to Another Pane** | Append the tab to an existing pane and select it there. |
+
+Splitting requires at least two tabs in the same pane. For example, open
+**Hex View** alongside **Disassembly** in the tab bar, then right-click
+**Hex View** and choose **Split Right** to see both views at once. Drag
+the divider to resize them.
+
+The move menu names each destination by its visible tab and marks floating
+windows. Hover over a destination to preview it. If the main workspace is
+empty, choose **Main workspace** to dock a floating tab there.
+
+![Moving Graph into the highlighted Pseudocode pane from the tab menu](../screenshots/arrange-tabs.png)
+
+Type `>split` to choose a direction or `>move` followed by a destination
+name. Use the arrow keys to preview the highlighted choice, **Enter** to
+apply it, or **Escape** to cancel. Pins and the selected address stay intact.
+Moving the last tab out of a pane removes that pane and keeps Recently Closed
+unchanged.
+
 ### Pinned tabs
 
 Right-click a tab and choose **Pin Tab** to protect it from accidental closure.
@@ -602,6 +631,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 **Switch View…** opens the [quick view switcher](#quick-view-switcher).
 **Reopen Closed View** [restores the last closed tab](#reopen-a-closed-view).
 **Pin Active Tab** [protects the active tab from closing](#pinned-tabs).
+**Split Right**, **Split Below** and **Move to Another Pane** [rearrange the active tab](#split-and-move-tabs).
 **Close Tabs** [closes several tabs in the active pane](#close-multiple-tabs).
 Views are grouped under **Code**, **Data**, **Analysis**, **Files** and **Debugging**.
 For example, choose **Windows → Code → Graph** or **Windows → Analysis → Triage**.
