@@ -9,9 +9,7 @@ use crate::il::ssa::{DefUse, model_call_effects};
 use crate::loader::{BinaryFormat, Import};
 use crate::memory::MemoryMap;
 use crate::typelib::TypeLibraryManager;
-use crate::types::{
-    FunctionParameter, FunctionSignature, PrimitiveType, SignatureSource, TypeManager, TypeRef,
-};
+use crate::types::{FunctionSignature, TypeManager, TypeRef};
 use std::collections::BTreeMap;
 
 /// Type information inferred for a single function.
@@ -19,6 +17,7 @@ use std::collections::BTreeMap;
 pub struct FunctionTypeInfo {
     pub signature: Option<FunctionSignature>,
     pub var_types: BTreeMap<String, TypeRef>,
+    pub signature_evidence: Vec<SignatureEvidence>,
 }
 
 /// Per-function IL prepared for interprocedural inference: MLIL with call ABI
@@ -107,8 +106,8 @@ impl FunctionIl {
 /// `callee`, argument slot `slot` held the return value of a call to
 /// `producer`.
 ///
-/// This is the whole of what backward inference reads from the IL, and it does
-/// not depend on which signatures are known yet. Extract once, then release the IL.
+/// This link does not depend on known signatures. The pipeline also records
+/// full-width forwarding from LLIL before lowering register aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallFlowFact {
     pub callee: u64,
@@ -320,79 +319,10 @@ enum Endpoint {
     Parameter(u64, usize),
 }
 
-/// Record full-width entry-register copies before MLIL widens subregisters.
-/// A register merely holding a value at a call is not proof of an argument.
-/// Link it only if the callee actually dereferences that incoming register.
-#[derive(Default)]
-pub(super) struct LayoutFlow {
-    reads: std::collections::BTreeSet<Endpoint>,
-    forwards: Vec<(Endpoint, Endpoint)>,
-}
-
-impl LayoutFlow {
-    pub fn inspect(
-        &mut self,
-        il: &crate::il::llil::LlilFunction,
-        entry: u64,
-        abi: AbiRegisters,
-        callee_abi: impl Fn(u64, u64) -> Option<AbiRegisters>,
-    ) {
-        use crate::il::llil::{LlilExpr as E, LlilStmt as S};
-        use crate::il::mlil::canonical_register;
-        let mut origins: std::collections::HashMap<String, usize> = abi
-            .arg_regs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.to_string(), i))
-            .collect();
-        for inst in &il.instructions {
-            for stmt in &inst.stmts {
-                let mut read = |addr| {
-                    if let Some((base, _)) = super::struct_inference::base_plus_offset(il, addr)
-                        && let Some(&slot) = origins.get(base)
-                    {
-                        self.reads.insert(Endpoint::Parameter(entry, slot));
-                    }
-                };
-                match stmt {
-                    S::SetReg { dest, src } => {
-                        if let E::Load { addr, .. } = il.exprs[*src] {
-                            read(addr);
-                        }
-                        let copy = match &il.exprs[*src] {
-                            E::Reg(reg) if canonical_register(dest) == *dest => {
-                                origins.get(reg).copied()
-                            }
-                            _ => None,
-                        };
-                        origins.remove(&canonical_register(dest));
-                        if let Some(slot) = copy {
-                            origins.insert(dest.clone(), slot);
-                        }
-                    }
-                    S::Store { addr, .. } => read(*addr),
-                    S::Call { target } => {
-                        if let E::Const(callee) = il.exprs[*target]
-                            && let Some(out) = callee_abi(inst.address, callee)
-                        {
-                            for (i, &reg) in out.arg_regs.iter().enumerate() {
-                                if let Some(&slot) = origins.get(reg) {
-                                    self.forwards.push((
-                                        Endpoint::Parameter(entry, slot),
-                                        Endpoint::Parameter(callee, i),
-                                    ));
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    S::Nop => {}
-                    _ => return,
-                }
-            }
-        }
-    }
-}
+mod signatures;
+pub(super) use signatures::SignatureFlow;
+pub(crate) use signatures::register_type;
+pub use signatures::{SignatureAnchor, SignatureEvidence};
 
 pub struct TypePropagator<'a> {
     functions: &'a FunctionManager,
@@ -406,7 +336,7 @@ pub struct TypePropagator<'a> {
     /// seed/forward passes run alone.
     facts: Vec<CallFlowFact>,
     layouts: BTreeMap<Endpoint, TypeRef>,
-    forwards: Vec<(Endpoint, Endpoint)>,
+    flow: SignatureFlow,
 }
 
 impl<'a> TypePropagator<'a> {
@@ -424,7 +354,7 @@ impl<'a> TypePropagator<'a> {
             il: None,
             facts: Vec::new(),
             layouts: Default::default(),
-            forwards: Vec::new(),
+            flow: Default::default(),
         }
     }
 
@@ -458,18 +388,17 @@ impl<'a> TypePropagator<'a> {
         self
     }
 
-    pub(super) fn with_layouts(
+    pub(super) fn with_flows(
         mut self,
         project: &crate::project::Project,
-        flows: Vec<LayoutFlow>,
+        flows: Vec<SignatureFlow>,
     ) -> Self {
         use super::struct_inference::EvidenceStatus;
-        let mut reads = std::collections::BTreeSet::new();
         for flow in flows {
-            reads.extend(flow.reads);
-            self.forwards.extend(flow.forwards);
+            self.flow.reads.extend(flow.reads);
+            self.flow.forwards.extend(flow.forwards);
+            self.flow.returns.extend(flow.returns);
         }
-        self.forwards.retain(|(_, b)| reads.contains(b));
         for candidate in &project.struct_candidates {
             if candidate.status == EvidenceStatus::Accepted
                 && let Some(owner) = &candidate.accepted_type
@@ -481,7 +410,7 @@ impl<'a> TypePropagator<'a> {
                 && let Some(i) = project.candidate_param_index(candidate.function, &candidate.base)
             {
                 let endpoint = Endpoint::Parameter(candidate.function, i);
-                if reads.contains(&endpoint) {
+                if self.flow.reads.contains(&endpoint) {
                     self.layouts.insert(
                         endpoint,
                         TypeRef::Pointer(Box::new(TypeRef::Named(owner.clone()))),
@@ -562,8 +491,12 @@ impl<'a> TypePropagator<'a> {
             }
         }
         let inferred = self.infer_signatures(&seeds);
-        for (addr, sig) in inferred {
-            result.entry(addr).or_default().signature = Some(sig);
+        for (addr, info) in inferred {
+            let item = result.entry(addr).or_default();
+            if info.signature.is_some() {
+                item.signature = info.signature;
+            }
+            item.signature_evidence = info.signature_evidence;
         }
         // Forward resolved types to call sites.
         // For each call xref where the target has a known signature,
@@ -599,118 +532,6 @@ impl<'a> TypePropagator<'a> {
         result
     }
 
-    fn infer_signatures(
-        &self,
-        seeds: &BTreeMap<u64, &FunctionSignature>,
-    ) -> BTreeMap<u64, FunctionSignature> {
-        use Endpoint::*;
-        let mut links = BTreeMap::<Endpoint, Vec<Endpoint>>::new();
-        for fact in &self.facts {
-            if fact.slot >= 8
-                || seeds
-                    .get(&fact.callee)
-                    .is_some_and(|s| fact.slot >= s.parameters.len())
-                || seeds.get(&fact.producer).is_some_and(|s| {
-                    matches!(s.return_type, TypeRef::Primitive(PrimitiveType::Void))
-                })
-            {
-                continue;
-            }
-            let a = Return(fact.producer);
-            let b = Parameter(fact.callee, fact.slot);
-            links.entry(a).or_default().push(b);
-            links.entry(b).or_default().push(a);
-        }
-        // Include only forwarding components connected to reviewed layouts.
-        let mut adjacency = BTreeMap::<Endpoint, Vec<Endpoint>>::new();
-        for &(a, b) in &self.forwards {
-            if [a,b].iter().any(|ep|matches!(ep,Parameter(f,i) if seeds.get(f).is_some_and(|s| *i>=s.parameters.len()))){
-                continue;
-            }
-            adjacency.entry(a).or_default().push(b);
-            adjacency.entry(b).or_default().push(a);
-        }
-        let mut pending: Vec<_> = self.layouts.keys().copied().collect();
-        let mut expanded = std::collections::BTreeSet::new();
-        while let Some(node) = pending.pop() {
-            if expanded.insert(node) {
-                let neighbors = adjacency.remove(&node).unwrap_or_default();
-                pending.extend(&neighbors);
-                links.entry(node).or_default().extend(neighbors);
-            }
-        }
-        let mut resolved = BTreeMap::new();
-        let mut visited = std::collections::BTreeSet::new();
-        for &root in links.keys() {
-            if !visited.insert(root) {
-                continue;
-            }
-            let mut pending = vec![root];
-            let mut group = vec![];
-            let mut agreed = None;
-            let mut conflict = false;
-            while let Some(node) = pending.pop() {
-                group.push(node);
-                let known = match node {
-                    Return(a) => seeds.get(&a).map(|s| &s.return_type),
-                    Parameter(a, i) => seeds
-                        .get(&a)
-                        .and_then(|s| s.parameters.get(i))
-                        .map(|p| &p.type_ref),
-                };
-                for ty in known.into_iter().chain(self.layouts.get(&node)) {
-                    if agreed.is_some_and(|prev| prev != ty) {
-                        conflict = true;
-                    }
-                    agreed = Some(ty);
-                }
-                for &next in &links[&node] {
-                    if visited.insert(next) {
-                        pending.push(next);
-                    }
-                }
-            }
-            if !conflict
-                && let Some(ty) = agreed
-                && !matches!(ty, TypeRef::Primitive(PrimitiveType::Void))
-            {
-                for node in group {
-                    resolved.insert(node, ty);
-                }
-            }
-        }
-        let mut inferred = BTreeMap::new();
-        for (&addr, f) in &self.functions.functions {
-            if seeds.contains_key(&addr) {
-                continue;
-            }
-            let ret = resolved.get(&Return(addr));
-            let mut parameters = vec![];
-            while let Some(ty) = resolved.get(&Parameter(addr, parameters.len())) {
-                parameters.push(FunctionParameter {
-                    name: format!("arg{}", parameters.len()),
-                    type_ref: (**ty).clone(),
-                });
-            }
-            if ret.is_none() && parameters.is_empty() {
-                continue;
-            }
-            inferred.insert(
-                addr,
-                FunctionSignature {
-                    name: f.name.clone(),
-                    return_type: ret
-                        .map_or(TypeRef::Primitive(PrimitiveType::Void), |ty| (**ty).clone()),
-                    parameters,
-                    calling_convention: String::new(),
-                    is_variadic: false,
-                    source: SignatureSource::Inferred,
-                },
-            );
-        }
-        inferred
-    }
-
     /// Find the import name for a given address, if any.
     fn find_import_name(&self, addr: u64) -> Option<String> {
         self.imports
@@ -743,7 +564,7 @@ mod tests {
     use super::*;
     use crate::analysis::functions::Function;
     use crate::analysis::xrefs::Xref;
-    use crate::types::{FunctionParameter, PrimitiveType};
+    use crate::types::{FunctionParameter, PrimitiveType, SignatureSource};
 
     #[test]
     fn seed_from_debug_info() {

@@ -121,7 +121,32 @@ For example, if two callers pass the results of different functions to the same 
 known return type can constrain both that parameter and the other return type. Conflicting
 evidence leaves the disputed slots unknown. A void return supplies no type evidence.
 
+On x86-64 and AArch64, the analysis also follows full-width register copies through
+straight-line wrappers. For example, if a wrapper passes its first argument to a function
+that takes a `uint32_t *` and returns that function's `uint32_t` result unchanged, the
+wrapper can inherit both types. The called function must have a known parameter or
+show how it uses the incoming value. A register that happens to be live at a call
+does not by itself establish an argument. Branches, partial writes and unknown calls
+limit this analysis. It does not reconstruct stack arguments or floating-point register
+transfers.
+
 Run **View → Re-Analyze…** with type propagation enabled to recompute inferred signatures.
+Open **Inference Evidence → Signatures** or click a decompiler signature badge. Each
+row identifies an argument or return value and the source of its type. **Conflicts only**
+shows disputed slots and two incompatible sources. Click the function address to open
+its pseudocode. Saved projects retain the last report. Re-analysis replaces it and
+never treats previous guesses as independent evidence.
+
+The score ranks evidence on a 100-point scale. A reviewed layout at the same slot
+starts at 95. A direct transfer scores 90, with 10 points deducted for each additional
+transfer down to 40. Agreement from multiple distinct typed slots adds 5. Duplicate
+calls and cycles add no support. These are heuristic scores, not probabilities.
+
+A conflict scores zero and blocks inference for the connected slots, even if a majority
+of sources agree. Unrelated slots can still resolve. If an earlier argument is missing,
+later positions remain visible in the report without shifting their positions in the
+signature. Correct a source or set a call-site override and re-analyze to reassess it.
+
 Manual signatures, debug information and library types remain authoritative. A call-site
 override stays local to that instruction. An indirect call can contribute evidence when its target resolves
 to a known function or import. This includes register-held addresses, spilled function

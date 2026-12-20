@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::analysis::abi::abi_registers;
 use crate::analysis::functions::CallingConvention;
 use crate::analysis::stack::{StackBase, StackVariable};
-use crate::analysis::type_propagation::FunctionTypeInfo;
+use crate::analysis::type_propagation::{FunctionTypeInfo, register_type};
 use crate::il::hlil::{self, HlilExpr, HlilStmt};
 use crate::il::mlil::{MlilExpr, MlilFunction, MlilStmt, SsaVar};
 use crate::loader::BinaryFormat;
@@ -591,6 +591,64 @@ pub(crate) fn retain_reachable(func: &mut MlilFunction) {
     func.instructions.retain(|_| live.next().unwrap_or(false));
 }
 
+/// Check the actual call/return sequence before dead-store elimination can
+/// hide a result clobber. A local prototype takes precedence over inference.
+fn forwarded_result(
+    mlil: &MlilFunction,
+    arch: crate::arch::Architecture,
+    instructions: &[crate::disasm::Instruction],
+    types: &TypeManager,
+    calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
+) -> Option<(u64, bool)> {
+    use crate::arch::Architecture;
+    if !matches!(arch, Architecture::X86_64 | Architecture::Arm64) {
+        return None;
+    }
+    let ret = &types.function_signatures.get(&mlil.entry)?.return_type;
+    if !register_type(ret) {
+        return None;
+    }
+    let (last, body) = mlil.instructions.split_last()?;
+    if !matches!(last.stmts.as_slice(), [MlilStmt::Return]) {
+        return None;
+    }
+    // AArch64: stp x29,x30,[sp,#-16]! / optional mov x29,sp /
+    // bl target / ldp x29,x30,[sp],#16 / ret. Match the exact frame pair.
+    let frame = arch == Architecture::Arm64
+        && matches!(body.len(), 3 | 4)
+        && instructions.get(..body.len()).is_some_and(|ins| {
+            ins[0].bytes == 0xa9bf7bfdu32.to_le_bytes()
+                && (ins.len() == 3 || ins[1].bytes == 0x910003fdu32.to_le_bytes())
+                && ins[ins.len() - 1].bytes == 0xa8c17bfdu32.to_le_bytes()
+                && ins.iter().zip(body).all(|(i, b)| i.address == b.address)
+        });
+    let call = body.iter().rev().nth(usize::from(frame))?;
+    let [
+        MlilStmt::Call {
+            target: MlilExpr::Const(target),
+            ..
+        },
+    ] = call.stmts.as_slice()
+    else {
+        return None;
+    };
+    if calls.contains_key(&call.address)
+        || body.iter().flat_map(|i| &i.stmts).any(|s| {
+            matches!(
+                s,
+                MlilStmt::Jump { .. }
+                    | MlilStmt::BranchIf { .. }
+                    | MlilStmt::Return
+                    | MlilStmt::Unimplemented { .. }
+            )
+        })
+        || &types.function_signatures.get(target)?.return_type != ret
+    {
+        return None;
+    }
+    Some((call.address, frame))
+}
+
 /// Recover the register prefix defined in this block and retain each argument's
 /// instruction even when propagation replaces the register with a literal.
 pub(crate) fn recover_register_call_args(
@@ -623,7 +681,7 @@ pub(crate) fn recover_register_call_args(
     // Latest version of each argument register defined in the current block.
     let mut defined = HashMap::new();
     // Entry arguments have no defining instruction in this function.
-    // Forward a live-in only when both signatures agree on its struct type.
+    // Forward a live-in only when both signatures agree on its register type.
     let mut incoming = types
         .function_signatures
         .get(&func.entry)
@@ -673,7 +731,12 @@ pub(crate) fn recover_register_call_args(
                                         .parameters
                                         .get(i)
                                         .is_some_and(|p| p.type_ref == expected.type_ref)
-                                    && struct_pointer(&expected.type_ref, types).is_some()
+                                    && sig.parameters[..=args.len()]
+                                        .iter()
+                                        .all(|p| register_type(&p.type_ref))
+                                    && caller_sig.parameters[..=i]
+                                        .iter()
+                                        .all(|p| register_type(&p.type_ref))
                                 {
                                     args.push(MlilExpr::Var(SsaVar {
                                         name: reg.into(),
@@ -2878,6 +2941,18 @@ pub(crate) fn decompile_with_calls(
     ) {
         retain_reachable(&mut mlil);
     }
+    let forwarded = forwarded_result(&mlil, arch, instructions, types, calls);
+    // A matched FP/LR save and restore surround just the call. They introduce
+    // neither source-level arguments nor stack locals in a forwarding wrapper.
+    let local_instructions = if let Some((site, true)) = forwarded {
+        mlil.instructions.retain(|i| {
+            i.address >= site
+                && (i.address == site || matches!(i.stmts.as_slice(), [MlilStmt::Return]))
+        });
+        &[][..]
+    } else {
+        instructions
+    };
     // Structural cleanup first (operates on names, before versioning), then
     // version defs and uses together so each use names its reaching definition.
     crate::il::mlil::reconstruct_stack_operations(&mut mlil);
@@ -2896,8 +2971,15 @@ pub(crate) fn decompile_with_calls(
     flow.lower(&mut mlil);
     crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
 
-    let (mut info, stack_map) =
-        analyze_function_signature(&mlil, instructions, arch, symbols, type_info, types, cc);
+    let (mut info, stack_map) = analyze_function_signature(
+        &mlil,
+        local_instructions,
+        arch,
+        symbols,
+        type_info,
+        types,
+        cc,
+    );
     let accumulator = abi_return_regs(arch, cc).first().and_then(|reg| {
         if flow.joined_return(reg) {
             return Some((hlil::register_display_name(reg), false));
@@ -2911,6 +2993,16 @@ pub(crate) fn decompile_with_calls(
     let structured = structure_with_origins(&mlil, memory, arch, true);
     let has_unresolved_indirect_jump = structured.has_unresolved_indirect_jump;
     let mut hlil_stmts = structured.stmts;
+    if let Some((site, _)) = forwarded
+        && let [.., call, ret] = hlil_stmts.as_mut_slice()
+        && call.origins().contains(&site)
+        && matches!(ret.statement(), HlilStmt::Return(None))
+        && let HlilStmt::Expr(expr @ HlilExpr::Call { .. }) = call.statement()
+    {
+        *call.statement_mut() = HlilStmt::Return(Some(expr.clone()));
+        call.merge_origins(ret);
+        hlil_stmts.pop();
+    }
     if let Some((name, narrow)) = &accumulator
         && let Some(last) = hlil_stmts.last_mut()
         && matches!(last.statement(), HlilStmt::Return(None))
@@ -3028,7 +3120,10 @@ pub(crate) fn decompile_with_calls(
         .filter(|s| !s.source.is_inferred())
     {
         for (reg, p) in abi_arg_regs(arch, cc).iter().zip(&sig.parameters) {
-            if struct_pointer(&p.type_ref, types).is_some() {
+            if !register_type(&p.type_ref) {
+                break;
+            }
+            if !p.name.is_empty() {
                 expressions
                     .parameter_names
                     .insert(hlil::register_display_name(reg), p.name.clone());

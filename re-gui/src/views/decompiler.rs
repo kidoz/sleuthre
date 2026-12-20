@@ -108,14 +108,17 @@ impl SleuthreApp {
         // Whether the displayed function's signature was inferred heuristically
         // (vs. recovered from debug info / set by the user). Computed before the
         // header closure to avoid borrowing `self` while it is mutated there.
-        let signature_inferred = self
-            .project
-            .as_ref()
-            .and_then(|p| {
-                let start = p.functions.find_function_containing(entry)?;
-                p.types.function_signatures.get(&start)
-            })
-            .is_some_and(|sig| sig.source.is_inferred());
+        let signature_badge = self.project.as_ref().and_then(|p| {
+            let start = p.functions.find_function_containing(entry)?;
+            let report = p.signature_evidence.get(&start);
+            let conflict = report.is_some_and(|rows| rows.iter().any(|e| e.conflict.is_some()));
+            let inferred = p
+                .types
+                .function_signatures
+                .get(&start)
+                .is_some_and(|s| s.source.is_inferred());
+            (conflict || inferred || report.is_some()).then_some((start, conflict, inferred))
+        });
 
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -159,23 +162,29 @@ impl SleuthreApp {
             } else {
                 ui.label(format!("Address: 0x{:X}", entry));
             }
-            if signature_inferred {
+            if let Some((start, conflict, inferred)) = signature_badge {
+                let label = if conflict {
+                    "⚠ signature conflict"
+                } else if inferred {
+                    "⚠ inferred signature"
+                } else {
+                    "Signature evidence"
+                };
                 ui.add_space(8.0);
                 let badge = ui
                     .add(
                         egui::Label::new(
-                            egui::RichText::new("⚠ inferred signature")
+                            egui::RichText::new(label)
                                 .color(crate::views::inference_evidence::INFERRED_AMBER)
                                 .small(),
                         )
                         .sense(egui::Sense::click()),
                     )
-                    .on_hover_text(
-                        "This function's signature was inferred by analysis \
-                         (lower confidence) — not from debug info or user input. \
-                         Click to review the inference evidence.",
-                    );
+                    .on_hover_text("Review the sources, confidence and conflicts for this function’s arguments and return value.");
                 if badge.clicked() {
+                    self.inference_filter = format!("0x{start:x}");
+                    self.inference_signatures = true;
+                    self.signature_conflicts_only = false;
                     self.trigger_inference_view = true;
                 }
             }

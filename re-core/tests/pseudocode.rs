@@ -988,3 +988,242 @@ fn separated_records_retain_gaps_and_propagate_across_calls() {
     );
     assert_eq!(body.matches("typedef struct PairSet_item_0").count(), 1);
 }
+
+fn wrapper_chain(arch: Architecture) -> Project {
+    // Two direct wrappers, each 16 bytes, followed by a typed leaf.
+    let mut bytes = vec![];
+    for _ in 0..2 {
+        if arch == Architecture::Arm64 {
+            for word in [0xa9bf7bfdu32, 0x94000003, 0xa8c17bfd, 0xd65f03c0] {
+                bytes.extend(word.to_le_bytes());
+            }
+        } else {
+            bytes.extend([0xe8, 11, 0, 0, 0, 0xc3]);
+            bytes.extend([0x90; 10]);
+        }
+    }
+    if arch == Architecture::Arm64 {
+        bytes.extend(0xb9400000u32.to_le_bytes());
+        bytes.extend(0xd65f03c0u32.to_le_bytes());
+    } else {
+        bytes.extend([0x8b, 7, 0xc3]);
+    }
+    let mut p = sample(arch, bytes);
+    for a in [ENTRY, ENTRY + 16] {
+        p.edit_function(a, FunctionChange::Split(a + 16)).unwrap();
+    }
+    let mut sig = signature("read_word", "uint32_t");
+    sig.parameters.push(re_core::types::FunctionParameter {
+        name: "p".into(),
+        type_ref: re_core::types::parse_type_str("uint32_t *"),
+    });
+    p.types.function_signatures.insert(ENTRY + 32, sig);
+    p
+}
+
+#[test]
+fn wrappers_carry_arguments_and_results_with_persistent_scores() {
+    use re_core::types::{SignatureSource, parse_type_str};
+    for arch in [Architecture::X86_64, Architecture::Arm64] {
+        let mut p = wrapper_chain(arch);
+        propagate(&mut p);
+        for (addr, distance, confidence) in [(ENTRY, 2, 80), (ENTRY + 16, 1, 90)] {
+            let sig = &p.types.function_signatures[&addr];
+            assert_eq!(sig.source, SignatureSource::Inferred);
+            assert_eq!(sig.parameters[0].type_ref, parse_type_str("uint32_t *"));
+            assert_eq!(sig.return_type, parse_type_str("uint32_t"));
+            let report = &p.signature_evidence[&addr];
+            assert_eq!(report.len(), 2);
+            for (slot, e) in [None, Some(0)].into_iter().zip(report) {
+                assert_eq!(e.parameter, slot);
+                assert_eq!(e.anchor.function, ENTRY + 32);
+                assert_eq!(e.anchor.parameter, slot);
+                assert_eq!(e.anchor.source, Some(SignatureSource::Manual));
+                assert_eq!(
+                    (e.transfers, e.confidence, e.sources),
+                    (distance, confidence, 1)
+                );
+                assert!(e.applied && e.conflict.is_none());
+            }
+        }
+        let text = code(&mut p);
+        assert!(
+            text.contains("uint32_t sub_1000(uint32_t* "),
+            "{arch:?}: {text}"
+        );
+        let arg = if arch == Architecture::Arm64 {
+            "arg0"
+        } else {
+            "dst"
+        };
+        assert!(
+            text.contains(&format!("return sub_1010({arg});")) && !text.contains("return;"),
+            "{text}"
+        );
+        let leaf = p
+            .decompile_at(&p.disassembler().unwrap(), ENTRY + 32)
+            .unwrap()
+            .text;
+        assert!(
+            leaf.contains("uint32_t* p)") && leaf.contains("(p)"),
+            "{leaf}"
+        );
+        let report = p.signature_evidence.clone();
+        let mut p = reopen(p);
+        assert_eq!(p.signature_evidence, report);
+        propagate(&mut p);
+        assert_eq!(p.signature_evidence, report);
+        p.types.function_signatures.remove(&(ENTRY + 32));
+        propagate(&mut p);
+        assert!(p.types.function_signatures.is_empty());
+        assert!(p.signature_evidence.is_empty());
+    }
+}
+
+#[test]
+fn signature_conflicts_are_local_to_a_slot_and_retract_on_override() {
+    use re_core::{analysis::functions::CallingConvention, project::CallPrototype, types::*};
+    // Both callers forward their first argument and return the callee's value.
+    let mut p = wrapper_chain(Architecture::X86_64);
+    p.memory_map
+        .write_data(ENTRY + 1, &27i32.to_le_bytes())
+        .unwrap();
+    let target = ENTRY + 32;
+    let original = p.types.function_signatures.remove(&target).unwrap();
+    let mut other = original.clone();
+    other.parameters[0].type_ref = parse_type_str("char *");
+    p.types.function_signatures.insert(ENTRY, original);
+    p.types.function_signatures.insert(ENTRY + 16, other);
+    propagate(&mut p);
+    let sig = &p.types.function_signatures[&target];
+    assert!(sig.parameters.is_empty());
+    assert_eq!(sig.return_type, parse_type_str("uint32_t"));
+    let report = &p.signature_evidence[&target];
+    assert_eq!((report[0].confidence, report[0].sources), (95, 2));
+    assert_eq!(report[1].confidence, 0);
+    assert!(!report[1].applied);
+    assert_ne!(
+        report[1].anchor.type_name,
+        report[1].conflict.as_ref().unwrap().type_name
+    );
+    let mut p = reopen(p);
+    assert!(p.signature_evidence[&target][1].conflict.is_some());
+    p.set_call_prototype(
+        ENTRY + 16,
+        Some(CallPrototype {
+            convention: CallingConvention::SysVAmd64,
+            parameters: vec!["char *".into()],
+        }),
+    )
+    .unwrap();
+    propagate(&mut p);
+    assert_eq!(
+        p.types.function_signatures[&target].parameters[0].type_ref,
+        parse_type_str("uint32_t *")
+    );
+    assert_eq!(
+        p.types.function_signatures[&(ENTRY + 16)].parameters[0].type_ref,
+        parse_type_str("char *")
+    );
+    assert!(
+        p.signature_evidence[&target]
+            .iter()
+            .all(|e| e.applied && e.confidence == 90)
+    );
+    assert!(!p.signature_evidence.contains_key(&ENTRY));
+}
+
+#[test]
+fn wrapper_clobbers_subregisters_and_branches_stop_transfers() {
+    for after in [
+        &[0x31, 0xc0, 0xc3][..],
+        &[0x89, 0xc0, 0xc3],
+        &[0x75, 0, 0xc3],
+    ] {
+        let mut p = wrapper_chain(Architecture::X86_64);
+        p.memory_map
+            .write_data(ENTRY, &[0x89, 0xff, 0xe8, 9, 0, 0, 0])
+            .unwrap();
+        p.memory_map.write_data(ENTRY + 7, after).unwrap();
+        propagate(&mut p);
+        assert!(!p.types.function_signatures.contains_key(&ENTRY));
+        assert!(!p.signature_evidence.contains_key(&ENTRY));
+    }
+}
+
+#[test]
+fn repeated_edges_and_cycles_do_not_boost_scores_or_fill_argument_gaps() {
+    use re_core::analysis::type_propagation::{CallFlowFact, TypePropagator};
+    let mut p = wrapper_chain(Architecture::X86_64);
+    let known = ENTRY + 32;
+    let other = ENTRY + 16;
+    // A diamond links two returns through two argument positions. Slot 0
+    // of ENTRY stays unknown even though slot 1 has a direct source.
+    let mut facts = [
+        (known, ENTRY, 1),
+        (known, other, 0),
+        (other, ENTRY, 1),
+        (other, other, 0),
+        (known, ENTRY, 1),
+        (known, ENTRY, usize::MAX),
+    ]
+    .map(|(producer, callee, slot)| CallFlowFact {
+        producer,
+        callee,
+        slot,
+    });
+    let infer = |p: &Project, facts: Vec<_>| {
+        TypePropagator::new(&p.functions, &p.xrefs, &p.type_libs, &p.imports)
+            .with_call_flow_facts(facts)
+            .propagate(&Default::default(), &p.types)
+    };
+    let info = infer(&p, facts.to_vec());
+    let row = &info[&ENTRY].signature_evidence[0];
+    assert_eq!(
+        (row.parameter, row.confidence, row.sources),
+        (Some(1), 90, 1)
+    );
+    assert!(!row.applied && info[&ENTRY].signature.is_none());
+    let ret = &info[&other].signature_evidence[0];
+    assert_eq!(
+        (ret.parameter, ret.confidence, ret.transfers),
+        (None, 80, 2)
+    );
+    facts.reverse();
+    let reversed = infer(&p, facts.to_vec());
+    for addr in [ENTRY, other] {
+        assert_eq!(
+            info[&addr].signature_evidence,
+            reversed[&addr].signature_evidence
+        );
+    }
+    p.types
+        .function_signatures
+        .get_mut(&known)
+        .unwrap()
+        .return_type = re_core::types::TypeRef::Primitive(re_core::types::PrimitiveType::F64);
+    assert!(!infer(&p, facts.to_vec()).contains_key(&ENTRY));
+}
+
+#[test]
+fn wrapper_argument_order_follows_register_copies_across_calling_conventions() {
+    use re_core::{analysis::functions::CallingConvention, types::*};
+    let mut p = wrapper_chain(Architecture::X86_64);
+    // SysV argument 0 in rdi becomes Microsoft x64 argument 0 in rcx.
+    p.memory_map
+        .write_data(ENTRY, &[0x48, 0x89, 0xf9, 0xe8, 8, 0, 0, 0, 0xc3])
+        .unwrap();
+    for a in [ENTRY + 16, ENTRY + 32] {
+        p.functions
+            .functions
+            .get_mut(&a)
+            .unwrap()
+            .calling_convention = CallingConvention::Win64;
+    }
+    propagate(&mut p);
+    let sig = &p.types.function_signatures[&ENTRY];
+    assert_eq!(sig.parameters.len(), 1);
+    assert_eq!(sig.parameters[0].type_ref, parse_type_str("uint32_t *"));
+    let text = code(&mut p);
+    assert!(text.contains("return sub_1010(dst);"), "{text}");
+}

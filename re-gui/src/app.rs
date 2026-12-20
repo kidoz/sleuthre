@@ -193,6 +193,8 @@ pub(crate) struct SleuthreApp {
 
     // Inference evidence panel
     pub(crate) inference_filter: String,
+    pub(crate) inference_signatures: bool,
+    pub(crate) signature_conflicts_only: bool,
     pub(crate) inference_show_rejected: bool,
     pub(crate) inference_min_confidence: f32,
     /// Candidates expanded in the evidence panel, keyed by (function, base register).
@@ -689,6 +691,8 @@ impl Default for SleuthreApp {
             archive_filter: String::new(),
             data_inspector: Default::default(),
             inference_filter: String::new(),
+            inference_signatures: false,
+            signature_conflicts_only: false,
             inference_show_rejected: false,
             inference_min_confidence: 0.0,
             inference_expanded: std::collections::HashSet::new(),
@@ -1110,6 +1114,10 @@ impl SleuthreApp {
 
     fn set_project(&mut self, mut project: Project) {
         self.leave_focus();
+        self.inference_signatures =
+            project.struct_candidates.is_empty() && !project.signature_evidence.is_empty();
+        self.signature_conflicts_only = false;
+        self.inference_filter.clear();
         self.workspace.switcher = Default::default();
         self.workspace.closed_views.clear();
         self.workspace.layouts.clear_history();
@@ -1956,6 +1964,66 @@ mod tests {
         assert_eq!(app.active_tab, Tab::HexView);
         assert_eq!(app.cursor(), 0x140002004);
         assert_eq!(app.project.as_mut().unwrap().navigate_back(), Some(origin));
+    }
+
+    #[test]
+    fn signature_badge_opens_scored_evidence_and_filters_conflicts() {
+        use re_core::analysis::type_propagation::{SignatureAnchor, SignatureEvidence};
+        use re_core::types::SignatureSource;
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let entry = 0x140001000;
+        let width = 1280.;
+        let anchor = SignatureAnchor {
+            function: entry + 32,
+            parameter: None,
+            source: Some(SignatureSource::Manual),
+            type_name: "uint32_t".into(),
+        };
+        let row = SignatureEvidence {
+            parameter: None,
+            confidence: 90,
+            transfers: 1,
+            sources: 1,
+            anchor: anchor.clone(),
+            conflict: None,
+            applied: true,
+        };
+        app.project.as_mut().unwrap().signature_evidence.insert(
+            entry,
+            vec![
+                row.clone(),
+                SignatureEvidence {
+                    parameter: Some(0),
+                    confidence: 0,
+                    sources: 2,
+                    applied: false,
+                    conflict: Some(SignatureAnchor {
+                        type_name: "char*".into(),
+                        function: entry + 64,
+                        ..anchor
+                    }),
+                    ..row
+                },
+            ],
+        );
+        app.current_address = entry;
+        app.focus_or_open_tab(Tab::Decompiler);
+        click_at_width(&mut app, &ctx, width, "⚠ signature conflict");
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.active_tab, Tab::InferenceEvidence);
+        assert!(app.inference_signatures);
+        assert_eq!(app.inference_filter, format!("{entry:#x}"));
+        assert!(graph_text(&frame, "90/100").is_some());
+        assert!(graph_text(&frame, "uint32_t · manual 0x140001020 return vs char*").is_some());
+        click_at_width(&mut app, &ctx, width, "Conflicts only");
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert!(graph_text(&frame, "90/100").is_none());
+        assert!(graph_text(&frame, "arg0").is_some());
+        click_at_width(&mut app, &ctx, width, "Open 0x140001000");
+        draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.active_tab, Tab::Decompiler);
+        assert_eq!(app.current_address, entry);
     }
 
     #[test]

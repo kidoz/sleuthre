@@ -1,4 +1,4 @@
-//! Inference Evidence panel: reviews struct-pointer candidates recorded by
+//! Inference Evidence panel: shows signature sources and struct-pointer candidates recorded by
 //! the analysis pipeline. Each candidate lists the concrete access sites
 //! (address, read/write, width) behind every inferred field plus a heuristic
 //! confidence, and can be accepted (materializing a struct type), rejected,
@@ -42,13 +42,35 @@ impl SleuthreApp {
         ui.horizontal(|ui| {
             ui.heading("Inference Evidence");
             ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(summary_line(candidates))
-                    .size(11.0)
-                    .color(self.syntax.text_dim),
-            );
+            if !self.inference_signatures {
+                ui.label(
+                    egui::RichText::new(summary_line(candidates))
+                        .size(11.0)
+                        .color(self.syntax.text_dim),
+                );
+            }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.inference_signatures, false, "Structures");
+            ui.selectable_value(
+                &mut self.inference_signatures,
+                true,
+                format!("Signatures ({})", project.signature_evidence.len()),
+            );
+        });
+        if self.inference_signatures {
+            if let Some(addr) = signature_rows(
+                ui,
+                project,
+                &mut self.inference_filter,
+                &mut self.signature_conflicts_only,
+            ) {
+                self.follow_reference(self.current_address, addr);
+                self.deferred_tab = Some(crate::app::Tab::Decompiler);
+            }
+            return;
+        }
 
         if candidates.is_empty() {
             ui.label(
@@ -379,6 +401,117 @@ impl SleuthreApp {
             self.jump_to(addr);
         }
     }
+}
+
+fn slot_name(parameter: Option<usize>) -> String {
+    parameter.map_or_else(|| "return".into(), |i| format!("arg{i}"))
+}
+
+fn signature_source(anchor: &re_core::analysis::type_propagation::SignatureAnchor) -> String {
+    use re_core::types::SignatureSource;
+    let source = match anchor.source {
+        Some(SignatureSource::Manual) => "manual",
+        Some(SignatureSource::DebugInfo) => "debug info",
+        Some(SignatureSource::TypeLibrary) => "type library",
+        Some(SignatureSource::Inferred) => "inferred",
+        None => "reviewed layout",
+    };
+    format!(
+        "{} · {source} {:#x} {}",
+        anchor.type_name,
+        anchor.function,
+        slot_name(anchor.parameter)
+    )
+}
+
+fn signature_rows(
+    ui: &mut egui::Ui,
+    project: &re_core::project::Project,
+    filter: &mut String,
+    conflicts: &mut bool,
+) -> Option<u64> {
+    if project.signature_evidence.is_empty() {
+        ui.label("Run Re-Analyze with type propagation enabled to collect signature evidence.");
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Filter");
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .desired_width(180.)
+                .hint_text("function or address"),
+        );
+        ui.checkbox(conflicts, "Conflicts only");
+    });
+    ui.weak("Last type propagation run · Scores rank evidence out of 100. Re-analyze after edits.");
+    let query = filter.trim().to_ascii_lowercase();
+    let mut rows = vec![];
+    for (&addr, report) in &project.signature_evidence {
+        let name = project
+            .functions
+            .get_function(addr)
+            .map_or("unknown", |f| f.name.as_str());
+        if !query.is_empty()
+            && !name.to_ascii_lowercase().contains(&query)
+            && !format!("{addr:08x}").contains(query.trim_start_matches("0x"))
+        {
+            continue;
+        }
+        for item in report {
+            if !*conflicts || item.conflict.is_some() {
+                rows.push((addr, name, item));
+            }
+        }
+    }
+    if rows.is_empty() {
+        ui.label("No signature evidence matches these filters.");
+        return None;
+    }
+    let mut jump = None;
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body));
+    egui::ScrollArea::vertical()
+        .id_salt("signature_evidence")
+        .show_rows(ui, height, rows.len(), |ui, range| {
+            for &(addr, name, item) in &rows[range] {
+                ui.horizontal(|ui| {
+                    ui.set_height(height);
+                    if ui
+                        .link(format!("Open {addr:#x}"))
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        jump = Some(addr);
+                    }
+                    ui.monospace(slot_name(item.parameter));
+                    let source = signature_source(&item.anchor);
+                    let detail = if let Some(other) = &item.conflict {
+                        ui.colored_label(INFERRED_AMBER, "Conflict");
+                        format!("{source} vs {}", signature_source(other))
+                    } else {
+                        ui.strong(format!("{}/100", item.confidence));
+                        let state = if item.applied {
+                            ""
+                        } else {
+                            " · held until earlier arguments are known"
+                        };
+                        format!(
+                            "{source} · {} transfer{} · {} source{}{state}",
+                            item.transfers,
+                            if item.transfers == 1 { "" } else { "s" },
+                            item.sources,
+                            if item.sources == 1 { "" } else { "s" }
+                        )
+                    };
+                    ui.add(egui::Label::new(&detail).truncate())
+                        .on_hover_text(detail);
+                });
+            }
+        });
+    jump
 }
 
 fn grouped_preview(

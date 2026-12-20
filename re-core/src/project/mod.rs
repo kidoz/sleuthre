@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "10";
+const DECOMPILER_CACHE_VERSION: &str = "11";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -281,6 +281,9 @@ pub struct Project {
     /// Struct-pointer inference evidence, reviewable in the UI. Statuses
     /// survive re-analysis (merged by function + base register) and saves.
     pub struct_candidates: Vec<StructCandidate>,
+    /// Snapshot of the last type propagation pass. Never used as input.
+    pub signature_evidence:
+        BTreeMap<u64, Vec<crate::analysis::type_propagation::SignatureEvidence>>,
     /// Global-variable addresses synthesized from [`Self::struct_overlays`],
     /// tracked so a removed overlay can retract exactly what it added.
     /// The flag records whether the accompanying annotation is also ours.
@@ -470,6 +473,7 @@ impl Project {
             struct_overlays: Vec::new(),
             debug_profiles: Vec::new(),
             struct_candidates: Vec::new(),
+            signature_evidence: BTreeMap::new(),
             overlay_derived_globals: BTreeMap::new(),
         }
     }
@@ -1370,6 +1374,11 @@ impl Project {
                 &serde_json::to_string(&self.listing)
                     .map_err(|e| Error::Database(e.to_string()))?,
             )?;
+            db.set_metadata(
+                "signature_evidence",
+                &serde_json::to_string(&self.signature_evidence)
+                    .map_err(|e| Error::Database(e.to_string()))?,
+            )?;
             db.set_metadata("schema_version", &Database::SCHEMA_VERSION.to_string())?;
 
             Ok(())
@@ -1460,6 +1469,10 @@ impl Project {
 
         // Restore function signatures
         project.types.function_signatures = db.load_function_signatures()?;
+        if let Some(data) = db.get_metadata("signature_evidence")? {
+            project.signature_evidence = serde_json::from_str(&data)
+                .map_err(|e| Error::Database(format!("Invalid signature evidence: {e}")))?;
+        }
 
         // Restore global variables
         project.types.global_variables = db.load_global_variables()?;

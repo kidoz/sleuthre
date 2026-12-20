@@ -19,7 +19,7 @@ An open-source reverse engineering desktop application built in Rust.
 - **Strings + constants** — ASCII / UTF-16LE / UTF-16BE; CRC32 / AES S-box / pointer tables
 - **MSVC pattern recognition** — SEH frame setup, FPO prologues, inline `rep movs/stos`
 - **VTable recovery** — auto-link discovered vtables to declared C++ classes; resolve `obj->Method()` in decompiled output
-- **Type intelligence** — DWARF + PDB parsers, Win32 / DirectX / libc type libraries, struct inference
+- **Type intelligence** — DWARF + PDB parsers, Win32 / DirectX / libc type libraries, struct inference, and [cross-function signature evidence](docs/explanation/il-and-decompiler.md#types-across-calls)
 
 ### Decompiler
 - **Compilable C output** — typed dereferences, function-pointer casts on indirect calls, SSE/AVX intrinsic calls instead of placeholders, switch-default `break;`, return-type fall-through guard. The emitted text passes `cc -fsyntax-only -std=c11` (verified by integration test).

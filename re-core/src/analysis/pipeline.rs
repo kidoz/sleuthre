@@ -9,7 +9,7 @@ use crate::Result;
 use crate::analysis::passes::{
     HeuristicNamePass, ImportThunkNamePass, SignaturePass, SuspiciousNamePass,
 };
-use crate::analysis::type_propagation::{FunctionIl, LayoutFlow, TypePropagator};
+use crate::analysis::type_propagation::{FunctionIl, SignatureFlow, TypePropagator};
 use crate::arch::Architecture;
 use crate::debuginfo;
 use crate::disasm::Disassembler;
@@ -650,11 +650,7 @@ fn propagate_types(
     // contiguous chunk; concatenating the chunk results in order reproduces
     // the sequential fact order exactly.
     let mut call_flow_facts = Vec::new();
-    let mut layouts = Vec::new();
-    let reviewed = project
-        .struct_candidates
-        .iter()
-        .any(|c| c.status == super::struct_inference::EvidenceStatus::Accepted);
+    let mut flows = Vec::new();
     if let Some(decoder) = disasm {
         let order = decoder.endianness;
         let functions = &project.functions.functions;
@@ -697,7 +693,7 @@ fn propagate_types(
                 .map(|chunk| {
                     scope.spawn(move || -> Result<_> {
                         let mut out = Vec::new();
-                        let mut layout = LayoutFlow::default();
+                        let mut flow = SignatureFlow::default();
                         let d = Disassembler::with_endianness(arch, order)?;
                         for &(func, stop) in chunk {
                             if cancellation.is_some_and(AnalysisCancellation::is_cancelled) {
@@ -723,13 +719,8 @@ fn propagate_types(
                                 func,
                                 Some(stop),
                                 |il, abi| {
-                                    if reviewed
-                                        && matches!(
-                                            arch,
-                                            Architecture::X86_64 | Architecture::Arm64
-                                        )
-                                    {
-                                        layout.inspect(il, func.start_address, abi, callee_abi);
+                                    if matches!(arch, Architecture::X86_64 | Architecture::Arm64) {
+                                        flow.inspect(il, func.start_address, abi, callee_abi);
                                     }
                                 },
                             ) {
@@ -753,7 +744,7 @@ fn propagate_types(
                                 );
                             }
                         }
-                        Ok((out, layout))
+                        Ok((out, flow))
                     })
                 })
                 .collect();
@@ -770,7 +761,7 @@ fn propagate_types(
         check_cancelled(cancellation)?;
         for (facts, flow) in per_chunk {
             call_flow_facts.extend(facts);
-            layouts.push(flow);
+            flows.push(flow);
         }
     }
     let propagator = TypePropagator::new(
@@ -780,7 +771,7 @@ fn propagate_types(
         &project.imports,
     )
     .with_call_flow_facts(call_flow_facts)
-    .with_layouts(project, layouts);
+    .with_flows(project, flows);
     let type_info = propagator.propagate(debug_info, &project.types);
     check_cancelled(cancellation)?;
     // Guesses from an earlier run must never become their own evidence.
@@ -788,7 +779,13 @@ fn propagate_types(
         .types
         .function_signatures
         .retain(|_, s| !s.source.is_inferred());
-    for (&addr, info) in &type_info {
+    project.signature_evidence.clear();
+    for (addr, info) in type_info {
+        if !info.signature_evidence.is_empty() {
+            project
+                .signature_evidence
+                .insert(addr, info.signature_evidence);
+        }
         if let Some(ref sig) = info.signature {
             project
                 .types
