@@ -119,7 +119,7 @@ The desktop UI provides:
 - **Triage** — open an executable, choose **Windows → Analysis → Triage**, and select a finding to highlight its bytes in Hex View. Export JSON or Markdown from this tab. The report describes the original executable at load time.
 - **Hex view** — traditional hex dump with ASCII column
 - **Strings view** — filterable string table with encoding and length info
-- **Pseudocode view** — decompiled C-style output
+- **Pseudocode view** — right-click a mapped operand to **Edit expression…** or choose **Split stack variable…** to review separate uses of one stack slot. The [decompiler guide](docs/explanation/il-and-decompiler.md#editing-pseudocode) covers supported edits, persistence and limitations.
 - **Functions panel** — searchable function list with jump-to navigation
 - **Navigation band** — visual memory map with color-coded segments
 

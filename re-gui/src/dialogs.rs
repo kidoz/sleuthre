@@ -3,6 +3,7 @@ mod browser;
 pub(crate) mod listing;
 pub(crate) mod locations;
 pub(crate) mod merge;
+pub(crate) mod pseudocode;
 pub(crate) mod raw_image;
 pub(crate) mod search;
 
@@ -192,6 +193,7 @@ pub(crate) fn edit_field(ui: &mut egui::Ui, editor: egui::TextEdit<'_>, focus: &
 impl SleuthreApp {
     pub(crate) fn show_modals(&mut self, ctx: &egui::Context) {
         self.show_merge_dialog(ctx);
+        self.show_pseudocode_dialog(ctx);
         self.show_listing_dialog(ctx);
         self.show_raw_image_dialog(ctx);
         self.show_rename_dialog(ctx);

@@ -1,4 +1,8 @@
 mod decompile;
+mod expressions;
+pub use expressions::{ExpressionChange, ExpressionEdit, ExpressionTarget};
+mod pseudocode;
+pub use pseudocode::PseudocodeEdit;
 mod listing;
 pub use listing::{CallPrototype, FunctionChange, ListingEdit, ListingKind};
 mod merge;
@@ -28,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "6";
+const DECOMPILER_CACHE_VERSION: &str = "8";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -105,6 +109,7 @@ pub struct ReviewedAction {
 /// A reversible command for the undo/redo system.
 #[derive(Debug, Clone)]
 pub enum UndoCommand {
+    Pseudocode(Box<PseudocodeEdit>),
     Listing(Box<ListingEdit>),
     TypeEdit(Box<TypeEdit>),
     SetBookmark {
@@ -259,6 +264,7 @@ pub struct Project {
     pub raw_mapping: Option<RawImageMapping>,
     /// Immutable evidence captured from the original file, including unmapped bytes.
     pub triage_report: Option<Arc<TriageReport>>,
+    decisions: BTreeMap<u64, pseudocode::Decisions>,
     listing: listing::Listing,
     pub analysis_recipe: Option<AnalysisRecipe>,
     /// PE load/image base (0 for non-PE); used to relate PDB/external symbol
@@ -452,6 +458,7 @@ impl Project {
             binary_format: BinaryFormat::Raw,
             raw_mapping: None,
             triage_report: None,
+            decisions: Default::default(),
             listing: Default::default(),
             analysis_recipe: None,
             image_base: 0,
@@ -540,6 +547,7 @@ impl Project {
     fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> String {
         self.mark_edited();
         match cmd {
+            UndoCommand::Pseudocode(edit) => self.apply_decision(edit, undo),
             UndoCommand::Listing(edit) => self.apply_listing(edit, undo),
             UndoCommand::TypeEdit(edit) => self.apply_type_edit(edit, undo),
             UndoCommand::Rename {
@@ -1304,6 +1312,11 @@ impl Project {
                     .map_err(|e| Error::Database(format!("Cannot save analysis recipe: {e}")))?,
             )?;
             db.set_metadata(
+                "pseudocode_edits",
+                &serde_json::to_string(&self.decisions)
+                    .map_err(|e| Error::Database(e.to_string()))?,
+            )?;
+            db.set_metadata(
                 "listing_edits",
                 &serde_json::to_string(&self.listing)
                     .map_err(|e| Error::Database(e.to_string()))?,
@@ -1492,6 +1505,11 @@ impl Project {
             project.strings.scan_macho_cstrings(&project.memory_map);
         }
 
+        if let Some(value) = db.get_metadata("pseudocode_edits")? {
+            project.decisions = serde_json::from_str(&value)
+                .map_err(|e| Error::Database(format!("Invalid pseudocode edits: {e}")))?;
+            project.validate_decisions()?;
+        }
         if let Some(value) = db.get_metadata("listing_edits")? {
             project.listing = serde_json::from_str(&value)
                 .map_err(|e| Error::Database(format!("Invalid listing edits: {e}")))?;

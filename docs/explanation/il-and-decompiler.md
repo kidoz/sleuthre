@@ -85,6 +85,32 @@ to a known function or import. This includes register-held addresses, spilled fu
 pointers and pointer-sized entries in read-only tables. Unresolved calls and control-flow
 joins stop the transfer.
 
+## Editing pseudocode
+
+- **Split a reused stack slot.** Right-click in pseudocode and choose **Split stack variable…**.
+  Select a later write, inspect the addresses that read its value, then enter a new name and
+  choose the signedness. The access width stays fixed. Earlier uses keep their original name.
+  Across branches and loops, each read must have a unique reaching write. Every path to the
+  selected write must have used a preceding value. Conflicting writes at a shared read,
+  unknown jumps, address-taking, mixed widths and debug-defined locals can rule out a split.
+- **Edit an operand.** Right-click a mapped expression and choose **Edit expression…**.
+  Select a fixed-width integer cast, arithmetic negation, logical NOT or bitwise NOT. An integer
+  literal can also be replaced with a decimal or hexadecimal value.
+- **Rewrite a calculation.** Right-click the operator to select both operands. Choose a new
+  arithmetic, bitwise or comparison operator. **Simplify** appears for supported identities
+  such as `x | x` and comparisons with zero. On a folded literal, **Expand calculation**
+  shows the final binary operation when both input constants were recorded. Check the
+  preview and select **Apply**. Separate operands can have independent edits. Clear an
+  enclosing edit before changing one of its children.
+- **Review or remove edits.** Open the edit count in the pseudocode toolbar or reopen the
+  stack variable dialog. Use **Clear edit** to restore automatic rendering. If the expression,
+  its producers or the stack lifetime no longer match, the saved edit stays inactive.
+
+These are analyst interpretations. They can change the meaning of displayed C without
+modifying binary bytes or feeding the changes into type propagation. Undo and redo work in
+the current session. Save the project as a `.slre` file to retain decisions for the desktop,
+`re-cli decompile --project` and MCP `open_project`.
+
 ## Cache invalidation
 
 Decompiled functions are cached in the project. The cache tracks dependencies between annotations

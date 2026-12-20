@@ -118,6 +118,17 @@ impl Project {
         address: u64,
         instructions: &[Instruction],
     ) -> DecompiledCode {
+        let mut code = self.render_function(address, instructions, None);
+        self.apply_expressions(address, &mut code);
+        code
+    }
+
+    pub(super) fn render_function(
+        &self,
+        address: u64,
+        instructions: &[Instruction],
+        candidates: Option<&mut Vec<crate::il::lifetimes::StackLifetime>>,
+    ) -> DecompiledCode {
         let mut symbols = HashMap::new();
         for sym in &self.symbols {
             symbols.insert(sym.address, sym.name.clone());
@@ -152,6 +163,10 @@ impl Project {
             &self.memory_map,
             &conventions,
             &self.listing.calls,
+            crate::il::lifetimes::Review {
+                splits: self.stack_splits(address),
+                candidates,
+            },
         )
     }
 

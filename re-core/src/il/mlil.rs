@@ -833,12 +833,34 @@ fn substitute_values(expr: &mut MlilExpr, values: &HashMap<SsaVar, MlilExpr>, ch
 /// `a = 0; b = a | c; d = b | e` collapse. The now-dead definitions are cleaned
 /// up by [`eliminate_dead_stores`].
 pub fn propagate_values(func: &mut MlilFunction) {
+    propagate_recording(func, None);
+}
+
+pub(super) fn propagate_recording(
+    func: &mut MlilFunction,
+    mut expressions: Option<&mut super::origins::Expressions>,
+) {
     const MAX_ROUNDS: usize = 16;
     for _ in 0..MAX_ROUNDS {
         // Fold first so freshly-simplified constants become propagatable.
         for inst in &mut func.instructions {
             for stmt in &mut inst.stmts {
+                let recipe = expressions
+                    .as_ref()
+                    .and_then(|_| super::origins::calculation(stmt));
                 for_each_use_expr_mut(stmt, |e| *e = fold_constants(e));
+                if let (Some(map), Some(recipe)) = (expressions.as_deref_mut(), recipe)
+                    && let MlilStmt::Assign {
+                        src: MlilExpr::Const(result),
+                        ..
+                    }
+                    | MlilStmt::Store {
+                        value: MlilExpr::Const(result),
+                        ..
+                    } = stmt
+                {
+                    map.folds.insert(inst.address, (*result, recipe));
+                }
             }
         }
 

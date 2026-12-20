@@ -1,0 +1,557 @@
+use re_core::{
+    arch::Architecture,
+    memory::{MemorySegment, Permissions},
+    project::{FunctionChange, Project},
+};
+const ENTRY: u64 = 0x1000;
+fn sample(arch: Architecture, data: Vec<u8>) -> Project {
+    let mut p = Project::new("review".into(), "fixture".into());
+    p.arch = arch;
+    let size = data.len() as u64;
+    p.memory_map
+        .add_segment(MemorySegment {
+            name: "text".into(),
+            start: ENTRY,
+            data,
+            size,
+            permissions: Permissions::EXECUTE,
+        })
+        .unwrap();
+    p.edit_function(ENTRY, FunctionChange::Create(ENTRY + size))
+        .unwrap();
+    p
+}
+fn reopen(mut p: Project) -> Project {
+    let path = std::env::temp_dir().join(format!("pseudocode_{}.slre", uuid::Uuid::new_v4()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    let p = Project::read_snapshot(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    p
+}
+fn code(p: &mut Project) -> String {
+    p.decompile_at(&p.disassembler().unwrap(), ENTRY)
+        .unwrap()
+        .text
+}
+fn reused_slot() -> Vec<u8> {
+    vec![
+        0x89, 0x7d, 0xfc, 0x8b, 0x45, 0xfc, 0x89, 0x75, 0xfc, 0x03, 0x45, 0xfc, 0xc3,
+    ]
+}
+#[test]
+fn split_only_changes_the_reviewed_definition_and_reads() {
+    let arm = [
+        0xb90007e0u32,
+        0xb94007e2,
+        0xb90007e1,
+        0xb94007e3,
+        0x0b030040,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    for (arch, data, step) in [
+        (Architecture::X86_64, reused_slot(), 3),
+        (Architecture::Arm64, arm, 4),
+    ] {
+        let mut p = sample(arch, data);
+        let before = code(&mut p);
+        let candidates = p.stack_lifetimes(ENTRY).unwrap();
+        assert_eq!(candidates.len(), 1, "{before}");
+        let life = &candidates[0];
+        assert_eq!(life.definition, ENTRY + step * 2);
+        assert_eq!(life.reads, [ENTRY + step * 3]);
+        assert!(
+            p.set_stack_split(ENTRY, life, Some(("int", false)))
+                .is_err()
+        );
+        p.set_stack_split(ENTRY, life, Some(("second", true)))
+            .unwrap();
+        let after = code(&mut p);
+        assert!(
+            after.contains("int32_t second;")
+                && after.matches("second").count() == 3
+                && after.contains(&life.original),
+            "{after}"
+        );
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), before);
+        p.redo().unwrap();
+        let mut p = reopen(p);
+        assert_eq!(code(&mut p), after);
+        p.set_stack_split(ENTRY, life, None).unwrap();
+        assert_eq!(code(&mut p), before);
+    }
+}
+#[test]
+fn reject_ambiguous_stack_lifetimes() {
+    for addition in [
+        vec![0x75, 3], // Both definitions reach the same read.
+        vec![0x48, 0x8d, 0x55, 0xfc],
+        vec![0x88, 0x45, 0xfd],
+    ] {
+        let mut bytes = reused_slot();
+        bytes.splice(6..6, addition);
+        let p = sample(Architecture::X86_64, bytes);
+        assert!(p.stack_lifetimes(ENTRY).unwrap().is_empty());
+    }
+}
+
+fn propagate(p: &mut Project) {
+    use re_core::analysis::pipeline::{AnalysisConfig, reanalyze_with_cancellation};
+    let config = AnalysisConfig {
+        discover_functions: false,
+        recursive_descent: false,
+        run_analysis_passes: false,
+        ..Default::default()
+    };
+    reanalyze_with_cancellation(p, &config, None, |_| {}).unwrap();
+}
+
+fn signature(name: &str, ret: &str) -> re_core::types::FunctionSignature {
+    use re_core::types::*;
+    FunctionSignature {
+        name: name.into(),
+        return_type: parse_type_str(ret),
+        parameters: vec![],
+        calling_convention: String::new(),
+        is_variadic: false,
+        source: SignatureSource::Manual,
+    }
+}
+
+#[test]
+fn reanalysis_transfers_register_copies_and_retracts_stale_inferences() {
+    use re_core::{
+        project::ListingKind,
+        types::{SignatureSource, parse_type_str},
+    };
+    // Producer @ +16, consumer @ +20. Transfer via two copies on x64,
+    // or via the shared return / first argument register on AArch64.
+    let x86 = vec![
+        0xe8, 11, 0, 0, 0, 0x48, 0x89, 0xc1, 0x48, 0x89, 0xcf, 0xe8, 4, 0, 0, 0, 0xc3, 0x90, 0x90,
+        0x90, 0x48, 0x89, 0xf8, 0xc3,
+    ];
+    let arm = [
+        0x94000004u32,
+        0x94000004,
+        0xd65f03c0,
+        0xd503201f,
+        0xd65f03c0,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    for (arch, bytes, call, length) in [
+        (Architecture::X86_64, x86, 11, 5),
+        (Architecture::Arm64, arm, 4, 4),
+    ] {
+        let mut p = sample(arch, bytes);
+        p.edit_function(ENTRY, FunctionChange::Split(ENTRY + 16))
+            .unwrap();
+        p.edit_function(ENTRY + 16, FunctionChange::Split(ENTRY + 20))
+            .unwrap();
+        p.types
+            .function_signatures
+            .insert(ENTRY + 16, signature("source", "uint32_t"));
+        propagate(&mut p);
+        let inferred = &p.types.function_signatures[&(ENTRY + 20)];
+        assert_eq!(inferred.source, SignatureSource::Inferred);
+        assert_eq!(inferred.parameters[0].type_ref, parse_type_str("uint32_t"));
+        let sink = p
+            .decompile_at(&p.disassembler().unwrap(), ENTRY + 20)
+            .unwrap()
+            .text;
+        assert!(sink.contains("(uint32_t "), "{sink}");
+        let mut p = reopen(p);
+        p.set_listing_kind(ENTRY + call, ENTRY + call + length, ListingKind::Data)
+            .unwrap();
+        propagate(&mut p);
+        assert!(!p.types.function_signatures.contains_key(&(ENTRY + 20)));
+        assert_eq!(
+            p.types.function_signatures[&(ENTRY + 16)].source,
+            SignatureSource::Manual
+        );
+    }
+}
+
+#[test]
+fn cross_call_conflicts_and_void_returns_do_not_create_parameter_types() {
+    use re_core::analysis::{
+        functions::Function,
+        type_propagation::{CallFlowFact, TypePropagator},
+    };
+    let mut p = Project::new("types".into(), "fixture".into());
+    for a in 1..=6 {
+        p.functions.add_function(Function {
+            name: format!("sub_{a}"),
+            start_address: a,
+            end_address: Some(a + 1),
+            calling_convention: Default::default(),
+            stack_frame_size: 0,
+        });
+    }
+    for (a, ty) in [(1, "uint32_t"), (2, "char *"), (3, "void")] {
+        p.types.function_signatures.insert(a, signature("seed", ty));
+    }
+    let facts = [(1, 4), (5, 4), (5, 6), (2, 6), (3, 4)].map(|(producer, callee)| CallFlowFact {
+        producer,
+        callee,
+        slot: 0,
+    });
+    for mut graph in [facts.to_vec(), facts.into_iter().rev().collect()] {
+        graph.push(CallFlowFact {
+            producer: 3,
+            callee: 5,
+            slot: 0,
+        });
+        let info = TypePropagator::new(&p.functions, &p.xrefs, &p.type_libs, &p.imports)
+            .with_call_flow_facts(graph)
+            .propagate(&Default::default(), &p.types);
+        for a in 4..=6 {
+            assert!(info.get(&a).and_then(|i| i.signature.as_ref()).is_none());
+        }
+    }
+}
+
+#[test]
+fn edit_independent_operands_keep_utf8_spans_and_reject_stale_targets() {
+    use re_core::{
+        il::hlil::AnnotationKind,
+        project::{ExpressionChange::*, ExpressionTarget},
+    };
+    let mut p = sample(Architecture::X86_64, vec![0x89, 0xf8, 0x83, 0xc0, 5, 0xc3]);
+    p.functions.functions.get_mut(&ENTRY).unwrap().name = "résultat".into();
+    let ds = p.disassembler().unwrap();
+    let original = p.decompile_at(&ds, ENTRY).unwrap();
+    let start = original.text.find("dst + 5").expect(&original.text);
+    let at = |i| ExpressionTarget::at(&original, start + i).unwrap();
+    let (left, root, right) = (at(0), at(4), at(6));
+    let bytes = p.memory_map.get_data(ENTRY, 6).unwrap().to_vec();
+    assert!(p.set_expression(ENTRY, &left, Some(Integer(7))).is_err());
+    assert!(
+        p.set_expression(
+            ENTRY,
+            &left,
+            Some(Cast {
+                bits: 17,
+                signed: false
+            })
+        )
+        .is_err()
+    );
+    p.set_expression(
+        ENTRY,
+        &left,
+        Some(Cast {
+            bits: 16,
+            signed: true,
+        }),
+    )
+    .unwrap();
+    assert!(!p.decompilation_cache.contains_key(&ENTRY));
+    assert!(p.set_expression(ENTRY, &root, Some(Complement)).is_err());
+    p.set_expression(ENTRY, &right, Some(Integer(42))).unwrap();
+    let changed = p.decompile_at(&ds, ENTRY).unwrap();
+    assert!(
+        changed.text.contains("(int16_t)(dst) + 0x2a"),
+        "{}",
+        changed.text
+    );
+    for a in &changed.annotations {
+        let text = changed.text.get(a.start..a.end).unwrap();
+        if matches!(&a.kind,AnnotationKind::Local(n) if n=="dst") {
+            assert_eq!(text, "dst");
+        }
+    }
+    assert_eq!(
+        changed
+            .annotations
+            .iter()
+            .filter(|a| matches!(a.kind, AnnotationKind::Expression { edited: true, .. }))
+            .count(),
+        2
+    );
+    assert_eq!(p.memory_map.get_data(ENTRY, 6).unwrap(), bytes);
+    p.undo().unwrap();
+    assert!(code(&mut p).contains("(int16_t)(dst) + 5"));
+    p.redo().unwrap();
+    let mut p = reopen(p);
+    propagate(&mut p);
+    assert_eq!(code(&mut p), changed.text);
+    p.memory_map.write_data(ENTRY + 4, &[8]).unwrap();
+    assert!(code(&mut p).contains(" + 8"));
+    assert!(p.set_expression(ENTRY, &right, Some(Integer(3))).is_err());
+    p.set_expression(ENTRY, &right, None).unwrap();
+    p.set_expression(ENTRY, &left, None).unwrap();
+    assert!(p.expression_edits(ENTRY).is_empty());
+}
+
+#[test]
+fn split_names_and_expression_changes_are_independent() {
+    use re_core::project::{ExpressionChange::*, ExpressionTarget};
+    let mut p = sample(Architecture::X86_64, reused_slot());
+    let life = p.stack_lifetimes(ENTRY).unwrap().pop().unwrap();
+    p.set_stack_split(ENTRY, &life, Some(("later", false)))
+        .unwrap();
+    let c = p.decompile_at(&p.disassembler().unwrap(), ENTRY).unwrap();
+    let target = ExpressionTarget::at(&c, c.text.rfind("later").unwrap()).unwrap();
+    for change in [Negate, Complement, LogicalNot] {
+        p.set_expression(ENTRY, &target, Some(change)).unwrap();
+        assert!(code(&mut p).contains(&change.preview(&target).unwrap()));
+    }
+    p.set_stack_split(ENTRY, &life, None).unwrap();
+    assert!(!code(&mut p).contains("later"));
+    p.undo().unwrap();
+    assert!(code(&mut p).contains("!(later)"));
+}
+
+#[test]
+fn unique_stack_writes_survive_branches_and_loop_backedges() {
+    // Loop over the first lifetime, then read the second one in a separate loop.
+    let mut loops = reused_slot();
+    loops.splice(12..12, [0x75, 0xfb]);
+    loops.splice(6..6, [0x75, 0xf8]);
+    // A branch around the entire second lifetime.
+    let mut branch = reused_slot();
+    branch.splice(6..6, [0x75, 6]);
+    let arm = [
+        0xb90007e0u32,
+        0xb94007e2,
+        0xb90007e1,
+        0xb94007e3,
+        0x35ffffe3,
+        0x0b030040,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    for (arch, bytes, read) in [
+        (Architecture::X86_64, loops, 11),
+        (Architecture::X86_64, branch, 11),
+        (Architecture::Arm64, arm, 12),
+    ] {
+        let mut p = sample(arch, bytes);
+        let before = code(&mut p);
+        let lives = p.stack_lifetimes(ENTRY).unwrap();
+        assert_eq!(lives.len(), 1, "{before}");
+        assert_eq!(lives[0].reads, [ENTRY + read], "{before}");
+        p.set_stack_split(ENTRY, &lives[0], Some(("later", false)))
+            .unwrap();
+        let after = code(&mut p);
+        assert_eq!(after.matches("later").count(), 3, "{after}");
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), before);
+        p.redo().unwrap();
+        let mut p = reopen(p);
+        propagate(&mut p);
+        assert_eq!(code(&mut p), after);
+    }
+}
+
+fn inferred_through(arch: Architecture, mut data: Vec<u8>, table: Option<Permissions>) -> bool {
+    use re_core::types::parse_type_str;
+    assert!(data.len() <= 32);
+    data.resize(32, if arch == Architecture::Arm64 { 0 } else { 0x90 });
+    if arch == Architecture::Arm64 {
+        data.extend(
+            [0xd65f03c0u32, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+    } else {
+        data.extend([0xc3, 0x90, 0x90, 0x90, 0x48, 0x89, 0xf8, 0xc3]);
+    }
+    let mut p = sample(arch, data);
+    if let Some(permissions) = table {
+        p.memory_map
+            .add_segment(MemorySegment {
+                name: "table".into(),
+                start: 0x2000,
+                size: 8,
+                data: (ENTRY + 36).to_le_bytes().to_vec(),
+                permissions,
+            })
+            .unwrap();
+    }
+    p.edit_function(ENTRY, FunctionChange::Split(ENTRY + 32))
+        .unwrap();
+    p.edit_function(ENTRY + 32, FunctionChange::Split(ENTRY + 36))
+        .unwrap();
+    p.types
+        .function_signatures
+        .insert(ENTRY + 32, signature("source", "uint64_t"));
+    propagate(&mut p);
+    p.types
+        .function_signatures
+        .get(&(ENTRY + 36))
+        .and_then(|s| s.parameters.first())
+        .is_some_and(|arg| arg.type_ref == parse_type_str("uint64_t"))
+}
+
+#[test]
+fn infer_across_memory_and_known_indirect_calls() {
+    // Spill and reload the return value, then call a register-held address.
+    let x86 = vec![
+        0xe8, 27, 0, 0, 0, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x8b, 0x7d, 0xf8, 0xb9, 0x24, 0x10, 0, 0,
+        0xff, 0xd1, 0xc3,
+    ];
+    assert!(inferred_through(Architecture::X86_64, x86.clone(), None));
+    let mut narrow = x86.clone();
+    narrow.splice(5..13, [0x89, 0x45, 0xf8, 0x8b, 0x7d, 0xf8]);
+    assert!(!inferred_through(Architecture::X86_64, narrow, None));
+    let mut via_slot = x86.clone();
+    via_slot.splice(18..20, [0x48, 0x89, 0x4d, 0xf0, 0xff, 0x55, 0xf0]);
+    assert!(inferred_through(Architecture::X86_64, via_slot, None));
+    for clobber in [
+        vec![0x88, 0x45, 0xfa],
+        vec![0x48, 0x89, 0x0a],
+        vec![0x48, 0x83, 0xc5, 8],
+    ] {
+        let mut bad = x86.clone();
+        bad.splice(9..9, clobber);
+        assert!(!inferred_through(Architecture::X86_64, bad, None));
+    }
+    let arm = [
+        0x94000008u32,
+        0xf90007e0,
+        0xd2800000,
+        0xf94007e0,
+        0xd2820489,
+        0xd63f0120,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    assert!(inferred_through(Architecture::Arm64, arm, None));
+}
+
+#[test]
+fn only_resolve_read_only_pointer_tables() {
+    let x86 = vec![
+        0xe8, 27, 0, 0, 0, 0x48, 0x89, 0xc7, 0xff, 0x15, 0xf2, 0x0f, 0, 0, 0xc3,
+    ];
+    for (permissions, expected) in [
+        (Some(Permissions::READ), true),
+        (Some(Permissions::READ | Permissions::WRITE), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            inferred_through(Architecture::X86_64, x86.clone(), permissions),
+            expected
+        );
+    }
+}
+
+#[test]
+fn rewrite_operators_and_simplify_only_supported_expressions() {
+    use re_core::{
+        il::{hlil::AnnotationKind, llil::BinOp},
+        project::{ExpressionChange::*, ExpressionTarget},
+    };
+    for (bytes, token, change, expected) in [
+        (
+            vec![0x89, 0xf8, 0x83, 0xc0, 5, 0xc3],
+            " + ",
+            Operator(BinOp::Mul),
+            "((dst) * (5))",
+        ),
+        (
+            vec![0x89, 0xf8, 0x09, 0xf8, 0xc3],
+            " | ",
+            Simplify,
+            "return dst;",
+        ),
+    ] {
+        let mut p = sample(Architecture::X86_64, bytes);
+        let ds = p.disassembler().unwrap();
+        let raw = p.decompile_at(&ds, ENTRY).unwrap();
+        let root = ExpressionTarget::at(&raw, raw.text.find(token).expect(&raw.text)).unwrap();
+        if change != Simplify {
+            assert!(Simplify.preview(&root).is_err());
+        }
+        assert!(Operator(BinOp::UDiv).preview(&root).is_err());
+        assert!(Expand.preview(&root).is_err());
+        p.set_expression(ENTRY, &root, Some(change)).unwrap();
+        let edited = p.decompile_at(&ds, ENTRY).unwrap();
+        assert!(edited.text.contains(expected), "{}", edited.text);
+        for a in &edited.annotations {
+            let text = edited.text.get(a.start..a.end).unwrap();
+            assert!(!text.is_empty());
+            if matches!(&a.kind,AnnotationKind::Local(n) if n=="dst") {
+                assert_eq!(text, "dst");
+            }
+        }
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), raw.text);
+        p.redo().unwrap();
+        let mut p = reopen(p);
+        propagate(&mut p);
+        assert_eq!(code(&mut p), edited.text);
+        p.set_expression(ENTRY, &root, None).unwrap();
+        assert_eq!(code(&mut p), raw.text);
+    }
+}
+
+#[test]
+fn expansion_uses_the_actual_fold_and_rejects_changed_inputs() {
+    use re_core::project::{ExpressionChange::Expand, ExpressionTarget};
+    let arm = [0xd28000e0u32, 0x91001400, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for (arch, bytes) in [
+        (
+            Architecture::X86_64,
+            vec![0xb8, 7, 0, 0, 0, 0x83, 0xc0, 5, 0xc3],
+        ),
+        (Architecture::Arm64, arm),
+    ] {
+        let mut p = sample(arch, bytes);
+        let ds = p.disassembler().unwrap();
+        let raw = p.decompile_at(&ds, ENTRY).unwrap();
+        let target = ExpressionTarget::at(&raw, raw.text.rfind("0xc").expect(&raw.text)).unwrap();
+        let mut stale = target.clone();
+        if let Some(re_core::il::hlil::Calculation::Folded { left, right, .. }) =
+            &mut stale.calculation
+        {
+            *left = 6;
+            *right = 6;
+        }
+        assert!(p.set_expression(ENTRY, &stale, Some(Expand)).is_err());
+        p.set_expression(ENTRY, &target, Some(Expand)).unwrap();
+        let after = code(&mut p);
+        assert!(after.contains("((uint64_t)7 + 5)"), "{after}");
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), raw.text);
+        p.redo().unwrap();
+        let mut p = reopen(p);
+        propagate(&mut p);
+        assert_eq!(code(&mut p), after);
+    }
+}
+
+#[test]
+fn split_can_reach_an_earlier_address_via_a_backward_jump() {
+    let mut bytes = reused_slot();
+    bytes.splice(
+        6..,
+        [
+            0xeb, 4, 0x03, 0x45, 0xfc, 0xc3, 0x89, 0x75, 0xfc, 0xeb, 0xf7,
+        ],
+    );
+    let mut p = sample(Architecture::X86_64, bytes);
+    let lives = p.stack_lifetimes(ENTRY).unwrap();
+    assert_eq!(lives.len(), 1, "{}", code(&mut p));
+    assert_eq!(lives[0].definition, ENTRY + 12);
+    assert_eq!(lives[0].reads, [ENTRY + 8]);
+    p.set_stack_split(ENTRY, &lives[0], Some(("later", false)))
+        .unwrap();
+    let mut p = reopen(p);
+    assert_eq!(code(&mut p).matches("later").count(), 3);
+}

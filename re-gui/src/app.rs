@@ -145,6 +145,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) command_bar_active: bool,
 
     pub(crate) merge_dialog: Option<crate::dialogs::merge::MergeDialog>,
+    pub(crate) pseudocode_dialog: Option<crate::dialogs::pseudocode::PseudocodeDialog>,
     pub(crate) listing_dialog: Option<crate::dialogs::listing::ListingDialog>,
     pub(crate) raw_dialog: Option<crate::dialogs::raw_image::RawImageDialog>,
 
@@ -656,6 +657,7 @@ impl Default for SleuthreApp {
             command_bar_selected: 0,
             command_bar_active: false,
             merge_dialog: None,
+            pseudocode_dialog: None,
             listing_dialog: None,
             raw_dialog: None,
             load_receiver: None,
@@ -1151,6 +1153,7 @@ impl SleuthreApp {
             self.focus_or_open_tab(Tab::Disassembly);
         }
         self.merge_dialog = None;
+        self.pseudocode_dialog = None;
         self.listing_dialog = None;
         self.raw_dialog = None;
         self.pending_triage_finding = None;
@@ -1476,6 +1479,7 @@ impl SleuthreApp {
             || self.collab_dialog_active
             || self.workspace.show_shortcuts
             || self.merge_dialog.is_some()
+            || self.pseudocode_dialog.is_some()
             || self.listing_dialog.is_some()
             || self.raw_dialog.is_some()
             || self.rename_address.is_some()
@@ -5935,6 +5939,97 @@ mod tests {
         assert_eq!(
             app.project.as_mut().unwrap().navigate_back(),
             Some(0x14000100b)
+        );
+    }
+
+    #[test]
+    fn pseudocode_context_edits_apply_to_the_selected_operand_and_lifetime() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let entry = 0x140001000;
+        let width = 1280.;
+        let p = app.project.as_mut().unwrap();
+        let bytes = [
+            0x89, 0x7d, 0xfc, 0x8b, 0x45, 0xfc, 0x89, 0x75, 0xfc, 0x03, 0x45, 0xfc, 0xc3,
+        ];
+        p.memory_map.write_data(entry, &bytes).unwrap();
+        p.edit_function(
+            entry,
+            re_core::project::FunctionChange::Resize(entry + bytes.len() as u64),
+        )
+        .unwrap();
+        app.compare_requested = Some(CodeComparison::Pair);
+        let menu = |app: &mut SleuthreApp, token: &str| {
+            draw(app, &ctx, width, vec![]);
+            let frame = draw(app, &ctx, width, vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("// Decompiled") => {
+                        let (i, line) = t
+                            .galley
+                            .text()
+                            .lines()
+                            .enumerate()
+                            .filter(|(_, l)| l.contains(token))
+                            .last()?;
+                        let row = &t.galley.rows[i];
+                        let glyph = &row.glyphs[line.rfind(token)?];
+                        Some(
+                            t.pos
+                                + egui::vec2(
+                                    row.pos.x + glyph.pos.x + glyph.advance_width * 0.5,
+                                    row.rect().center().y,
+                                ),
+                        )
+                    }
+                    _ => None,
+                })
+                .expect("visible stack operand");
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    &ctx,
+                    width,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Secondary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        menu(&mut app, "var_4");
+        click_at_width(&mut app, &ctx, width, "Split stack variable…");
+        assert!(app.any_modal_active());
+        click_at_width(&mut app, &ctx, width, "Apply");
+        menu(&mut app, "var_4_140001006");
+        click_at_width(&mut app, &ctx, width, "Edit expression…");
+        click_at_width(&mut app, &ctx, width, "Negate");
+        click_at_width(&mut app, &ctx, width, "Apply");
+        draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            app.decompiled_code.text.contains("-(var_4_140001006)"),
+            "{}",
+            app.decompiled_code.text
+        );
+        app.project.as_mut().unwrap().undo().unwrap();
+        draw(&mut app, &ctx, width, vec![]);
+        assert!(!app.decompiled_code.text.contains("-(var_4_140001006)"));
+        menu(&mut app, "+");
+        click_at_width(&mut app, &ctx, width, "Edit expression…");
+        click_at_width(&mut app, &ctx, width, "^");
+        click_at_width(&mut app, &ctx, width, "Apply");
+        draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            app.decompiled_code.text.contains(") ^ (var_4_140001006)"),
+            "{}",
+            app.decompiled_code.text
         );
     }
 

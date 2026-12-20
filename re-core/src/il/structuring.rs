@@ -542,7 +542,7 @@ fn is_zero_const(expr: &MlilExpr) -> bool {
 /// Follow direct edges before lifting dead bytes into parameters or jump tables.
 /// A reachable computed transfer may enter any later block. Keep the entire
 /// range in that case so the switch recovery pass sees all possible cases.
-fn retain_reachable(func: &mut MlilFunction) {
+pub(crate) fn retain_reachable(func: &mut MlilFunction) {
     let instructions = &func.instructions;
     let mut seen = vec![false; instructions.len()];
     let mut pending = vec![0];
@@ -2907,6 +2907,7 @@ pub fn decompile(
         memory,
         conventions,
         &Default::default(),
+        Default::default(),
     )
 }
 
@@ -2921,6 +2922,7 @@ pub(crate) fn decompile_with_calls(
     memory: &crate::memory::MemoryMap,
     conventions: &HashMap<u64, CallingConvention>,
     calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
+    review: super::lifetimes::Review<'_>,
 ) -> hlil::DecompiledCode {
     if instructions.is_empty() {
         return hlil::DecompiledCode {
@@ -2957,8 +2959,8 @@ pub(crate) fn decompile_with_calls(
         calls,
     );
     recover_x86_this_arguments(&mut mlil, arch, conventions);
-    let expressions = super::origins::Expressions::collect(&mlil, &flow);
-    crate::il::mlil::propagate_values(&mut mlil);
+    let mut expressions = super::origins::Expressions::collect(&mlil, &flow);
+    crate::il::mlil::propagate_recording(&mut mlil, Some(&mut expressions));
     flow.lower(&mut mlil);
     crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
 
@@ -3001,6 +3003,14 @@ pub(crate) fn decompile_with_calls(
     // Phase 1 Improvements:
     // 1. Lift stack references to named variables
     lift_stack_refs(&mut hlil_stmts, &stack_map);
+    review.apply(
+        &mut hlil_stmts,
+        &mut info,
+        &stack_map,
+        &mlil,
+        instructions,
+        arch,
+    );
 
     // 2. Resolve symbols (Phase 2)
     resolve_symbols(&mut hlil_stmts, symbols);

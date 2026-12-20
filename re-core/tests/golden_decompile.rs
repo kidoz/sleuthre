@@ -450,16 +450,7 @@ fn generated_loop_returns_the_accumulated_value() {
         + decompile_case("pick", &diamond_code(), &no_symbols()).as_str()
         + arm_diamond().as_str();
     assert!(source.contains("return result;"), "{source}");
-    let Some(cc) = find_c_compiler() else {
-        assert!(std::env::var_os("SLEUTHRE_REQUIRE_CC").is_none());
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("sleuthre_loop_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&dir).unwrap();
-    let input = dir.join("loop.c");
-    let exe = dir.join(format!("loop{}", std::env::consts::EXE_SUFFIX));
-    std::fs::write(
-        &input,
+    run_generated_c(
         source
             + r#"
 int main(void) {
@@ -471,8 +462,19 @@ int main(void) {
         || loop_sum(100000) != 705082704u;
 }
 "#,
-    )
-    .unwrap();
+    );
+}
+
+fn run_generated_c(source: String) {
+    let Some(cc) = find_c_compiler() else {
+        assert!(std::env::var_os("SLEUTHRE_REQUIRE_CC").is_none());
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("sleuthre_loop_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("loop.c");
+    let exe = dir.join(format!("loop{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&input, source).unwrap();
     let output = std::process::Command::new(cc)
         .args(["-std=c11", "-Werror=uninitialized", "-Werror=return-type"])
         .arg(&input)
@@ -500,7 +502,10 @@ int main(void) {
     std::fs::remove_file(exe).unwrap();
     std::fs::remove_file(input).unwrap();
     std::fs::remove_dir(dir).unwrap();
-    assert!(status.success(), "wrong loop result or timeout: {status}");
+    assert!(
+        status.success(),
+        "wrong generated result or timeout: {status}"
+    );
 }
 
 fn diamond_code() -> Vec<u8> {
@@ -601,7 +606,7 @@ fn phi_inputs_and_expression_spans_keep_both_predecessors() {
     for a in &code.annotations {
         assert!(code.text.get(a.start..a.end).is_some());
     }
-    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers} if *instruction==BASE+17 && producers==&[BASE+5,BASE+12]) && &code.text[a.start..a.end]=="counter"),"{code:?}");
+    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers,..} if *instruction==BASE+17 && producers==&[BASE+5,BASE+12]) && &code.text[a.start..a.end]=="counter"),"{code:?}");
 }
 
 #[test]
@@ -636,7 +641,7 @@ fn nested_expression_links_propagated_constant_to_its_own_instruction() {
         &mem,
         &HashMap::new(),
     );
-    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers} if *instruction==BASE+7 && producers==&[BASE]) && &code.text[a.start..a.end]=="5"),"{code:?}");
+    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers,..} if *instruction==BASE+7 && producers==&[BASE]) && &code.text[a.start..a.end]=="5"),"{code:?}");
 }
 
 #[test]
@@ -665,11 +670,72 @@ fn folded_literals_keep_their_producers_on_both_architectures() {
         );
         assert!(
             code.annotations.iter().any(
-                |a| matches!(&a.kind,AnnotationKind::Expression{instruction,producers}
+                |a| matches!(&a.kind,AnnotationKind::Expression{instruction,producers,..}
             if *instruction==BASE+2*width && producers==&[BASE,BASE+width])
                     && code.text.get(a.start..a.end) == Some("7")
             ),
             "{code:?}"
         );
     }
+}
+
+#[test]
+fn generated_edits_preserve_the_previewed_calculation() {
+    use re_core::{
+        il::llil::BinOp,
+        project::{ExpressionChange::*, ExpressionTarget, FunctionChange, Project},
+    };
+    let mut source = String::new();
+    let arm = [0xd28000e0u32, 0x91001400, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for (arch, name, data, token, change) in [
+        (
+            Architecture::X86_64,
+            "multiply",
+            vec![0x89, 0xf8, 0x83, 0xc0, 5, 0xc3],
+            " + ",
+            Operator(BinOp::Mul),
+        ),
+        (
+            Architecture::X86_64,
+            "identity",
+            vec![0x89, 0xf8, 0x09, 0xf8, 0xc3],
+            " | ",
+            Simplify,
+        ),
+        (Architecture::Arm64, "expanded", arm, "0xc", Expand),
+    ] {
+        let mut p = Project::new(name.into(), "fixture".into());
+        p.arch = arch;
+        let size = data.len() as u64;
+        p.memory_map
+            .add_segment(MemorySegment {
+                name: "text".into(),
+                start: BASE,
+                data,
+                size,
+                permissions: Permissions::READ | Permissions::EXECUTE,
+            })
+            .unwrap();
+        p.edit_function(BASE, FunctionChange::Create(BASE + size))
+            .unwrap();
+        p.functions.functions.get_mut(&BASE).unwrap().name = name.into();
+        let ds = p.disassembler().unwrap();
+        let raw = p.decompile_at(&ds, BASE).unwrap();
+        let target = ExpressionTarget::at(&raw, raw.text.rfind(token).expect(&raw.text)).unwrap();
+        p.set_expression(BASE, &target, Some(change)).unwrap();
+        source.push_str(&p.decompile_at(&ds, BASE).unwrap().text);
+    }
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    for (unsigned i = 0; i < 100; ++i)
+        if (multiply(i) != 5*i || identity(i) != i) return 1;
+    return expanded() != 12;
+}
+"#,
+    );
 }

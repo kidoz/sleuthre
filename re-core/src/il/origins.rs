@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Expressions {
     pub sites: HashMap<(u64, u64), Vec<u64>>,
+    pub folds: HashMap<u64, (u64, super::hlil::Calculation)>,
 }
 
 impl Expressions {
@@ -98,4 +99,29 @@ impl Expressions {
             }
         }
     }
+}
+
+/// Flags and memory addresses can share the instruction with a folded
+/// result. Only the displayed assignment's own operands can explain it.
+pub(super) fn calculation(stmt: &MlilStmt) -> Option<super::hlil::Calculation> {
+    let source = match stmt {
+        MlilStmt::Assign { dest, src }
+            if !dest.name.starts_with("__") && !dest.name.starts_with("flag_") =>
+        {
+            src
+        }
+        MlilStmt::Store { value, .. } => value,
+        _ => return None,
+    };
+    let MlilExpr::BinOp { op, left, right } = source else {
+        return None;
+    };
+    let (MlilExpr::Const(left), MlilExpr::Const(right)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    Some(super::hlil::Calculation::Folded {
+        op: *op,
+        left: *left,
+        right: *right,
+    })
 }

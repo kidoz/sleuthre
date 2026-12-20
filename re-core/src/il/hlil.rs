@@ -144,6 +144,23 @@ pub struct SourceAnnotation {
     pub kind: AnnotationKind,
 }
 
+/// Only structural metadata is persisted. Operand text comes from the
+/// original rendering and is checked again when replaying an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Calculation {
+    Binary {
+        op: BinOp,
+        left_end: u16,
+        wrapped: bool,
+        same_local: bool,
+    },
+    Folded {
+        op: BinOp,
+        left: u64,
+        right: u64,
+    },
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AnnotationKind {
     /// Instruction that produced this statement, distinct from a link destination.
@@ -152,6 +169,14 @@ pub enum AnnotationKind {
     Expression {
         instruction: u64,
         producers: Vec<u64>,
+        #[serde(default)]
+        path: u64,
+        #[serde(default)]
+        literal: bool,
+        #[serde(default)]
+        edited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calculation: Option<Box<Calculation>>,
     },
     /// The override requires a register with no known local definition.
     UnresolvedArgument {
@@ -647,7 +672,7 @@ fn write_type_definition(w: &mut SourceWriter, cty: &crate::types::CompoundType)
 /// - fits in `uint32_t` → `u` (unsigned int)
 /// - fits in `int64_t` → `LL` (long long)
 /// - otherwise → `ULL` (unsigned long long)
-fn format_c_integer_literal(v: u64) -> String {
+pub(crate) fn format_c_integer_literal(v: u64) -> String {
     let suffix = if v <= i32::MAX as u64 {
         ""
     } else if v <= u32::MAX as u64 {
@@ -911,7 +936,7 @@ fn write_child(w: &mut SourceWriter, expr: &HlilExpr, prec: u8, right: bool) {
 
 fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
     let start = w.code.text.len();
-    write_inner(w, expr, parent_prec);
+    let calculation = write_inner(w, expr, parent_prec);
     let end = w.code.text.len();
     if let Some(instruction) = w.call_site
         && w.path != 0
@@ -929,12 +954,24 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
             kind: AnnotationKind::Expression {
                 instruction,
                 producers,
+                path: w.path,
+                literal: matches!(expr, HlilExpr::Const(_)),
+                edited: false,
+                calculation: calculation
+                    .or_else(|| {
+                        let HlilExpr::Const(v) = expr else {
+                            return None;
+                        };
+                        let (result, recipe) = w.expressions.folds.get(&instruction)?;
+                        (w.path == 1 && v == result).then_some(*recipe)
+                    })
+                    .map(Box::new),
             },
         });
     }
 }
 
-fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
+fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option<Calculation> {
     match expr {
         HlilExpr::Var(name) => {
             w.write_annotated(name, AnnotationKind::Local(name.clone()));
@@ -960,11 +997,13 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
             w.write("))");
         }
         HlilExpr::BinOp { op, left, right } => {
+            let start = w.code.text.len();
             let prec = op_precedence(op);
             if prec < parent_prec {
                 w.write("(");
             }
             write_child(w, left, prec, false);
+            let left_end = u16::try_from(w.code.text.len() - start).ok();
             w.write(" ");
             w.write(&op.to_string());
             w.write(" ");
@@ -972,6 +1011,10 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
             if prec < parent_prec {
                 w.write(")");
             }
+            return left_end.map(|left_end|Calculation::Binary{
+                op:*op,left_end, wrapped:prec<parent_prec,
+                same_local:matches!((left.as_ref(),right.as_ref()),(HlilExpr::Var(a),HlilExpr::Var(b)) if a==b)
+            });
         }
         HlilExpr::UnaryOp { op, operand } => {
             let prefix = match op {
@@ -1098,6 +1141,7 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
             w.write(&s);
         }
     }
+    None
 }
 
 /// Return the precedence level for a binary operator.

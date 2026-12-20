@@ -1,4 +1,6 @@
+use crate::dialogs::pseudocode::PseudocodeDialog;
 use eframe::egui;
+use re_core::project::ExpressionTarget;
 
 use re_core::il::hlil::{AnnotationKind, DecompiledCode, SourceAnnotation};
 
@@ -230,6 +232,7 @@ impl SleuthreApp {
                     AnnotationKind::Expression {
                         instruction,
                         ref producers,
+                        ..
                     } if instruction == cursor || producers.contains(&cursor) => starts
                         .partition_point(|&start| start <= ann.start)
                         .checked_sub(1),
@@ -260,6 +263,19 @@ impl SleuthreApp {
             }
             if let (Some(project), Some(disasm)) = (&self.project, &self.disasm) {
                 argument_jump = self.value_probe.show(ui, project, disasm, entry, cursor);
+            }
+            if let Some(p)=&self.project && !p.expression_edits(entry).is_empty(){
+                ui.menu_button(format!("{} edits",p.expression_edits(entry).len()),|ui|{
+                    for edit in p.expression_edits(entry){
+                        let t=&edit.target;
+                        let active=code.annotations.iter().any(|a|matches!(a.kind,AnnotationKind::Expression{instruction,path,edited:true,..} if instruction==t.instruction && path==t.path));
+                        let status=if active{"Edited"}else{"Inactive"};
+                        if ui.button(format!("{status} · {:#x} · {}",t.instruction,t.original.chars().take(36).collect::<String>())).clicked(){
+                            self.pseudocode_dialog=Some(PseudocodeDialog::expression(p,entry,t.clone()));
+                            ui.close();
+                        }
+                    }
+                });
             }
             let mut args = code
                 .annotations
@@ -418,13 +434,40 @@ impl SleuthreApp {
 
                 // The context menu outlives the original hover.
                 let menu_id = response.id.with(("source_target", entry));
+                let edit_id = menu_id.with("operand");
                 if response.secondary_clicked() {
-                    ui.data_mut(|d| d.insert_temp(menu_id, (origin, destination, contributors)));
+                    let operand = response
+                        .interact_pointer_pos()
+                        .and_then(|pos| {
+                            source_position(code, &starts, &galley, pos - response.rect.min)
+                        })
+                        .and_then(|(_, byte)| ExpressionTarget::at(code, byte?));
+                    ui.data_mut(|d| {
+                        d.insert_temp(edit_id, operand);
+                        d.insert_temp(menu_id, (origin, destination, contributors));
+                    });
                 }
                 response.context_menu(|ui| {
                     let (target, link, contributors) = ui
                         .data(|d| d.get_temp::<(Option<u64>, Option<u64>, Vec<u64>)>(menu_id))
                         .unwrap_or_default();
+                    if let Some(p) = &self.project {
+                        if let Some(operand) = ui
+                            .data(|d| d.get_temp::<Option<ExpressionTarget>>(edit_id))
+                            .flatten()
+                            && ui.button("Edit expression…").clicked()
+                        {
+                            self.pseudocode_dialog =
+                                Some(PseudocodeDialog::expression(p, entry, operand));
+                            ui.close();
+                        }
+                        if ui.button("Split stack variable…").clicked() {
+                            self.pseudocode_dialog =
+                                Some(PseudocodeDialog::stack(p, entry, target));
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     if let Some(address) = target
                         && ui
                             .button(format!("Show {address:08X} in Disassembly"))
@@ -490,13 +533,12 @@ fn valid_span(code: &DecompiledCode, ann: &SourceAnnotation) -> bool {
 /// A statement's source is independent of the function or global under the pointer.
 /// The renderer records UTF-8 bytes, while egui lays out one glyph per character.
 type SourceHit = (Option<u64>, Option<u64>, Vec<u64>);
-fn source_hit(
+fn source_position(
     code: &DecompiledCode,
     starts: &[usize],
     galley: &egui::Galley,
     pos: egui::Vec2,
-    cursor: u64,
-) -> Option<SourceHit> {
+) -> Option<(usize, Option<usize>)> {
     let line = galley.rows.partition_point(|row| row.max_y() <= pos.y);
     let row = galley.rows.get(line)?;
     let start = *starts.get(line)?;
@@ -510,6 +552,17 @@ fn source_hit(
         .take(row.glyphs.len())
         .nth(column)
         .map(|(i, _)| start + i);
+    Some((start, byte))
+}
+
+fn source_hit(
+    code: &DecompiledCode,
+    starts: &[usize],
+    galley: &egui::Galley,
+    pos: egui::Vec2,
+    cursor: u64,
+) -> Option<SourceHit> {
+    let (start, byte) = source_position(code, starts, galley, pos)?;
     let mut expression = None;
     let mut length = usize::MAX;
     let mut contributors = Vec::new();
@@ -524,6 +577,7 @@ fn source_hit(
             AnnotationKind::Expression {
                 instruction,
                 ref producers,
+                ..
             } if byte.is_some_and(|i| (ann.start..ann.end).contains(&i))
                 && ann.end - ann.start < length =>
             {
@@ -749,6 +803,10 @@ mod tests {
                     kind: AnnotationKind::Expression {
                         instruction: 16,
                         producers: vec![8, 12],
+                        path: 1,
+                        literal: false,
+                        edited: false,
+                        calculation: None,
                     },
                 },
                 SourceAnnotation {
@@ -757,6 +815,10 @@ mod tests {
                     kind: AnnotationKind::Expression {
                         instruction: 16,
                         producers: vec![12],
+                        path: 3,
+                        literal: true,
+                        edited: false,
+                        calculation: None,
                     },
                 },
             ],
