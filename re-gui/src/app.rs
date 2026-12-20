@@ -5078,6 +5078,152 @@ mod tests {
     }
 
     #[test]
+    fn layout_preview_menu_matches_preset_orientation_without_installing_it() {
+        for width in [800.0, 1320.0] {
+            let ctx = egui::Context::default();
+            let mut app = fixture();
+            click_at_width(&mut app, &ctx, width, "Layout  ·  Default  ▾");
+            let menu = draw(&mut app, &ctx, width, vec![]);
+            let pos = graph_text(&menu, "Data inspection").unwrap() + egui::vec2(10.0, 6.0);
+            let before = serde_json::to_value(&app.workspace.layouts).unwrap();
+            draw(&mut app, &ctx, width, vec![egui::Event::PointerMoved(pos)]);
+            let frame = draw(&mut app, &ctx, width, vec![]);
+            let header =
+                graph_text(&frame, "Preview · Data inspection").expect("visible menu preview");
+            let strings = graph_text(&frame, "Strings").unwrap();
+            let structures = graph_text(&frame, "Structures").unwrap();
+            if width == 800.0 {
+                assert!(structures.y > strings.y + 40.0);
+                assert!(header.x < pos.x);
+            } else {
+                assert!(structures.x > strings.x + 80.0);
+                assert!(header.x > pos.x);
+            }
+            assert!(graph_text(&frame, "2 panes  ·  4 tabs").is_some());
+            assert_eq!(
+                serde_json::to_value(&app.workspace.layouts).unwrap(),
+                before
+            );
+            assert_eq!(app.dock_state.iter_leaves().count(), 1);
+            click_at(&mut app, &ctx, width, pos);
+            assert_eq!(app.workspace.layouts.active, "Data inspection");
+            assert_eq!(app.dock_state.iter_leaves().count(), 2);
+            let frame = draw(&mut app, &ctx, width, vec![]);
+            assert!(graph_text(&frame, "Preview ·").is_none());
+        }
+    }
+
+    #[test]
+    fn layout_preview_palette_arrows_and_escape_preserve_history_and_focus() {
+        use crate::workspace::layouts::LayoutStep::*;
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        close_view(&mut app, &ctx, Tab::Strings);
+        app.step_layout(&ctx, Undo);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let before = serde_json::to_value(&app.workspace.layouts).unwrap();
+        let selected = app.active_tab;
+        let cursor = app.cursor();
+        assert!(app.layout_step_description(Redo).is_some());
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("layout".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Preview · Analysis").is_some());
+        let next = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        assert!(graph_text(&next, "Preview · Debugging").is_some());
+        assert!(graph_text(&next, "2 panes  ·  3 tabs").is_some());
+        let frame = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(graph_text(&frame, "Preview ·").is_none());
+        assert_eq!(
+            serde_json::to_value(&app.workspace.layouts).unwrap(),
+            before
+        );
+        assert!(app.layout_step_description(Redo).is_some());
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.active_tab, selected);
+        assert!(app.debugger_remote.is_none());
+    }
+
+    #[test]
+    fn layout_preview_empty_dock_does_not_show_the_saved_startup_tab() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        close_view(&mut app, &ctx, Tab::Disassembly);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("layout default".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Preview · Default").is_some());
+        assert!(graph_text(&frame, "1 pane").is_none());
+        assert!(graph_text(&frame, "Disassembly").is_none());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.dock_state.iter_all_tabs().next().is_none());
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::Disassembly);
+    }
+
+    #[test]
+    fn layout_preview_named_copy_shows_pins_panels_and_floating_tabs_before_enter() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        app.workspace.layouts.dialog =
+            Some(crate::workspace::layouts::Dialog::Save("Review".into()));
+        click(&mut app, &ctx, "Save layout");
+        assert_eq!(app.workspace.layouts.active, "Review");
+        let root = egui_dock::NodeIndex::root();
+        app.dock_state
+            .main_surface_mut()
+            .split_right(root, 0.6, vec![Tab::Strings, Tab::Imports]);
+        app.workspace.layouts.toggle_pin(Tab::Strings);
+        app.workspace.inspector = true;
+        app.output_panel_visible = true;
+        let window = app.dock_state.add_window(vec![Tab::HexView]);
+        app.dock_state
+            .get_window_state_mut(window)
+            .unwrap()
+            .set_position(egui::pos2(140.0, 100.0))
+            .set_size(egui::vec2(350.0, 260.0));
+        app.focus_or_open_tab(Tab::Strings);
+        draw(&mut app, &ctx, 1320.0, vec![]);
+        draw(&mut app, &ctx, 1320.0, vec![]);
+        app.switch_layout("Default", &ctx);
+        draw(&mut app, &ctx, 1320.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            1320.0,
+            vec![egui::Event::Text("layout review".into())],
+        );
+        let frame = draw(&mut app, &ctx, 1320.0, vec![]);
+        for text in [
+            "Preview · Review",
+            "📌 Strings",
+            "Hex View",
+            "Imports",
+            "3 panes  ·  4 tabs  ·  1 floating  ·  1 pinned  ·  Inspector  ·  Output",
+        ] {
+            assert!(graph_text(&frame, text).is_some(), "missing {text}");
+        }
+        assert_eq!(app.dock_state.iter_leaves().count(), 1);
+        assert!(!app.workspace.inspector);
+        assert!(!app.output_panel_visible);
+        draw(&mut app, &ctx, 1320.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.workspace.layouts.active, "Review");
+        assert_eq!(app.dock_state.iter_leaves().count(), 3);
+        assert!(app.workspace.inspector && app.output_panel_visible);
+        assert!(app.workspace.layouts.is_pinned(Tab::Strings));
+        assert_eq!(app.active_tab, Tab::Strings);
+    }
+
+    #[test]
     fn workspace_layout_shortcuts_preserve_project_and_restore_independent_panes() {
         let mut app = structures_fixture();
         let ctx = egui::Context::default();

@@ -1,6 +1,7 @@
 //! Persist pane arrangements and rebuild egui_dock's internal
 //! indices and rectangles after validating the workspace file.
 mod history;
+mod preview;
 pub(crate) use history::LayoutStep;
 
 use std::collections::{BTreeMap, HashSet};
@@ -164,6 +165,10 @@ struct Arrangement {
 }
 
 impl Arrangement {
+    fn for_screen(name: &str, screen: egui::Rect) -> Self {
+        Self::preset(name, screen.width() >= 1110.0)
+    }
+
     fn preset(name: &str, wide: bool) -> Self {
         use Tab::*;
         let split = |horizontal, fraction, first, second| Pane::Split {
@@ -244,10 +249,15 @@ pub(crate) fn new_dock(tab: Tab) -> DockState<Tab> {
     dock
 }
 
-fn position_window(state: &mut egui_dock::WindowState, [x, y, w, h]: [f32; 4], screen: egui::Rect) {
+fn window_rect([x, y, w, h]: [f32; 4], screen: egui::Rect) -> egui::Rect {
     let size = egui::vec2(w, h).min(screen.size());
     let pos = egui::pos2(x, y).max(screen.min).min(screen.max - size);
-    state.set_position(pos).set_size(size);
+    egui::Rect::from_min_size(pos, size)
+}
+
+fn position_window(state: &mut egui_dock::WindowState, bounds: [f32; 4], screen: egui::Rect) {
+    let rect = window_rect(bounds, screen);
+    state.set_position(rect.min).set_size(rect.size());
 }
 
 #[derive(Clone, Default)]
@@ -516,7 +526,7 @@ impl SleuthreApp {
         let layout = layouts
             .saved
             .entry(name.into())
-            .or_insert_with(|| Arrangement::preset(name, screen.width() >= 1110.0))
+            .or_insert_with(|| Arrangement::for_screen(name, screen))
             .clone();
         layouts.active = name.into();
         layouts.pending_restore = false;
@@ -605,6 +615,7 @@ impl SleuthreApp {
                 }
                 ui.separator();
                 ui.weak("Workspace layouts");
+                let mut preview = None;
                 for (i, name) in layouts.names().enumerate() {
                     if i == PRESETS.len() {
                         ui.separator();
@@ -614,9 +625,12 @@ impl SleuthreApp {
                     if let Some(shortcut) = SHORTCUTS.get(i) {
                         button = button.shortcut_text(ui.ctx().format_shortcut(shortcut));
                     }
-                    if ui.add(button).clicked() {
+                    let row = ui.add(button);
+                    if row.clicked() {
                         switch = Some(name.to_string());
                         ui.close();
+                    } else if row.hovered() || row.has_focus() {
+                        preview = Some((name, row.rect));
                     }
                 }
                 ui.separator();
@@ -641,6 +655,8 @@ impl SleuthreApp {
                 ui.weak("Each layout remembers its changes.");
                 if action.is_some() {
                     ui.close();
+                } else if let Some((name, row)) = preview {
+                    self.layout_preview_beside_menu(ui, name, row);
                 }
             });
         });

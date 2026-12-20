@@ -1113,16 +1113,20 @@ impl SleuthreApp {
                     }
                 }
             });
-        if let Some(CommandBarResult {
-            kind: CommandBarResultKind::Action(CommandAction::ArrangeTab(action)),
-            ..
-        }) = self.command_bar_results.get(self.command_bar_selected)
-        {
-            self.preview_pane_action(ui, *action);
+        let selected = self.command_bar_results.get(self.command_bar_selected);
+        match selected.map(|result| &result.kind) {
+            Some(CommandBarResultKind::Action(CommandAction::ArrangeTab(action))) => {
+                self.preview_pane_action(ui, *action);
+            }
+            Some(CommandBarResultKind::Layout(name)) if !accept => {
+                ui.separator();
+                self.show_layout_preview(ui, name);
+            }
+            _ => {}
         }
         if height > 350.0
             && let Some(project) = &self.project
-            && let Some(result) = self.command_bar_results.get(self.command_bar_selected)
+            && let Some(result) = selected
             && !matches!(
                 result.kind,
                 CommandBarResultKind::Action(_)
@@ -1238,10 +1242,9 @@ impl SleuthreApp {
         }
         if self.project.is_some() && query.starts_with('>') && !action_query.is_empty() {
             for name in self.workspace.layouts.names() {
-                let label = format!("Layout · {name}");
-                if fuzzy_match(&label, action_query) {
+                if fuzzy_match(&format!("Layout · {name}"), action_query) {
                     self.command_bar_results.push(CommandBarResult {
-                        label,
+                        label: name.into(),
                         address: 0,
                         kind: CommandBarResultKind::Layout(name.into()),
                     });
