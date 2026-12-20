@@ -62,7 +62,7 @@ name in the command bar. Switching keeps the selected address and edit history.
 
 Analysis and Data inspection start with stacked panes on narrow windows.
 Drag a tab to a pane edge to split the view, or drag a divider to resize it.
-Each layout remembers its tab order, active tabs, split proportions, floating
+Each layout remembers its tab order, pinned and active tabs, split proportions, floating
 windows, panel sizes and Inspector and Output visibility. Sleuthre restores
 the last layout when you open a project after restarting.
 
@@ -72,6 +72,61 @@ the last layout when you open a project after restarting.
   Confirming deletion switches to Default.
 - **Reset layout…** restores the starting arrangement of the active built-in
   layout for the current window size. Save a copy first to keep your changes.
+
+### Pinned tabs
+
+Right-click a tab and choose **Pin Tab** to protect it from accidental closure.
+You can do this on a background tab without switching views. For the active
+tab, choose **Windows → Pin Active Tab** or enter `>Pin Active Tab` in the
+command bar. Right-click a pinned tab and choose **Unpin Tab** to allow closing it.
+
+![Pinned Disassembly and Pseudocode tabs with Pin Tab highlighted in the Graph tab menu](../screenshots/pinned-tabs.png)
+
+A pin replaces the tab’s close button. Middle-clicking the tab or closing
+its whole pane or floating window leaves it open. You can still drag the tab
+and close unpinned neighbors individually. Pins appear in the quick view
+switcher and Focus Mode. Leave Focus Mode to change them.
+
+Pins belong to the layout and survive restarts. **Save layout as…** copies
+them into the new layout. **Reset layout…** clears them from the active preset.
+
+### Quick view switcher
+
+With two or more views open, tap **Ctrl+Tab** to return to the last view you
+used. Tap it again to switch back. Use the **Control** key on macOS too.
+
+![The switcher with Pseudocode selected and Disassembly still active](../screenshots/view-switcher.png)
+
+- Hold **Ctrl** and press **Tab** to cycle through open views, most recently
+  used first. **Shift+Tab** cycles backward. You can also use **↑** and **↓**.
+- Release **Ctrl** to activate the highlighted view. **Escape** cancels.
+  Moving the highlight leaves the active tab and address unchanged.
+- Choose **Windows → Switch View…** or enter `>Switch View` in the command
+  bar to browse without holding a key. Press **Enter** or click a row to switch.
+- Selecting a floating view brings its window forward. [Focus Mode](#focus-mode)
+  also lists temporary views until you restore the layout.
+
+The switcher keeps the dock order and address history intact. It starts a new
+recent list when you change layouts or projects. Close any open menu or dialog
+and leave the text field before using the shortcut.
+
+### Reopen a closed view
+
+Press **Ctrl+Shift+T** (**Cmd+Shift+T** on macOS) to reopen the last view
+you closed. Press it again for the next one. You can also choose **Windows →
+Reopen Closed View** or type `>Reopen Closed View` in the command bar. When
+several views are closed, **Windows → Recently Closed** lets you choose one
+by name and, where applicable, address.
+
+Code views, Cross References, Data Inspector and Hex View return to the
+address selected at close. Hex View also restores the byte selection. Use
+**Back** to return to the address you were working at before reopening.
+List views such as Strings leave the address unchanged.
+
+Reopening exits Focus Mode. Sleuthre looks for the original neighboring tabs
+and can restore floating windows and simple splits. If a docked pane is gone
+and its split cannot be restored, the view opens in the focused pane.
+Switching layouts, resetting the layout or changing projects clears the list.
 
 ### Focus Mode
 
@@ -522,6 +577,9 @@ See [Project format](project-format.md#saving) for file locations and revision c
 
 ### Windows
 
+**Switch View…** opens the [quick view switcher](#quick-view-switcher).
+**Reopen Closed View** [restores the last closed tab](#reopen-a-closed-view).
+**Pin Active Tab** [protects the active tab from closing](#pinned-tabs).
 Views are grouped under **Code**, **Data**, **Analysis**, **Files** and **Debugging**.
 For example, choose **Windows → Code → Graph** or **Windows → Analysis → Triage**.
 
@@ -539,6 +597,9 @@ while a text field has focus.
 | `Ctrl+O` / `Cmd+O` | Open binary |
 | `Ctrl+S` / `Cmd+S` | Save project |
 | `Ctrl+Shift+S` / `Cmd+Shift+S` | Save project as |
+| `Ctrl+Tab` | [Switch to the previous view](#quick-view-switcher) or hold Ctrl to cycle |
+| `Ctrl+Shift+Tab` | Cycle views backward |
+| `Ctrl+Shift+T` / `Cmd+Shift+T` | [Reopen the last closed view](#reopen-a-closed-view) |
 | `F11` | Toggle [Focus Mode](#focus-mode) |
 | `F5` | Decompile the selected function |
 | `Shift+F5` | Compare disassembly and pseudocode |
