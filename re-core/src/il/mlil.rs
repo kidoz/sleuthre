@@ -683,6 +683,12 @@ fn collect_ssavars_in_expr(expr: &MlilExpr, used: &mut std::collections::HashSet
 /// variable. Return registers and synthetic registers are always kept (the
 /// return value is consumed implicitly, not by a statement).
 pub fn eliminate_dead_stores_ssa(func: &mut MlilFunction) {
+    eliminate_unused_definitions(func, true);
+}
+
+/// When every return already has a recovered value, a register copy used
+/// only for the implicit return is redundant. Keep loads and other effects.
+pub(super) fn eliminate_unused_definitions(func: &mut MlilFunction, implicit_return: bool) {
     use std::collections::HashSet;
 
     // An unimplemented instruction reads an unknown set of registers (e.g.
@@ -733,15 +739,16 @@ pub fn eliminate_dead_stores_ssa(func: &mut MlilFunction) {
 
     for inst in &mut func.instructions {
         inst.stmts.retain(|stmt| match stmt {
-            MlilStmt::Assign { dest, .. } => {
-                // Return registers (value consumed by the implicit return) and
-                // synthetic/flag registers are always kept. The return-register
+            MlilStmt::Assign { dest, src } => {
+                // Keep implicit return registers and synthetic flags. The register
                 // list covers every lifted architecture: x86 (rax/eax), ARM64
                 // (x0/w0), ARM32 (r0), MIPS (v0/v1), RISC-V (a0/a1).
-                matches!(
-                    dest.name.as_str(),
-                    "rax" | "eax" | "x0" | "w0" | "r0" | "v0" | "v1" | "a0" | "a1"
-                ) || dest.name.starts_with("flag_")
+                ((implicit_return || !matches!(src, MlilExpr::Var(_)))
+                    && matches!(
+                        dest.name.as_str(),
+                        "rax" | "eax" | "x0" | "w0" | "r0" | "v0" | "v1" | "a0" | "a1"
+                    ))
+                    || dest.name.starts_with("flag_")
                     || dest.name.starts_with("__")
                     || used.contains(dest)
                     || used_any_version.contains(dest.name.as_str())

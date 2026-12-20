@@ -85,9 +85,9 @@ pattern.
    reads and writes. Moving a scalar field or changing its width can leave an access
    unmatched. That access retains its original width and byte offset.
 4. Run **View → Re-Analyze…** with type propagation enabled. On x86-64 and AArch64,
-   Sleuthre checks direct calls in the entry block and follows incoming register copies
-   up to the first call or control transfer. The callee must access the incoming pointer
-   before overwriting it. Conflicting types and call-site overrides block propagation.
+   Sleuthre follows full-width register copies across direct branches. Each path
+   reaching a shared use must preserve a tracked value. The callee must use the
+   incoming pointer before overwriting it. Conflicts and local overrides limit propagation.
    Rerun this step after resetting a review to refresh derived signatures.
 
 Accepting a candidate can retype an existing parameter. Undo reverses the acceptance.
@@ -121,14 +121,20 @@ For example, if two callers pass the results of different functions to the same 
 known return type can constrain both that parameter and the other return type. Conflicting
 evidence leaves the disputed slots unknown. A void return supplies no type evidence.
 
-On x86-64 and AArch64, the analysis also follows full-width register copies through
-straight-line wrappers. For example, if a wrapper passes its first argument to a function
-that takes a `uint32_t *` and returns that function's `uint32_t` result unchanged, the
-wrapper can inherit both types. The called function must have a known parameter or
-show how it uses the incoming value. A register that happens to be live at a call
-does not by itself establish an argument. Branches, partial writes and unknown calls
-limit this analysis. It does not reconstruct stack arguments or floating-point register
-transfers.
+On x86-64 and AArch64, the analysis follows incoming arguments and direct call
+results across conditional branches and loops. For example, a wrapper might pass
+its first argument to either of two functions. If both take a `uint32_t *` and return
+a `uint32_t`, the wrapper can inherit both types. If the return types disagree,
+the argument can still be recovered. The pseudocode keeps each call on its original
+branch and can store the selected result in a temporary such as `call_value_1005`.
+
+At a join, every reachable predecessor must supply a tracked value for that register.
+The analysis revisits loops until the incoming values stabilize and checks all
+reachable returns together. A partial write on one path can invalidate a register
+for the whole join. An intervening call clears incoming register values. A void
+alternative cannot establish a shared result. The analysis skips unresolved jump
+targets and limits the number of blocks, alternative sources and instruction visits.
+Stack arguments and floating-point registers are outside this analysis.
 
 Run **View → Re-Analyze…** with type propagation enabled to recompute inferred signatures.
 Open **Inference Evidence → Signatures** or click a decompiler signature badge. Each
@@ -150,8 +156,8 @@ signature. Correct a source or set a call-site override and re-analyze to reasse
 Manual signatures, debug information and library types remain authoritative. A call-site
 override stays local to that instruction. An indirect call can contribute evidence when its target resolves
 to a known function or import. This includes register-held addresses, spilled function
-pointers and pointer-sized entries in read-only tables. Unresolved calls and control-flow
-joins stop the transfer.
+pointers and pointer-sized entries in read-only tables. Tracking these indirect targets
+and memory spills remains local to a basic block.
 
 ## Editing pseudocode
 

@@ -1,10 +1,10 @@
-//! Straight-line register forwarding and per-slot signature evidence.
+//! Control-flow-aware register forwarding and per-slot signature evidence.
+use super::forwarding::{Value, forwarding};
 use super::{AbiRegisters, Endpoint, FunctionSignature, FunctionTypeInfo, TypePropagator};
-use crate::il::llil::{LlilExpr as E, LlilFunction, LlilStmt as S};
-use crate::il::mlil::canonical_register;
+use crate::il::llil::LlilFunction;
 use crate::types::{FunctionParameter, PrimitiveType, SignatureSource, TypeRef};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use Endpoint::{Parameter, Return};
 
@@ -81,8 +81,8 @@ pub(crate) fn register_type(mut ty: &TypeRef) -> bool {
 #[derive(Default)]
 pub(in crate::analysis) struct SignatureFlow {
     pub(super) reads: BTreeSet<Endpoint>,
-    pub(super) forwards: Vec<(Endpoint, Endpoint)>,
-    pub(super) returns: Vec<(Endpoint, Endpoint)>,
+    pub(super) forwards: Vec<(Vec<Endpoint>, Endpoint)>,
+    pub(super) returns: Vec<(Vec<Endpoint>, Endpoint)>,
 }
 
 impl SignatureFlow {
@@ -93,70 +93,26 @@ impl SignatureFlow {
         abi: AbiRegisters,
         callee_abi: impl Fn(u64, u64) -> Option<AbiRegisters>,
     ) {
-        let mut origins: HashMap<&str, Endpoint> = abi
-            .arg_regs
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| (r, Parameter(entry, i)))
-            .collect();
-        // On AArch64 x0 is also the first argument. A bare ret is not
-        // evidence that the function intentionally returned that argument.
-        let mut wrote_result = false;
-        for inst in &il.instructions {
-            for stmt in &inst.stmts {
-                let mut read = |addr| {
-                    if let Some((base, _)) =
-                        crate::analysis::struct_inference::base_plus_offset(il, addr)
-                        && let Some(&node @ Parameter(..)) = origins.get(base)
-                    {
-                        self.reads.insert(node);
-                    }
-                };
-                match stmt {
-                    S::SetReg { dest, src } => {
-                        if let E::Load { addr, .. } = il.exprs[*src] {
-                            read(addr);
-                        }
-                        let reg = canonical_register(dest);
-                        let copy = match &il.exprs[*src] {
-                            E::Reg(from) if reg == *dest => origins.get(from.as_str()).copied(),
-                            _ => None,
-                        };
-                        origins.remove(reg.as_str());
-                        if let Some(origin) = copy {
-                            origins.insert(dest, origin);
-                        }
-                        if reg == abi.ret_reg {
-                            wrote_result = true;
-                        }
-                    }
-                    S::Store { addr, .. } => read(*addr),
-                    S::Call { target } => {
-                        let E::Const(callee) = il.exprs[*target] else {
-                            return;
-                        };
-                        let Some(out) = callee_abi(inst.address, callee) else {
-                            return;
-                        };
-                        for (i, &reg) in out.arg_regs.iter().enumerate() {
-                            if let Some(&from @ Parameter(..)) = origins.get(reg) {
-                                self.forwards.push((from, Parameter(callee, i)));
-                            }
-                        }
-                        origins.clear();
-                        origins.insert(out.ret_reg, Return(callee));
-                        wrote_result = true;
-                    }
-                    S::Return => {
-                        if wrote_result && let Some(&from) = origins.get(abi.ret_reg) {
-                            self.returns.push((from, Return(entry)));
-                        }
-                        return;
-                    }
-                    S::Nop => {}
-                    _ => return,
-                }
-            }
+        let Some(report) = forwarding(il, abi, callee_abi) else {
+            return;
+        };
+        let endpoint = |value| match value {
+            Value::Input(i) => Parameter(entry, i),
+            Value::Call { callee, .. } => Return(callee),
+        };
+        self.reads
+            .extend(report.reads.into_iter().map(|i| Parameter(entry, i)));
+        for ((_, i), (callee, values)) in report.arguments {
+            self.forwards.push((
+                values.into_iter().map(endpoint).collect(),
+                Parameter(callee, i),
+            ));
+        }
+        if !report.results.is_empty() {
+            self.returns.push((
+                report.results.into_iter().map(endpoint).collect(),
+                Return(entry),
+            ));
         }
     }
 }
@@ -179,20 +135,29 @@ impl TypePropagator<'_> {
             link(Return(fact.producer), Parameter(fact.callee, fact.slot));
         }
         let mut demand = self.flow.reads.clone();
-        for &(from, to) in &self.flow.returns {
-            link(from, to);
-            if matches!(from, Parameter(..)) {
-                demand.insert(from);
+        // A join is one constraint. Discarding just the void or unsupported
+        // alternative would make the remaining path look unconditional.
+        let usable = |sources: &[Endpoint], to: Endpoint| {
+            to.usable(seeds) && sources.iter().all(|from| from.usable(seeds))
+        };
+        for (sources, to) in &self.flow.returns {
+            if usable(sources, *to) {
+                for &from in sources {
+                    link(from, *to);
+                    if matches!(from, Parameter(..)) {
+                        demand.insert(from);
+                    }
+                }
             }
         }
-        // A live register alone cannot prove arity. Walk back from a known
-        // parameter or an observed use, including through chains of wrappers.
+        // A live entry register alone cannot prove arity. Walk back from a
+        // known slot, an observed use, or a call result passed to this slot.
         let mut incoming = Graph::new();
-        for &(from, to) in &self.flow.forwards {
-            if from.usable(seeds) && to.usable(seeds) {
-                incoming.entry(to).or_default().insert(from);
-                if to.known(seeds).is_some() {
-                    demand.insert(to);
+        for (sources, to) in &self.flow.forwards {
+            if usable(sources, *to) {
+                incoming.entry(*to).or_default().extend(sources);
+                if to.known(seeds).is_some() || sources.iter().any(|s| matches!(s, Return(_))) {
+                    demand.insert(*to);
                 }
             }
         }

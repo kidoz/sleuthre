@@ -1134,11 +1134,11 @@ fn signature_conflicts_are_local_to_a_slot_and_retract_on_override() {
 }
 
 #[test]
-fn wrapper_clobbers_subregisters_and_branches_stop_transfers() {
+fn wrapper_clobbers_on_any_path_stop_transfers() {
     for after in [
         &[0x31, 0xc0, 0xc3][..],
         &[0x89, 0xc0, 0xc3],
-        &[0x75, 0, 0xc3],
+        &[0x75, 2, 0x31, 0xc0, 0xc3],
     ] {
         let mut p = wrapper_chain(Architecture::X86_64);
         p.memory_map
@@ -1226,4 +1226,307 @@ fn wrapper_argument_order_follows_register_copies_across_calling_conventions() {
     assert_eq!(sig.parameters[0].type_ref, parse_type_str("uint32_t *"));
     let text = code(&mut p);
     assert!(text.contains("return sub_1010(dst);"), "{text}");
+}
+
+mod branch_signatures {
+    use super::*;
+    use re_core::types::{FunctionParameter, SignatureSource, parse_type_str};
+
+    fn branched(arch: Architecture, mut body: Vec<u8>, second: &str) -> Project {
+        // Keep leaf addresses fixed so alternate branch bodies use the same signatures.
+        assert!(body.len() <= 32);
+        body.resize(
+            32,
+            if arch == Architecture::X86_64 {
+                0x90
+            } else {
+                0
+            },
+        );
+        for _ in 0..3 {
+            if arch == Architecture::Arm64 {
+                body.extend(0xd65f03c0u32.to_le_bytes());
+            } else {
+                body.extend([0xc3, 0x90, 0x90, 0x90]);
+            }
+        }
+        let mut p = sample(arch, body);
+        for (start, end) in [(0, 32), (32, 36), (36, 40)] {
+            p.edit_function(ENTRY + start, FunctionChange::Split(ENTRY + end))
+                .unwrap();
+        }
+        for (offset, ret) in [(32, "uint32_t"), (36, second)] {
+            let mut s = signature("leaf", ret);
+            s.parameters.push(FunctionParameter {
+                name: "value".into(),
+                type_ref: parse_type_str("uint64_t"),
+            });
+            p.types.function_signatures.insert(ENTRY + offset, s);
+        }
+        propagate(&mut p);
+        p
+    }
+
+    fn choose(arch: Architecture, separate: bool, second: &str) -> Project {
+        let bytes = if arch == Architecture::X86_64 {
+            // test rdi,rdi; jz +7; call first; jmp end (or ret); call second; ret
+            let mut bytes = vec![
+                0x48, 0x85, 0xff, 0x74, 7, 0xe8, 22, 0, 0, 0, 0xeb, 5, 0xe8, 19, 0, 0, 0, 0xc3,
+            ];
+            if separate {
+                bytes[10..12].copy_from_slice(&[0xc3, 0x90]);
+            }
+            bytes
+        } else {
+            // cbz x0,second; bl first; b end (or ret); bl second; ret
+            [
+                0xb4000060u32,
+                0x94000007,
+                if separate { 0xd65f03c0 } else { 0x14000002 },
+                0x94000006,
+                0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+        };
+        branched(arch, bytes, second)
+    }
+
+    #[test]
+    fn shared_and_separate_exits_agree_across_architectures() {
+        for arch in [Architecture::X86_64, Architecture::Arm64] {
+            for separate in [false, true] {
+                let mut p = choose(arch, separate, "uint32_t");
+                let sig = &p.types.function_signatures[&ENTRY];
+                assert_eq!(sig.source, SignatureSource::Inferred);
+                assert_eq!(sig.parameters[0].type_ref, parse_type_str("uint64_t"));
+                assert_eq!(sig.return_type, parse_type_str("uint32_t"));
+                let evidence = &p.signature_evidence[&ENTRY];
+                assert_eq!(evidence.len(), 2);
+                assert!(
+                    evidence
+                        .iter()
+                        .all(|e| e.applied && e.sources == 2 && e.confidence == 95)
+                );
+                let text = code(&mut p);
+                let name = if arch == Architecture::X86_64 {
+                    "dst"
+                } else {
+                    "arg0"
+                };
+                for leaf in ["sub_1020", "sub_1024"] {
+                    assert_eq!(
+                        text.matches(&format!("{leaf}({name})")).count(),
+                        1,
+                        "{arch:?} {separate} {text}"
+                    );
+                }
+                assert!(
+                    !text.contains("return;") && text.contains("return "),
+                    "{text}"
+                );
+                let report = p.signature_evidence.clone();
+                let mut p = reopen(p);
+                assert_eq!(p.signature_evidence, report);
+                propagate(&mut p);
+                assert_eq!(code(&mut p), text);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_or_void_return_keeps_independent_argument() {
+        for arch in [Architecture::X86_64, Architecture::Arm64] {
+            for separate in [false, true] {
+                for second in ["char *", "void"] {
+                    let p = choose(arch, separate, second);
+                    let sig = &p.types.function_signatures[&ENTRY];
+                    assert_eq!(sig.parameters.len(), 1);
+                    assert_eq!(sig.return_type, parse_type_str("void"));
+                    let result = p.signature_evidence[&ENTRY]
+                        .iter()
+                        .find(|e| e.parameter.is_none());
+                    if second == "void" {
+                        assert!(result.is_none());
+                    } else {
+                        let e = result.unwrap();
+                        assert!(!e.applied && e.confidence == 0);
+                        assert_ne!(e.anchor.type_name, e.conflict.as_ref().unwrap().type_name);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joined_argument_requires_every_path_to_preserve_width() {
+        for narrow in [false, true] {
+            let mut bytes = vec![
+                0x85, 0xd2, 0x74, 3, 0x48, 0x89, 0xf7, 0xe8, 20, 0, 0, 0, 0xc3,
+            ];
+            if narrow {
+                bytes[4] = 0x90;
+            }
+            let p = branched(Architecture::X86_64, bytes, "void");
+            let sig = &p.types.function_signatures[&ENTRY];
+            assert_eq!(sig.parameters.len(), if narrow { 0 } else { 2 });
+            assert!(
+                sig.parameters
+                    .iter()
+                    .all(|p| p.type_ref == parse_type_str("uint64_t"))
+            );
+            assert_eq!(sig.return_type, parse_type_str("uint32_t"));
+        }
+    }
+
+    #[test]
+    fn loop_backedge_can_invalidate_a_provisional_argument() {
+        for kill in [false, true] {
+            let mut bytes = vec![
+                0x85, 0xff, 0x74, 4, 0x90, 0x90, 0xeb, 0xf8, 0xe8, 19, 0, 0, 0, 0xc3,
+            ];
+            if kill {
+                bytes[4..6].copy_from_slice(&[0x31, 0xff]);
+            }
+            let p = branched(Architecture::X86_64, bytes, "void");
+            assert_eq!(
+                p.types.function_signatures[&ENTRY].parameters.len(),
+                usize::from(!kill)
+            );
+        }
+    }
+
+    #[test]
+    fn unreachable_clobber_is_ignored_but_unknown_edges_block_a_result() {
+        // The jump skips an early return that overwrites eax.
+        let p = branched(
+            Architecture::X86_64,
+            vec![0xeb, 3, 0x31, 0xc0, 0xc3, 0xe8, 22, 0, 0, 0, 0xc3],
+            "void",
+        );
+        assert_eq!(
+            p.types.function_signatures[&ENTRY].return_type,
+            parse_type_str("uint32_t")
+        );
+        for tail in [
+            &[0x75, 0x70, 0xc3][..],
+            &[0x75, 1, 0xc3, 0xff, 0xe2],
+            &[0x75, 1, 0xc3, 0xff, 0xd2, 0xc3],
+        ] {
+            let mut body = vec![0xe8, 27, 0, 0, 0];
+            body.extend(tail);
+            let p = branched(Architecture::X86_64, body, "void");
+            assert!(
+                p.signature_evidence
+                    .get(&ENTRY)
+                    .is_none_or(|rows| rows.iter().all(|e| e.parameter.is_some()))
+            );
+        }
+    }
+
+    #[test]
+    fn local_override_removes_one_arm_and_reanalysis_restores_it() {
+        use re_core::{analysis::functions::CallingConvention, project::CallPrototype};
+        let mut p = choose(Architecture::X86_64, false, "uint32_t");
+        let before = code(&mut p);
+        let report = p.signature_evidence.clone();
+        p.set_call_prototype(
+            ENTRY + 12,
+            Some(CallPrototype {
+                convention: CallingConvention::SysVAmd64,
+                parameters: vec!["uint64_t".into()],
+            }),
+        )
+        .unwrap();
+        propagate(&mut p);
+        let rows = &p.signature_evidence[&ENTRY];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].parameter, rows[0].sources, rows[0].confidence),
+            (Some(0), 1, 90)
+        );
+        assert!(!code(&mut p).contains("call_value_"));
+        p.set_call_prototype(ENTRY + 12, None).unwrap();
+        propagate(&mut p);
+        assert_eq!(report, p.signature_evidence);
+        assert_eq!(before, code(&mut p));
+    }
+
+    #[test]
+    fn separate_return_of_input_does_not_read_an_uninitialized_call_result() {
+        // test rdi,rdi; je leaf; mov rax,rdi; ret; leaf: call second; ret
+        let mut p = branched(
+            Architecture::X86_64,
+            vec![
+                0x48, 0x85, 0xff, 0x74, 4, 0x48, 0x89, 0xf8, 0xc3, 0xe8, 22, 0, 0, 0, 0xc3,
+            ],
+            "uint64_t",
+        );
+        let text = code(&mut p);
+        assert!(
+            text.contains("return dst;")
+                && text.matches("return call_value_").count() == 1
+                && text.contains("sub_1024(dst)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shared_return_of_input_or_call_preserves_both_paths() {
+        let mut p = branched(
+            Architecture::X86_64,
+            vec![
+                0x48, 0x85, 0xff, 0x74, 5, 0x48, 0x89, 0xf8, 0xeb, 5, 0xe8, 21, 0, 0, 0, 0xc3,
+            ],
+            "uint64_t",
+        );
+        let text = code(&mut p);
+        assert!(
+            text.contains("call_value_100a = dst;")
+                && text.contains("return call_value_100a;")
+                && text.contains("sub_1024(dst)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn arm64_partial_write_on_one_path_kills_the_return() {
+        // bl first; cbz x1, done; mov w0,w1; done: ret
+        let body = [0x94000008u32, 0xb4000041, 0x2a0103e0, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let p = branched(Architecture::Arm64, body, "void");
+        let sig = &p.types.function_signatures[&ENTRY];
+        assert_eq!(sig.return_type, parse_type_str("void"));
+        assert_eq!(sig.parameters.len(), 1);
+    }
+
+    #[test]
+    fn merged_call_results_constrain_a_later_argument() {
+        for second in ["uint32_t", "void", "uint64_t"] {
+            let bytes = vec![
+                0x48, 0x85, 0xff, 0x74, 7, 0xe8, 22, 0, 0, 0, 0xeb, 5, 0xe8, 19, 0, 0, 0, 0x48,
+                0x89, 0xc7, 0xe8, 15, 0, 0, 0, 0xc3,
+            ];
+            let mut p = branched(Architecture::X86_64, bytes, second);
+            let sink = ENTRY + 40;
+            if second == "uint32_t" {
+                let text = code(&mut p);
+                assert!(
+                    text.contains("void sub_1000(uint64_t dst)")
+                        && text.contains("sub_1028(call_value_1005);"),
+                    "{text}"
+                );
+                assert_eq!(
+                    p.types.function_signatures[&sink].parameters[0].type_ref,
+                    parse_type_str(second)
+                );
+            } else {
+                assert!(!p.types.function_signatures.contains_key(&sink));
+                assert_eq!(p.signature_evidence.contains_key(&sink), second != "void");
+            }
+        }
+    }
 }

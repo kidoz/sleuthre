@@ -319,6 +319,7 @@ enum Endpoint {
     Parameter(u64, usize),
 }
 
+pub(crate) mod forwarding;
 mod signatures;
 pub(super) use signatures::SignatureFlow;
 pub(crate) use signatures::register_type;

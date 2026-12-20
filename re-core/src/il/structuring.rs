@@ -5,6 +5,8 @@
 //! - back edges → while/do-while loops
 //! - Linear sequences → blocks
 
+mod branch_calls;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::analysis::abi::abi_registers;
@@ -2965,11 +2967,16 @@ pub(crate) fn decompile_with_calls(
         types,
         calls,
     );
+    let branch_calls =
+        branch_calls::BranchCalls::recover(&llil, &mut mlil, arch, conventions, types, calls);
     recover_x86_this_arguments(&mut mlil, arch, conventions);
     let mut expressions = super::origins::Expressions::collect(&mlil, &flow);
     crate::il::mlil::propagate_recording(&mut mlil, Some(&mut expressions));
     flow.lower(&mut mlil);
-    crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
+    let explicit_returns = branch_calls
+        .as_ref()
+        .is_some_and(|plan| plan.covers_returns(&mlil));
+    crate::il::mlil::eliminate_unused_definitions(&mut mlil, !explicit_returns);
 
     let (mut info, stack_map) = analyze_function_signature(
         &mlil,
@@ -2990,6 +2997,9 @@ pub(crate) fn decompile_with_calls(
         });
         Some((hlil::register_display_name(reg), narrow))
     });
+    if let Some(plan) = branch_calls {
+        plan.materialize(&mut mlil, &mut info);
+    }
     let structured = structure_with_origins(&mlil, memory, arch, true);
     let has_unresolved_indirect_jump = structured.has_unresolved_indirect_jump;
     let mut hlil_stmts = structured.stmts;
