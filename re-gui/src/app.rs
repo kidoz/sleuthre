@@ -510,6 +510,7 @@ pub(crate) enum CommandAction {
     TogglePin,
     CloseTabs(CloseTabs),
     ArrangeTab(PaneAction),
+    LayoutStep(crate::workspace::layouts::LayoutStep),
     ToggleOutput,
     Findings,
 }
@@ -1103,6 +1104,7 @@ impl SleuthreApp {
         self.leave_focus();
         self.workspace.switcher = Default::default();
         self.workspace.closed_views.clear();
+        self.workspace.layouts.clear_history();
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
@@ -4867,6 +4869,212 @@ mod tests {
         assert!(app.workspace.focus_origin.is_none());
         assert_eq!(app.active_tab, Tab::EditHistory);
         assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
+    }
+
+    fn history_command(app: &mut SleuthreApp, ctx: &egui::Context, query: &str) {
+        draw(app, ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(app, ctx, 800.0, vec![egui::Event::Text(query.into())]);
+        assert!(
+            matches!(
+                app.command_bar_results.first().map(|r| &r.kind),
+                Some(CommandBarResultKind::Action(CommandAction::LayoutStep(_)))
+            ),
+            "{query}"
+        );
+        draw(app, ctx, 800.0, vec![press(egui::Key::Enter)]);
+    }
+
+    #[test]
+    fn layout_history_menu_and_palette_keep_edits_and_navigation_intact() {
+        use crate::workspace::layouts::LayoutStep::*;
+        let ctx = egui::Context::default();
+        let mut app = structures_fixture();
+        app.focus_or_open_tab(Tab::Strings);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.layout_step_description(Undo).is_none());
+        pane_command(&mut app, &ctx, "split right");
+        assert_eq!(app.dock_state.iter_leaves().count(), 2);
+        app.jump_to(0x14000100B);
+        let cursor = app.cursor();
+        let project = app.project.as_ref().unwrap();
+        let generation = project.edit_generation();
+        let history = project.nav_history.clone();
+        let edits = project.undo_stack.len();
+        click(&mut app, &ctx, "Layout  ·  Default  ▾");
+        click(&mut app, &ctx, "Undo Layout Change");
+        assert_eq!(app.dock_state.iter_leaves().count(), 1);
+        assert!(app.layout_step_description(Undo).is_none());
+        assert!(app.layout_step_description(Redo).is_some());
+        app.focus_or_open_tab(Tab::Disassembly);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        history_command(&mut app, &ctx, "redo layout");
+        assert_eq!(app.dock_state.iter_leaves().count(), 2);
+        assert!(app.layout_step_description(Redo).is_none());
+        history_command(&mut app, &ctx, "undo layout");
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.cursor(), cursor);
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.nav_history, history);
+        assert_eq!(project.edit_generation(), generation);
+        assert_eq!(project.undo_stack.len(), edits);
+        app.workspace.layouts.toggle_pin(Tab::Strings);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.layout_step_description(Redo).is_none());
+        history_command(&mut app, &ctx, "undo layout");
+        assert!(!app.workspace.layouts.is_pinned(Tab::Strings));
+    }
+
+    #[test]
+    fn layout_history_divider_drag_is_one_step() {
+        use crate::workspace::layouts::LayoutStep::*;
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let root = egui_dock::NodeIndex::root();
+        app.dock_state
+            .main_surface_mut()
+            .split_right(root, 0.5, vec![Tab::Strings]);
+        let width = |app: &SleuthreApp| {
+            app.dock_state.main_surface()[root.left()]
+                .rect()
+                .unwrap()
+                .width()
+        };
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let initial = width(&app);
+        let start = app.dock_state.main_surface()[root].rect().unwrap().center();
+        drag_pointer(&mut app, &ctx, start, start + egui::vec2(80.0, 0.0));
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        let resized = width(&app);
+        assert!(resized > initial + 50.0);
+        app.step_layout(&ctx, Undo);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        assert_eq!(width(&app), initial);
+        assert!(app.layout_step_description(Undo).is_none());
+        app.step_layout(&ctx, Redo);
+        draw(&mut app, &ctx, 1280.0, vec![]);
+        assert_eq!(width(&app), resized);
+    }
+
+    #[test]
+    fn layout_history_batch_close_restores_selection_pins_and_reopen_order() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        app.workspace.layouts.toggle_pin(Tab::HexView);
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Close Other Tabs");
+        let closed = |app: &SleuthreApp| {
+            app.workspace
+                .closed_views
+                .iter()
+                .map(|view| view.tab)
+                .collect::<Vec<_>>()
+        };
+        let original = closed(&app);
+        assert_eq!(original.len(), 2);
+        history_command(&mut app, &ctx, "undo layout");
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 4);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert!(app.workspace.layouts.is_pinned(Tab::HexView));
+        assert!(closed(&app).is_empty());
+        history_command(&mut app, &ctx, "redo layout");
+        assert_eq!(closed(&app), original);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
+    }
+
+    #[test]
+    fn layout_history_last_tab_and_recently_closed_round_trip() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        close_view(&mut app, &ctx, Tab::Disassembly);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        history_command(&mut app, &ctx, "undo layout");
+        assert!(app.dock_state.find_tab(&Tab::Disassembly).is_some());
+        assert!(app.workspace.closed_views.is_empty());
+        history_command(&mut app, &ctx, "redo layout");
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 0);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::Disassembly);
+    }
+
+    #[test]
+    fn layout_history_swap_restores_the_floating_group() {
+        use crate::workspace::layouts::LayoutStep::*;
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let window = app.dock_state.add_window(vec![Tab::Imports, Tab::HexView]);
+        app.dock_state
+            .get_window_state_mut(window)
+            .unwrap()
+            .set_position(egui::pos2(230.0, 170.0))
+            .set_size(egui::vec2(440.0, 300.0));
+        app.focus_or_open_tab(Tab::Disassembly);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        pane_command(&mut app, &ctx, "swap imports");
+        history_command(&mut app, &ctx, "undo layout");
+        for _ in 0..3 {
+            draw(&mut app, &ctx, 800.0, vec![]);
+        }
+        assert!(
+            app.dock_state
+                .find_tab(&Tab::Disassembly)
+                .unwrap()
+                .surface
+                .is_main()
+        );
+        assert_eq!(
+            app.dock_state.find_tab(&Tab::Imports).unwrap().surface,
+            window
+        );
+        assert!(app.layout_step_description(Redo).is_some());
+        history_command(&mut app, &ctx, "redo layout");
+        assert_eq!(
+            app.dock_state.find_tab(&Tab::Disassembly).unwrap().surface,
+            window
+        );
+        assert!(app.layout_step_description(Redo).is_none());
+    }
+
+    #[test]
+    fn layout_history_excludes_focus_and_screen_resize_and_resets_at_boundaries() {
+        use crate::workspace::layouts::LayoutStep::*;
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let root = egui_dock::NodeIndex::root();
+        app.dock_state
+            .main_surface_mut()
+            .split_right(root, 0.7, vec![Tab::Strings]);
+        draw(&mut app, &ctx, 1320.0, vec![]);
+        app.focus_or_open_tab(Tab::Strings);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.layout_step_description(Undo).is_none());
+        pane_command(&mut app, &ctx, "equalize");
+        assert!(app.layout_step_description(Undo).is_some());
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.layout_step_description(Undo).is_none());
+        focus_key(&mut app, &ctx, 800.0);
+        history_command(&mut app, &ctx, "undo layout");
+        assert!(matches!(&app.dock_state.main_surface()[root],
+            egui_dock::Node::Horizontal(split) if split.fraction > 0.55));
+        assert!(app.layout_step_description(Redo).is_some());
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num1)]);
+        assert!(app.layout_step_description(Redo).is_none());
+        assert!(app.layout_step_description(Undo).is_none());
+        app.workspace.inspector = true;
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.layout_step_description(Undo).is_some());
+        app.set_project(fixture().project.take().unwrap());
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.layout_step_description(Undo).is_none());
+        assert!(
+            serde_json::to_value(&app.workspace.layouts)
+                .unwrap()
+                .get("history")
+                .is_none()
+        );
     }
 
     #[test]

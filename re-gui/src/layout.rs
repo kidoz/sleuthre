@@ -15,7 +15,7 @@ use crate::dialogs::locations::List;
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
 use crate::views::functions::{Category, FunctionOptions, Sort};
 use crate::views::preview;
-use crate::workspace::layouts::{PRESETS, SHORTCUTS};
+use crate::workspace::layouts::{LayoutStep, PRESETS, SHORTCUTS};
 
 const COMPARE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::F5);
@@ -1219,6 +1219,7 @@ impl SleuthreApp {
             }
             CommandAction::CloseTabs(action) => self.close_tabs(ctx, self.active_tab, action),
             CommandAction::ArrangeTab(action) => self.arrange_tab(ctx, self.active_tab, action),
+            CommandAction::LayoutStep(step) => self.step_layout(ctx, step),
             CommandAction::ToggleOutput => {
                 self.output_panel_visible =
                     self.workspace.focus_origin.is_some() || !self.output_panel_visible;
@@ -1284,6 +1285,19 @@ impl SleuthreApp {
                     address: 0,
                     kind: CommandBarResultKind::Action(action),
                 });
+            }
+        }
+        if query.starts_with('>') {
+            for step in LayoutStep::ALL {
+                if let Some(description) = self.layout_step_description(step)
+                    && fuzzy_match(step.label(), action_query)
+                {
+                    self.command_bar_results.push(CommandBarResult {
+                        label: format!("{} · {description}", step.label()),
+                        address: 0,
+                        kind: CommandBarResultKind::Action(CommandAction::LayoutStep(step)),
+                    });
+                }
             }
         }
         // Keep multi-tab operations out of ordinary address and symbol searches.

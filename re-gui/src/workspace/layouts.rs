@@ -1,5 +1,8 @@
 //! Persist pane arrangements and rebuild egui_dock's internal
 //! indices and rectangles after validating the workspace file.
+mod history;
+pub(crate) use history::LayoutStep;
+
 use std::collections::{BTreeMap, HashSet};
 
 use eframe::egui;
@@ -219,7 +222,9 @@ impl Arrangement {
         for window in &self.windows {
             let surface = dock.add_window(vec![window.pane.first()]);
             window.pane.install(&mut dock[surface], NodeIndex::root());
-            position_window(&mut dock, surface, window.bounds, screen);
+            if let Some(state) = dock.get_window_state_mut(surface) {
+                position_window(state, window.bounds, screen);
+            }
         }
         if let Some(path) = dock.find_tab(&self.focused) {
             dock.set_focused_node_and_surface(path.node_path());
@@ -239,20 +244,13 @@ pub(crate) fn new_dock(tab: Tab) -> DockState<Tab> {
     dock
 }
 
-fn position_window(
-    dock: &mut DockState<Tab>,
-    surface: egui_dock::SurfaceIndex,
-    [x, y, w, h]: [f32; 4],
-    screen: egui::Rect,
-) {
-    if let Some(state) = dock.get_window_state_mut(surface) {
-        let size = egui::vec2(w, h).min(screen.size());
-        let pos = egui::pos2(x, y).max(screen.min).min(screen.max - size);
-        state.set_position(pos).set_size(size);
-    }
+fn position_window(state: &mut egui_dock::WindowState, [x, y, w, h]: [f32; 4], screen: egui::Rect) {
+    let size = egui::vec2(w, h).min(screen.size());
+    let pos = egui::pos2(x, y).max(screen.min).min(screen.max - size);
+    state.set_position(pos).set_size(size);
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ViewPlacement {
     group: Vec<Tab>,
     split: Option<(Vec<Tab>, Split, f32)>,
@@ -287,7 +285,9 @@ impl ViewPlacement {
             dock.split(path.node_path(), side, fraction, Node::leaf(tab));
         } else if let Some(bounds) = self.window {
             let surface = dock.add_window(vec![tab]);
-            position_window(dock, surface, bounds, screen);
+            if let Some(state) = dock.get_window_state_mut(surface) {
+                position_window(state, bounds, screen);
+            }
         } else {
             dock.push_to_focused_leaf(tab);
         }
@@ -315,6 +315,8 @@ pub(crate) struct Layouts {
     pub revision: u64,
     #[serde(skip)]
     pub pending_restore: bool,
+    #[serde(skip)]
+    history: history::History,
 }
 
 impl Default for Layouts {
@@ -327,11 +329,16 @@ impl Default for Layouts {
             sizes: [350.0, 245.0, 150.0],
             revision: 0,
             pending_restore: false,
+            history: Default::default(),
         }
     }
 }
 
 impl Layouts {
+    pub(crate) fn clear_history(&mut self) {
+        self.history = Default::default();
+    }
+
     pub fn load(value: &mut serde_json::Value) -> Self {
         let mut layouts = Self::default();
         if let Some(entries) = value
@@ -430,6 +437,11 @@ impl Layouts {
 
 impl SleuthreApp {
     fn capture_layout(&self, ctx: &egui::Context) -> Option<Arrangement> {
+        self.capture_dock(ctx)
+            .filter(|layout| layout.main.is_some() || !layout.windows.is_empty())
+    }
+
+    fn capture_dock(&self, ctx: &egui::Context) -> Option<Arrangement> {
         let tree = self.dock_state.main_surface();
         let main = if tree.is_empty() {
             None
@@ -462,7 +474,8 @@ impl SleuthreApp {
             })
             .map(|_| self.active_tab)
             .or_else(|| main.as_ref().map(Pane::first))
-            .or_else(|| windows.first().map(|w| w.pane.first()))?;
+            .or_else(|| windows.first().map(|w| w.pane.first()))
+            .unwrap_or(self.active_tab);
         Some(Arrangement {
             main,
             windows,
@@ -482,8 +495,15 @@ impl SleuthreApp {
         {
             return;
         }
-        if let Some(layout) = self.capture_layout(ctx) {
+        if let Some(layout) = self.capture_dock(ctx) {
             let layouts = &mut self.workspace.layouts;
+            layouts
+                .history
+                .observe(&layout, &self.dock_state, &self.workspace.closed_views, ctx);
+            // An empty dock can be undone, but is never a startup layout.
+            if layout.main.is_none() && layout.windows.is_empty() {
+                return;
+            }
             if layouts.saved.get(&layouts.active) != Some(&layout) {
                 layouts.saved.insert(layouts.active.clone(), layout);
                 self.update_workspace_preferences(ctx, true);
@@ -496,18 +516,24 @@ impl SleuthreApp {
         let layout = layouts
             .saved
             .entry(name.into())
-            .or_insert_with(|| Arrangement::preset(name, screen.width() >= 1110.0));
+            .or_insert_with(|| Arrangement::preset(name, screen.width() >= 1110.0))
+            .clone();
+        layouts.active = name.into();
+        layouts.pending_restore = false;
+        self.workspace.switcher = Default::default();
+        self.workspace.closed_views.clear();
+        self.install_arrangement(&layout, screen);
+    }
+
+    fn install_arrangement(&mut self, layout: &Arrangement, screen: egui::Rect) {
+        let layouts = &mut self.workspace.layouts;
         self.dock_state = layout.rebuild(screen);
         self.active_tab = layout.focused;
         layouts.pinned.clone_from(&layout.pinned);
-        self.workspace.switcher = Default::default();
-        self.workspace.closed_views.clear();
         self.workspace.inspector = layout.inspector;
         self.output_panel_visible = layout.output;
         layouts.sizes = layout.sizes;
         layouts.revision += 1;
-        layouts.active = name.into();
-        layouts.pending_restore = false;
         self.reveal_disassembly = true;
         self.revealed_graph = None;
         self.revealed_pseudocode = None;
@@ -536,6 +562,7 @@ impl SleuthreApp {
             let layouts = &mut self.workspace.layouts;
             layouts.saved.insert(layouts.active.clone(), current);
         }
+        self.workspace.layouts.clear_history();
         self.apply_layout(name, ctx.content_rect());
         self.store_workspace();
     }
@@ -552,6 +579,7 @@ impl SleuthreApp {
         } else {
             "Layout".to_owned()
         };
+        let mut step = None;
         let mut switch = None;
         let mut action = None;
         ui.separator();
@@ -559,6 +587,23 @@ impl SleuthreApp {
             ui.menu_button(egui::RichText::new(title).color(self.syntax.link), |ui| {
                 ui.set_min_width(235.0);
                 ui.set_max_width(320.0);
+                for direction in LayoutStep::ALL {
+                    let description = self.layout_step_description(direction);
+                    let button = egui::Button::new(direction.label())
+                        .shortcut_text(description.unwrap_or_default());
+                    if ui
+                        .add_enabled(description.is_some(), button)
+                        .on_disabled_hover_text(match direction {
+                            LayoutStep::Undo => "Change this layout to undo a step.",
+                            LayoutStep::Redo => "Undo a layout change to redo it.",
+                        })
+                        .clicked()
+                    {
+                        step = Some(direction);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 ui.weak("Workspace layouts");
                 for (i, name) in layouts.names().enumerate() {
                     if i == PRESETS.len() {
@@ -599,6 +644,9 @@ impl SleuthreApp {
                 }
             });
         });
+        if let Some(step) = step {
+            self.step_layout(ui.ctx(), step);
+        }
         if let Some(name) = switch {
             self.switch_layout(&name, ui.ctx());
         }
@@ -688,11 +736,16 @@ impl SleuthreApp {
                 let layouts = &mut self.workspace.layouts;
                 if rename {
                     layouts.saved.remove(&active);
+                } else {
+                    layouts.clear_history();
                 }
                 layouts.active = name.trim().into();
                 layouts.saved.insert(layouts.active.clone(), current);
             }
             Dialog::Reset | Dialog::Delete => {
+                if matches!(action, Dialog::Delete) {
+                    self.workspace.layouts.clear_history();
+                }
                 self.workspace.layouts.saved.remove(&active);
                 self.apply_layout(
                     if matches!(action, Dialog::Reset) {

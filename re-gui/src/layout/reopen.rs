@@ -31,6 +31,7 @@ pub(super) fn shortcut_pressed(ctx: &egui::Context) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct ClosedView {
     pub(crate) tab: Tab,
     placement: crate::workspace::layouts::ViewPlacement,
