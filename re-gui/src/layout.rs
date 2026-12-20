@@ -1,4 +1,5 @@
 mod focus;
+pub(crate) mod switcher;
 
 use eframe::egui;
 use egui_dock::TabViewer;
@@ -114,6 +115,9 @@ impl TabViewer for SleuthreTabViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        if self.app.workspace.switcher.raise == Some(*tab) {
+            ui.ctx().move_to_top(ui.layer_id());
+        }
         match tab {
             Tab::Disassembly => self.app.show_disassembly(ui, self.pseudo_visible),
             Tab::Graph => self.app.show_graph(ui),
@@ -230,7 +234,7 @@ impl eframe::App for SleuthreApp {
         }
 
         // Keyboard shortcuts (only when no modal is active)
-        if !self.any_modal_active() {
+        if !self.view_switcher_input(&ctx) && !self.any_modal_active() {
             if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
                 self.open_binary(&ctx);
             } else if self.project.is_some()
@@ -455,6 +459,10 @@ impl eframe::App for SleuthreApp {
         self.show_shortcuts(&ctx);
         if self.workspace.pending.is_none() {
             self.show_modals(&ctx);
+        }
+        self.show_view_switcher(&ctx);
+        if self.project.is_some() {
+            self.workspace.switcher.visit(self.active_tab);
         }
         self.show_toasts(&ctx);
         self.show_loading_overlay(&ctx);
@@ -1125,6 +1133,7 @@ impl SleuthreApp {
                 self.compare_requested = Some(CodeComparison::WithGraph)
             }
             CommandAction::ToggleFocus => self.toggle_focus(ctx),
+            CommandAction::SwitchView => self.open_view_switcher(false),
             CommandAction::ToggleOutput => {
                 self.output_panel_visible =
                     self.workspace.focus_origin.is_some() || !self.output_panel_visible;
@@ -1165,12 +1174,14 @@ impl SleuthreApp {
             ("Decompile Current Function", CommandAction::Decompile, true),
             (COMPARE_LABEL, CommandAction::CompareCode, true),
             (GRAPH_COMPARE_LABEL, CommandAction::CompareWithGraph, true),
+            ("Switch View", CommandAction::SwitchView, true),
             ("Toggle Focus Mode", CommandAction::ToggleFocus, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
             ("Show Analysis Findings", CommandAction::Findings, true),
         ] {
             if (requires_project && self.project.is_none())
                 || (action == CommandAction::ToggleFocus && !self.can_focus_view())
+                || (action == CommandAction::SwitchView && !self.can_switch_views())
                 || (matches!(
                     action,
                     CommandAction::CompareCode | CommandAction::CompareWithGraph
@@ -1636,6 +1647,20 @@ impl SleuthreApp {
                 }
             });
             ui.menu_button("Windows", |ui| {
+                if ui
+                    .add_enabled(
+                        self.can_switch_views(),
+                        egui::Button::new("Switch View…")
+                            .shortcut_text(ctx.format_shortcut(&switcher::SHORTCUT)),
+                    )
+                    .on_disabled_hover_text(
+                        "Open a project and at least two views to switch between them.",
+                    )
+                    .clicked()
+                {
+                    self.open_view_switcher(false);
+                    ui.close();
+                }
                 for (group, tabs) in [
                     (
                         "Code",
@@ -2987,6 +3012,7 @@ impl SleuthreApp {
             .show_inside(ui, &mut viewer);
 
         let request = viewer.focus_request;
+        self.workspace.switcher.raise = None;
         if !focused {
             // Several leaves may be visible. Shortcuts belong to the focused one.
             if let Some((_, tab)) = dock_state.find_active_focused() {

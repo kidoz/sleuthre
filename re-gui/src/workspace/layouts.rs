@@ -365,6 +365,7 @@ impl SleuthreApp {
             .or_insert_with(|| Arrangement::preset(name, screen.width() >= 1110.0));
         self.dock_state = layout.rebuild(screen);
         self.active_tab = layout.focused;
+        self.workspace.switcher = Default::default();
         self.workspace.inspector = layout.inspector;
         self.output_panel_visible = layout.output;
         layouts.sizes = layout.sizes;

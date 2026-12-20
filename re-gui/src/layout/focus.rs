@@ -25,6 +25,7 @@ impl SleuthreApp {
         }
         // A tab click may have changed the active leaf on this very frame.
         self.track_layout(ctx);
+        self.workspace.switcher.retain_open(&self.dock_state);
         self.workspace.focus_origin = Some(self.active_tab);
         self.active_tab = tab;
         ctx.request_repaint();
@@ -33,6 +34,7 @@ impl SleuthreApp {
     pub(crate) fn leave_focus(&mut self) {
         if let Some(origin) = self.workspace.focus_origin.take() {
             self.active_tab = origin;
+            self.workspace.switcher.retain_open(&self.dock_state);
         }
     }
 

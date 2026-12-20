@@ -489,6 +489,7 @@ pub(crate) enum CommandAction {
     CompareCode,
     CompareWithGraph,
     ToggleFocus,
+    SwitchView,
     ToggleOutput,
     Findings,
 }
@@ -1080,6 +1081,7 @@ impl SleuthreApp {
 
     fn set_project(&mut self, mut project: Project) {
         self.leave_focus();
+        self.workspace.switcher = Default::default();
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
@@ -1429,6 +1431,7 @@ impl SleuthreApp {
 
     pub(crate) fn any_modal_active(&self) -> bool {
         self.workspace.pending.is_some()
+            || self.workspace.switcher.active()
             || self.workspace.layouts.dialog.is_some()
             || self.is_loading()
             || self.structures.editing(self.active_tab)
@@ -3645,6 +3648,233 @@ mod tests {
             *modifiers = egui::Modifiers::COMMAND;
         }
         event
+    }
+
+    fn switch_key(key: egui::Key, reverse: bool) -> egui::Event {
+        let mut event = press(key);
+        if let egui::Event::Key { modifiers, .. } = &mut event {
+            modifiers.ctrl = true;
+            modifiers.shift = reverse;
+        }
+        event
+    }
+
+    fn switcher_fixture(ctx: &egui::Context) -> SleuthreApp {
+        let mut app = fixture();
+        for tab in [
+            Tab::Disassembly,
+            Tab::Strings,
+            Tab::HexView,
+            Tab::EditHistory,
+        ] {
+            app.focus_or_open_tab(tab);
+            draw(&mut app, ctx, 800.0, vec![]);
+        }
+        app
+    }
+
+    #[test]
+    fn view_switcher_quick_taps_toggle_recent_views_and_skip_closed_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let cursor = app.cursor();
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        let order: Vec<_> = app.dock_state.iter_all_tabs().map(|(_, t)| *t).collect();
+        for expected in [Tab::HexView, Tab::EditHistory] {
+            draw(
+                &mut app,
+                &ctx,
+                800.0,
+                vec![switch_key(egui::Key::Tab, false)],
+            );
+            assert_eq!(app.active_tab, expected);
+            assert!(!app.workspace.switcher.active());
+        }
+        assert_eq!(
+            app.dock_state
+                .iter_all_tabs()
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>(),
+            order
+        );
+        let closed = app.dock_state.find_tab(&Tab::HexView).unwrap();
+        app.dock_state.remove_tab(closed);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![switch_key(egui::Key::Tab, false)],
+        );
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert!(app.dock_state.find_tab(&Tab::HexView).is_none());
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    }
+
+    #[test]
+    fn view_switcher_ctrl_release_commits_once_and_escape_preserves_recency() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let before = serde_json::to_value(&app.workspace.layouts).unwrap();
+        let hold = |app: &mut SleuthreApp, key: Key, reverse| {
+            draw(
+                app,
+                &ctx,
+                800.0,
+                vec![
+                    egui::Event::ModifiersChanged(Modifiers::CTRL),
+                    switch_key(key, reverse),
+                ],
+            )
+        };
+        hold(&mut app, Key::Tab, false);
+        let overlay = hold(&mut app, Key::Tab, false);
+        assert!(graph_text(&overlay, "Release Ctrl to switch").is_some());
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert_eq!(
+            serde_json::to_value(&app.workspace.layouts).unwrap(),
+            before
+        );
+        hold(&mut app, Key::ArrowDown, false);
+        hold(&mut app, Key::Escape, false);
+        assert!(!app.workspace.switcher.active());
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        hold(&mut app, Key::Tab, false);
+        hold(&mut app, Key::Tab, false);
+        hold(&mut app, Key::Tab, true);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::ModifiersChanged(Modifiers::NONE)],
+        );
+        assert_eq!(app.active_tab, Tab::HexView);
+        hold(&mut app, Key::Tab, true);
+        hold(&mut app, Key::Enter, false);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert!(!app.workspace.switcher.active());
+        assert_eq!(app.cursor(), 0x140001000);
+    }
+
+    #[test]
+    fn view_switcher_menu_clicks_and_palette_reach_detached_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        app.dock_state.add_window(vec![Tab::Structures]);
+        click(&mut app, &ctx, "Windows");
+        click(&mut app, &ctx, "Switch View…");
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Floating").is_some());
+        click(&mut app, &ctx, "Floating");
+        assert_eq!(app.active_tab, Tab::Structures);
+        assert!(
+            !app.dock_state
+                .find_tab(&Tab::Structures)
+                .unwrap()
+                .surface
+                .is_main()
+        );
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        assert!(app.command_bar_active, "palette did not open");
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("switch view".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.workspace.switcher.active());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::ArrowDown)]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::HexView);
+    }
+
+    #[test]
+    fn view_switcher_raises_the_selected_window_and_cancels_when_deactivated() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        for tab in [Tab::Strings, Tab::Structures] {
+            let surface = app.dock_state.add_window(vec![tab]);
+            app.dock_state
+                .get_window_state_mut(surface)
+                .unwrap()
+                .set_position(egui::pos2(350.0, 100.0))
+                .set_size(egui::vec2(375.0, 320.0));
+            app.focus_or_open_tab(tab);
+            draw(&mut app, &ctx, 1000.0, vec![]);
+            draw(&mut app, &ctx, 1000.0, vec![]);
+        }
+        let front = ctx.top_layer_id().unwrap();
+        let hold = vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+            switch_key(egui::Key::Tab, false),
+        ];
+        draw(&mut app, &ctx, 1000.0, hold);
+        draw(
+            &mut app,
+            &ctx,
+            1000.0,
+            vec![egui::Event::WindowFocused(false)],
+        );
+        assert!(!app.workspace.switcher.active());
+        assert_eq!(app.active_tab, Tab::Structures);
+        assert_eq!(ctx.top_layer_id(), Some(front));
+        draw(
+            &mut app,
+            &ctx,
+            1000.0,
+            vec![
+                egui::Event::WindowFocused(true),
+                switch_key(egui::Key::Tab, false),
+            ],
+        );
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert_ne!(ctx.top_layer_id().unwrap(), front);
+    }
+
+    #[test]
+    fn view_switcher_honors_text_fields_modals_focus_mode_and_project_replacement() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let cycle = |app: &mut SleuthreApp| {
+            draw(app, &ctx, 800.0, vec![switch_key(egui::Key::Tab, false)]);
+        };
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        app.focus_or_open_tab(Tab::EditHistory);
+        click(&mut app, &ctx, "Find edit, name, address or value…");
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        app.open_comment(app.cursor());
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        focus_key(&mut app, &ctx, 800.0);
+        assert_eq!(app.workspace.focus_origin, Some(Tab::EditHistory));
+        app.focus_or_open_tab(Tab::Strings);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::Strings);
+        focus_key(&mut app, &ctx, 800.0);
+        cycle(&mut app);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert!(app.dock_state.find_tab(&Tab::Strings).is_none());
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                switch_key(egui::Key::Tab, false),
+            ],
+        );
+        assert!(app.workspace.switcher.active());
+        app.set_project(Project::new("other".into(), "other.bin".into()));
+        assert!(!app.workspace.switcher.active());
     }
 
     fn focus_key(app: &mut SleuthreApp, ctx: &egui::Context, width: f32) -> egui::FullOutput {
