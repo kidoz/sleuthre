@@ -18,6 +18,7 @@ state with instructions.
 | **Strings** | Sortable string results, text and encoding filters, previews and incoming references |
 | **Imports** | Imported symbols, libraries and incoming references |
 | **Exports** | Exported symbols, mapped sections and incoming references |
+| **Edit History** | [Search this session’s edits, compare values and undo or redo a range](#edit-history) |
 | **Structures** | [Browse type layouts, preview fields and edit definitions](#structures-and-data-types) |
 | **Call Graph** | Callers and callees around the current function |
 | **Cross References** | Incoming and outgoing references for a function or exact address, with source instructions |
@@ -43,6 +44,53 @@ Analysis and Entropy.
 **View → Inspector** shows the selected address, function, references, comment and bookmark.
 It starts hidden and automatically yields space on narrow windows. **View → Compact rows**
 reduces the function row height. Sleuthre remembers both choices and your theme.
+
+### Workspace layouts
+
+With a project open, use **Layout** beside **Help** to switch arrangements.
+The menu shows the active layout. You can also enter `>layout` followed by a
+name in the command bar. Switching keeps the selected address and edit history.
+
+![The Layout menu above Disassembly and Pseudocode in the Analysis layout](../screenshots/workspace-layouts.png)
+
+| Layout | Shortcut | Starting arrangement |
+|---|---|---|
+| **Analysis** | `Ctrl+1` / `Cmd+1` | Disassembly and Pseudocode, with Graph and Cross References as alternate tabs |
+| **Debugging** | `Ctrl+2` / `Cmd+2` | Disassembly and Hex View tabs above Debugger. Switching does not start a connection. |
+| **Data inspection** | `Ctrl+3` / `Cmd+3` | Hex View and Data Inspector, with Strings and Structures as alternate tabs |
+| **Default** | Layout menu | A single Disassembly pane |
+
+Analysis and Data inspection start with stacked panes on narrow windows.
+Drag a tab to a pane edge to split the view, or drag a divider to resize it.
+Each layout remembers its tab order, active tabs, split proportions, floating
+windows, panel sizes and Inspector and Output visibility. Sleuthre restores
+the last layout when you open a project after restarting.
+
+- **Save layout as…** creates a separate copy and switches to it. You can keep
+  up to eight named copies across projects on this computer.
+- **Rename layout…** and **Delete layout…** apply to the active named copy.
+  Confirming deletion switches to Default.
+- **Reset layout…** restores the starting arrangement of the active built-in
+  layout for the current window size. Save a copy first to keep your changes.
+
+### Focus Mode
+
+Press **F11** to maximize the active view. You can also double-click a tab,
+right-click it and choose **Focus this view**, or use **View → Focus Mode**.
+
+![Disassembly in Focus Mode with the view picker, command bar and Restore layout button](../screenshots/focus-mode.png)
+
+- Choose another open tab from the view picker. **More views…** opens the
+  command bar with `@` ready for a view name. You can also follow links, use
+  **Space** to switch between Disassembly and Graph, or use **G** to jump.
+- Press **F11** again or click **Restore layout** to return to the original
+  panes and active tab. The selected address, navigation history and project
+  edits carry over. Views opened only in Focus Mode stay out of the saved layout.
+- Comparing code views or choosing a workspace layout exits Focus Mode.
+  Saving a project while focused preserves the regular arrangement for next time.
+
+If a text field has focus, click outside it before pressing **F11**. **Escape**
+keeps its usual behavior in the current search, menu or editor.
 
 ### Finding and bookmarking functions
 
@@ -91,6 +139,27 @@ jump from there starts a new path.
   bookmark. **Bookmark current** saves the workspace cursor when it differs from
   the preview. The editor returns you to the filtered list. Undo restores changes
   to bookmarks and their notes.
+
+### Edit history
+
+Open **Edit → Edit History** or **Windows → Analysis → Edit History**. You can
+also press `Ctrl+Shift+U` / `Cmd+Shift+U` or enter `@Edit History` in the
+command bar.
+
+![Sample edit history with an overlay change selected and two undone edits](../screenshots/edit-history.png)
+
+- Search for an edit, name, hexadecimal address or value. Choose **All**,
+  **Applied** or **Undone** to narrow the list. **Current** marks the most
+  recent applied edit.
+- Click a row or use ↑ and ↓ to compare **Before** and **After** without
+  changing the project or moving the address cursor. Long values use previews.
+- **Undo last** and **Redo next** always move one step, even with a filter.
+  To include several edits, select the last edit you want to undo or redo and
+  check the count. Confirming includes every intervening edit, even those
+  hidden by the filter. **Escape** cancels the confirmation.
+- Making a new edit after undo clears the redo list. Saving preserves the
+  project changes. Reopening starts a fresh history. Type and overlay edits
+  stay local to the project during live collaboration.
 
 ### Annotations
 
@@ -249,7 +318,8 @@ The screenshot uses sample definitions and an illustrative overlay.
 - **+ New Struct** and **+ New Enum** create definitions. **+ Add Field** starts
   at the declared struct size or offset zero for a union. Edits can increase
   the declared size. Moving or removing a field preserves trailing padding.
-  Type edits do not use the project undo stack. Removal requires confirmation.
+  Removal requires confirmation. You can [undo or redo](#edit-history) changes
+  to definitions, class details, fields and enum variants.
 
 ### Data Inspector
 
@@ -281,8 +351,8 @@ order as Hex View, initially the project's byte order.
    checked in definition order.
 
 **Edit overlay** changes the address, label, type or count. **Remove…** asks
-for confirmation. Overlay edits are saved with the project and do not use
-the Undo stack. The inspector expands up to 16 levels and shows up to 16
+for confirmation. Overlay edits are saved with the project and support
+[undo and redo](#edit-history). The inspector expands up to 16 levels and shows up to 16
 bytes in the selected field preview.
 
 ### Hex View
@@ -402,6 +472,9 @@ See [Project format](project-format.md#saving) for file locations and revision c
 
 | Item | Shortcut | Action |
 |---|---|---|
+| **Undo** | `Ctrl+Z` / `Cmd+Z` | Undo the last project edit |
+| **Redo** | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Reapply the next undone edit |
+| **Edit History** | `Ctrl+Shift+U` / `Cmd+Shift+U` | [Preview edits and undo or redo a range](#edit-history) |
 | **Rename** | `N` | Rename the function containing the selected instruction |
 | **Comment** | `;` | Add or edit a comment at the selected address |
 | **Browse Annotations…** | `Ctrl+Shift+A` / `Cmd+Shift+A` | [Find and edit comments, tags and bookmarks](#annotations) |
@@ -423,6 +496,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 
 ### View
 
+- **Focus Mode (F11)** — [maximize the active view](#focus-mode) and restore the previous layout.
 - **Pseudocode (F5)** — decompile the selected function.
 - **Compare disassembly and pseudocode (Shift+F5)** — open both views with a shared selection.
 - **Compare with graph** — show Disassembly, Graph and Pseudocode together.
@@ -465,6 +539,7 @@ while a text field has focus.
 | `Ctrl+O` / `Cmd+O` | Open binary |
 | `Ctrl+S` / `Cmd+S` | Save project |
 | `Ctrl+Shift+S` / `Cmd+Shift+S` | Save project as |
+| `F11` | Toggle [Focus Mode](#focus-mode) |
 | `F5` | Decompile the selected function |
 | `Shift+F5` | Compare disassembly and pseudocode |
 | `Space` | Switch between Disassembly and Graph at the selected instruction |
@@ -480,6 +555,10 @@ while a text field has focus.
 | `Ctrl+Shift+A` / `Cmd+Shift+A` | Browse annotations |
 | `Ctrl+Shift+D` / `Cmd+Shift+D` | Browse bookmarks |
 | `Ctrl+Shift+H` / `Cmd+Shift+H` | Navigation history |
+| `Ctrl+1` / `Cmd+1` | Analysis layout |
+| `Ctrl+2` / `Cmd+2` | Debugging layout |
+| `Ctrl+3` / `Cmd+3` | Data inspection layout |
+| `Ctrl+Shift+U` / `Cmd+Shift+U` | Edit history |
 | `Ctrl+Z` / `Cmd+Z` | Undo |
 | `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo |
 | `Alt+Left` | Navigate back |
