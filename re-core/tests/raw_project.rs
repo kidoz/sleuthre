@@ -92,6 +92,7 @@ fn project_written_by_v0_7_1_opens_and_resaves() {
         assert_eq!(project.arch, Architecture::Mips);
         assert!(project.raw_mapping.is_none());
         assert!(project.triage_report.is_none());
+        assert!(project.prepare_replay().is_err());
         assert_eq!(project.memory_map.get_data(0x1000, 4), Some(&b"ABCD"[..]));
         assert_eq!(project.comments[&0x1001], "legacy annotation");
         if pass == 0 {
@@ -185,7 +186,7 @@ fn original_report_survives_a_partial_mapping_and_later_edits() {
     let mut project = result.project;
     project.triage_report = Some(report.into());
     project.save_new(&path).unwrap();
-    std::fs::remove_file(source).unwrap();
+    std::fs::remove_file(&source).unwrap();
     drop(project);
 
     let mut reopened = Project::load(&path).unwrap();
@@ -201,6 +202,13 @@ fn original_report_survives_a_partial_mapping_and_later_edits() {
     );
     assert_eq!(report.entropy, 3.0);
     assert_eq!(report.segments[0].file_offset, Some(4));
+    assert!(reopened.prepare_replay().unwrap().run(&source).is_err());
+    let original = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two-regions.raw");
+    assert_eq!(
+        reopened.prepare_replay().unwrap().run(&original).unwrap(),
+        re_core::project::ReplayOutcome::Matched
+    );
+    assert_eq!(reopened.memory_map.get_data(0x8000, 4), Some(&b"aaaa"[..]));
     drop(reopened);
     std::fs::remove_file(path).unwrap();
 }
@@ -237,5 +245,71 @@ fn invalid_saved_report_returns_a_project_error() {
             .expect("invalid report should fail to load");
         assert!(err.to_string().contains(reason), "{err}");
     }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn replay_checks_original_input_settings_and_findings_without_mutation() {
+    use re_core::analysis::pipeline::{AnalysisMode, analyze_binary_with_triage};
+    use re_core::project::ReplayOutcome;
+    use std::sync::Arc;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let pe = dir.join("triage.pe");
+    let (result, report) =
+        analyze_binary_with_triage(&pe, AnalysisMode::Deep, None, |_| {}).unwrap();
+    let mut project = result.project;
+    project.triage_report = Some(Arc::new(report));
+    project.comments.insert(0x140001000, "keep".into());
+    let path = project_path();
+    project.save_new(&path).unwrap();
+    drop(project);
+    let mut project = Project::load(&path).unwrap();
+    assert_eq!(
+        project.analysis_recipe.as_ref().unwrap().mode,
+        AnalysisMode::Deep
+    );
+    assert_eq!(
+        project.prepare_replay().unwrap().run(&pe).unwrap(),
+        ReplayOutcome::Matched
+    );
+    let cancel = re_core::analysis::pipeline::AnalysisCancellation::new();
+    cancel.cancel();
+    let cancelled = project
+        .prepare_replay()
+        .unwrap()
+        .run_with_cancellation(&pe, Some(&cancel))
+        .unwrap_err();
+    assert!(cancelled.to_string().contains("cancel"));
+    let err = project
+        .prepare_replay()
+        .unwrap()
+        .run(&dir.join("two-regions.raw"))
+        .unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    Arc::get_mut(project.triage_report.as_mut().unwrap())
+        .unwrap()
+        .findings
+        .clear();
+    assert_eq!(
+        project.prepare_replay().unwrap().run(&pe).unwrap(),
+        ReplayOutcome::Changed(vec!["findings"])
+    );
+    assert_eq!(project.comments[&0x140001000], "keep");
+    project
+        .analysis_recipe
+        .as_mut()
+        .unwrap()
+        .settings
+        .scan_strings = false;
+    assert!(project.prepare_replay().is_err());
+    project
+        .analysis_recipe
+        .as_mut()
+        .unwrap()
+        .settings
+        .scan_strings = true;
+    project.analysis_recipe.as_mut().unwrap().version = "older".into();
+    assert!(project.prepare_replay().is_err());
+    drop(project);
     std::fs::remove_file(path).unwrap();
 }

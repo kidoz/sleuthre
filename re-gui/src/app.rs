@@ -88,6 +88,7 @@ pub(crate) struct SleuthreApp {
 
     // Keep the report visible while the analysis worker owns the project.
     pub(crate) triage: Option<std::sync::Arc<TriageReport>>,
+    pub(crate) replay: crate::views::triage::ReplayState,
     pub(crate) triage_export: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
     pub(crate) pending_triage_finding: Option<usize>,
     pub(crate) hex_evidence: Option<std::ops::Range<u64>>,
@@ -621,6 +622,7 @@ impl Default for SleuthreApp {
             plugin_findings: Vec::new(),
             show_findings_window: false,
             triage: None,
+            replay: Default::default(),
             triage_export: None,
             pending_triage_finding: None,
             hex_evidence: None,
@@ -1108,6 +1110,7 @@ impl SleuthreApp {
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
+        self.replay = Default::default();
         self.triage.clone_from(&project.triage_report);
         self.plugin_jobs.clear();
         self.collab_broadcaster = None;

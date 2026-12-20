@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui;
+use re_core::analysis::pipeline::AnalysisCancellation;
 use re_core::analysis::strings::StringEncoding;
 use re_core::analysis::triage::{Evidence, ReportFormat, TriageReport};
 
@@ -22,6 +23,95 @@ pub(crate) fn save_report(
     }
     temp.persist(path)?;
     Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct ReplayState {
+    pending: Option<mpsc::Receiver<re_core::Result<re_core::project::ReplayOutcome>>>,
+    status: Option<String>,
+    cancel: AnalysisCancellation,
+}
+
+impl Drop for ReplayState {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl ReplayState {
+    fn start(
+        &mut self,
+        project: &re_core::project::Project,
+        path: std::path::PathBuf,
+        ctx: egui::Context,
+    ) {
+        let replay = match project.prepare_replay() {
+            Ok(replay) => replay,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        self.status = None;
+        self.cancel = AnalysisCancellation::new();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(replay.run_with_cancellation(&path, Some(&cancel)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, project: &re_core::project::Project) {
+        use re_core::project::ReplayOutcome;
+        let Some(recipe) = &project.analysis_recipe else {
+            ui.weak("Unverified · No analysis recipe was recorded for this report.");
+            return;
+        };
+        if let Some(rx) = &self.pending {
+            let message = match rx.try_recv() {
+                Ok(Ok(ReplayOutcome::Matched)) => {
+                    "Verified · Replay matched the saved triage report.".to_string()
+                }
+                Ok(Ok(ReplayOutcome::Changed(fields))) => {
+                    format!("Replay differs in {}.", fields.join(", "))
+                }
+                Ok(Err(error)) => format!("Unverified · {error}"),
+                Err(mpsc::TryRecvError::Disconnected) => "Replay worker stopped.".into(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking input and replaying analysis…");
+                        if ui.button("Cancel").clicked() {
+                            self.cancel.cancel();
+                        }
+                    });
+                    return;
+                }
+            };
+            self.pending = None;
+            self.status = Some(message);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let version: String = recipe.version.chars().take(40).collect();
+            ui.label(format!("{} · v{version}", recipe.mode))
+                .on_hover_text(format!("{:#?}", recipe.settings));
+            if !recipe.is_current() {
+                ui.label("Stale analysis version or preset settings. Open the original file to refresh.");
+                return;
+            }
+            let replay = ui.button("Replay snapshot…").on_hover_text(
+                "Select the original file to verify its hash and repeat analysis without changing this project.",
+            );
+            if replay.clicked() && let Some(path) = rfd::FileDialog::new().pick_file() {
+                self.start(project, path, ui.ctx().clone());
+            }
+        });
+        if let Some(status) = &self.status {
+            ui.label(status);
+        }
+    }
 }
 
 impl SleuthreApp {
@@ -55,6 +145,9 @@ impl SleuthreApp {
             report.imports.len(),
             report.entropy
         ));
+        if let Some(project) = &self.project {
+            self.replay.show(ui, project);
+        }
         let mut export = None;
         ui.horizontal(|ui| {
             for (label, format) in [
@@ -218,6 +311,16 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        app.replay
+            .start(app.project.as_ref().unwrap(), fixture, ctx.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.replay.pending.is_some() {
+            ctx.run_ui(Default::default(), |ui| app.show_triage(ui))
+                .textures_delta
+                .clear();
+            assert!(std::time::Instant::now() < deadline, "replay timed out");
+            std::thread::yield_now();
+        }
         let mut frame = eframe::Frame::_new_kittest();
         let mut draw = |events| {
             let input = egui::RawInput {
@@ -233,6 +336,8 @@ mod tests {
             output
         };
         let output = draw(vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("Replay matched"))));
         let pos = output
             .shapes
             .iter()

@@ -16,6 +16,7 @@ After `cargo build`, the binary is `target/debug/re-cli`. Run it directly or inv
 | Command | Analysis performed | Output |
 |---|---|---|
 | `triage` | Load the container (or raw mapping), scan strings and constants | Triage report as JSON or Markdown |
+| `replay <PROJECT> <BINARY>` | Verify input and replay the recorded preset in isolation | [Snapshot comparison](../how-to/triage-a-sample.md#verify-a-saved-snapshot), nonzero exit on mismatch or unavailable verification |
 | `analyze` | Full pipeline | Counts and linked libraries as text or JSON |
 | `disasm` | Load the container, disassemble from an address | Instructions as text or JSON |
 | `decompile` | Full pipeline, then decompile the function at an address | C-like pseudocode text |

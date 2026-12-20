@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Replay saved analysis snapshots in Triage or with `re-cli replay`, checking the original input and comparing reports without applying changes.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

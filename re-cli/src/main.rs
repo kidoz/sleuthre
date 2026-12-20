@@ -33,6 +33,13 @@ enum Commands {
         #[arg(long, default_value = "json")]
         format: re_core::analysis::triage::ReportFormat,
     },
+    /// Replay a saved snapshot against an explicitly supplied original file
+    Replay {
+        /// Saved .slre project with an analysis recipe
+        project: PathBuf,
+        /// Original input file
+        binary: PathBuf,
+    },
     /// Load a binary, run full analysis, and print a summary
     Analyze {
         /// Path to the binary file
@@ -217,6 +224,19 @@ fn main() -> Result<()> {
             report
                 .write(format, std::io::stdout().lock())
                 .context("Failed to write triage report")
+        }
+        Commands::Replay { project, binary } => {
+            use re_core::project::{Project, ReplayOutcome};
+            let replay = Project::load(&project)?.prepare_replay()?;
+            match replay.run(&binary)? {
+                ReplayOutcome::Matched => {
+                    println!("Verified. Replay matched the saved triage report.");
+                    Ok(())
+                }
+                ReplayOutcome::Changed(fields) => {
+                    anyhow::bail!("Replay differs in {}", fields.join(", "))
+                }
+            }
         }
         Commands::Analyze { binary, json } => cmd_analyze(&binary, json),
         Commands::Disasm {

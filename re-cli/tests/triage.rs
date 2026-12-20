@@ -161,3 +161,32 @@ fn partial_and_whole_file_mappings_hash_all_original_bytes() {
         assert_eq!(report["segments"][0]["size"], length);
     }
 }
+
+#[test]
+fn replay_verifies_a_saved_snapshot_and_rejects_another_file() {
+    use re_core::analysis::pipeline::{AnalysisMode, analyze_binary_with_triage};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures");
+    let path =
+        std::env::temp_dir().join(format!("sleuthre_cli_replay_{}.slre", std::process::id()));
+    let pe = dir.join("triage.pe");
+    let (mut analysis, report) =
+        analyze_binary_with_triage(&pe, AnalysisMode::Normal, None, |_| {}).unwrap();
+    analysis.project.triage_report = Some(report.into());
+    analysis.project.save_new(&path).unwrap();
+    drop(analysis);
+    let run = |file: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_re-cli"))
+            .arg("replay")
+            .arg(&path)
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    let ok = run(&pe);
+    let wrong = run(&dir.join("two-regions.raw"));
+    std::fs::remove_file(path).unwrap();
+    assert!(ok.status.success());
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("matched"));
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("SHA-256 mismatch"));
+}

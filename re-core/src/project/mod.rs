@@ -1,6 +1,8 @@
 mod decompile;
 mod merge;
+mod replay;
 mod review;
+pub use replay::{AnalysisRecipe, Replay, ReplayOutcome};
 mod type_edits;
 pub use merge::{MergeConflict, MergeResult, MergeReview, MergeSide, merge_jsonl_3way};
 pub use type_edits::TypeEdit;
@@ -254,6 +256,7 @@ pub struct Project {
     pub raw_mapping: Option<RawImageMapping>,
     /// Immutable evidence captured from the original file, including unmapped bytes.
     pub triage_report: Option<Arc<TriageReport>>,
+    pub analysis_recipe: Option<AnalysisRecipe>,
     /// PE load/image base (0 for non-PE); used to relate PDB/external symbol
     /// offsets to the loaded segment addresses.
     pub image_base: u64,
@@ -445,6 +448,7 @@ impl Project {
             binary_format: BinaryFormat::Raw,
             raw_mapping: None,
             triage_report: None,
+            analysis_recipe: None,
             image_base: 0,
             view_address: None,
             struct_overlays: Vec::new(),
@@ -1288,6 +1292,11 @@ impl Project {
                 &serde_json::to_string(&self.triage_report.as_deref())
                     .map_err(|e| Error::Database(format!("Cannot save triage report: {e}")))?,
             )?;
+            db.set_metadata(
+                "analysis_recipe",
+                &serde_json::to_string(&self.analysis_recipe)
+                    .map_err(|e| Error::Database(format!("Cannot save analysis recipe: {e}")))?,
+            )?;
             db.set_metadata("schema_version", &Database::SCHEMA_VERSION.to_string())?;
 
             Ok(())
@@ -1430,6 +1439,10 @@ impl Project {
                 .map_err(|e| Error::Database(format!("Invalid triage report: {e}")))?;
             project.triage_report = report.map(Arc::new);
             project.validate_triage_report()?;
+        }
+        if let Some(value) = db.get_metadata("analysis_recipe")? {
+            project.analysis_recipe = serde_json::from_str(&value)
+                .map_err(|e| Error::Database(format!("Invalid analysis recipe: {e}")))?;
         }
         if let Some(v) = db.get_metadata("image_base")?
             && let Ok(base) = v.parse::<u64>()

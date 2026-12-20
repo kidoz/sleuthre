@@ -347,6 +347,14 @@ mod tests {
 
         save_report(app.triage.as_ref().unwrap(), ReportFormat::Json, &export).unwrap();
         assert_eq!(std::fs::read(export).unwrap(), before);
+        let project = app.project.as_mut().unwrap();
+        let replay = project.prepare_replay().unwrap();
+        assert_eq!(
+            replay.run(&fixture_dialog().path).unwrap(),
+            re_core::project::ReplayOutcome::Matched
+        );
+        project.raw_mapping.as_mut().unwrap().entry_point = 0x1000;
+        assert!(project.prepare_replay().is_err());
     }
 
     #[test]

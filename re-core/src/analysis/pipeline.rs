@@ -20,7 +20,8 @@ use crate::signatures::SignatureDatabase;
 
 /// Configuration for which analysis stages to run.
 /// All stages are enabled by default.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisConfig {
     pub discover_functions: bool,
     pub recursive_descent: bool,
@@ -70,7 +71,7 @@ impl AnalysisConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnalysisMode {
     QuickTriage,
     Normal,
@@ -293,7 +294,7 @@ pub fn analyze_file_with_triage(
     on_progress: impl FnMut(AnalysisStage),
     load: impl FnOnce(&[u8]) -> Result<LoadedBinary>,
 ) -> Result<(AnalysisResult, super::triage::TriageReport)> {
-    let (analysis, bytes) = analyze_file(
+    let (mut analysis, bytes) = analyze_file(
         path,
         &AnalysisConfig::for_mode(mode),
         cancellation,
@@ -303,6 +304,7 @@ pub fn analyze_file_with_triage(
     check_cancelled(cancellation)?;
     let report = super::triage::TriageReport::from_analysis(&bytes, &analysis);
     check_cancelled(cancellation)?;
+    analysis.project.analysis_recipe = Some(crate::project::AnalysisRecipe::new(mode));
     Ok((analysis, report))
 }
 

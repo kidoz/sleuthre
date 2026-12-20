@@ -20,6 +20,24 @@ produce a fresh report.
 The export is written atomically: sleuthre writes a temporary file and replaces the destination
 only after the full report has been flushed.
 
+## Verify a saved snapshot
+
+Open **Triage**, choose **Replay snapshot…** and select the original file. The same check
+is available from the command line.
+
+```sh
+re-cli replay project.slre path/to/original
+```
+
+Replay checks the saved version and preset settings, verifies the whole-file SHA-256 before
+analysis, then runs the recorded preset in a separate project. Raw images reuse the saved
+regions, byte order and entry point. Replay leaves comments, byte edits and the original report
+intact. A match covers the triage report only. It says nothing about changes to functions,
+references, debug symbols or pseudocode.
+
+If the source is missing, the stored report remains available. Older projects without a recipe
+cannot be verified. For a fresh baseline, open the original file and save a separate project.
+
 ## From the CLI
 
 JSON is the default:

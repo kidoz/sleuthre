@@ -36,7 +36,7 @@ impl<'de> Deserialize<'de> for ReportAddress {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportSegment {
     pub name: String,
     pub start: ReportAddress,
@@ -46,14 +46,14 @@ pub struct ReportSegment {
     pub permissions: Permissions,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportImport {
     pub name: String,
     pub library: String,
     pub address: Option<ReportAddress>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
     String {
@@ -66,7 +66,7 @@ pub enum Evidence {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportFinding {
     pub address: ReportAddress,
     #[serde(flatten)]
@@ -91,7 +91,7 @@ impl std::str::FromStr for ReportFormat {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriageReport {
     pub schema_version: u32,
     pub sha256: String,
