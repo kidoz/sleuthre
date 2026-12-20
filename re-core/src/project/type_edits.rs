@@ -104,6 +104,13 @@ impl Project {
             if let Some(name) = &mut candidate.accepted_type {
                 visit(name);
             }
+            if let Some(name) = candidate
+                .prior_review
+                .as_mut()
+                .and_then(|r| r.type_name.as_mut())
+            {
+                visit(name);
+            }
         }
     }
 

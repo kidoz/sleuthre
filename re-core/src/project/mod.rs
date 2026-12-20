@@ -1923,6 +1923,7 @@ mod tests {
             ],
             confidence: 0.7,
             status: EvidenceStatus::Proposed,
+            prior_review: None,
             accepted_type: None,
         }
     }
@@ -1989,6 +1990,31 @@ mod tests {
         p.redo();
         assert!(p.types.get_type("struct_test").is_some());
         assert_eq!(p.struct_candidates[0].status, EvidenceStatus::Accepted);
+    }
+
+    #[test]
+    fn changed_evidence_and_existing_layout_survive_reopen() {
+        let mut p = test_project();
+        p.struct_candidates.push(candidate_fixture());
+        p.accept_struct_candidate(0x1000, "rdi", "Existing")
+            .unwrap();
+        let mut new = vec![candidate_fixture()];
+        new[0].fields[0].accesses[0].address += 1;
+        crate::analysis::struct_inference::merge_candidate_statuses(&mut new, &p.struct_candidates);
+        p.struct_candidates = new;
+        let path =
+            std::env::temp_dir().join(format!("changed_evidence_{}.slre", uuid::Uuid::new_v4()));
+        p.save_new(&path).unwrap();
+        drop(p);
+        let reopened = Project::load(&path).unwrap();
+        let candidate = &reopened.struct_candidates[0];
+        assert_eq!(candidate.status, EvidenceStatus::Proposed);
+        let prior = candidate.prior_review.as_ref().unwrap();
+        assert_eq!(prior.type_name.as_deref(), Some("Existing"));
+        assert_ne!(candidate.fields, prior.fields);
+        assert!(reopened.types.get_type("Existing").is_some());
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

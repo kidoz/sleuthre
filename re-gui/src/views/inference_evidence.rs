@@ -168,6 +168,19 @@ impl SleuthreApp {
                 if expanded {
                     ui.indent(("inference_cand", cand.function, &cand.base), |ui| {
                         if cand.status == EvidenceStatus::Proposed {
+                            if let Some(previous) = &cand.prior_review {
+                                ui.colored_label(INFERRED_AMBER, format!("Previous decision · {:?} · {} fields", previous.status, previous.fields.len()));
+                                if let Some(name) = &previous.type_name {
+                                    ui.label(format!("Existing type {name} is preserved. Choose a new name to create another layout."));
+                                }
+                                ui.collapsing("Previously reviewed accesses", |ui| {
+                                    for field in &previous.fields {
+                                        for site in &field.accesses {
+                                            ui.monospace(format!("+{:#x}  {:08X}  {:?}  {} B", field.offset, site.address, site.kind, site.size));
+                                        }
+                                    }
+                                });
+                            }
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Type name:").size(11.0));
                                 let name = self
@@ -187,7 +200,15 @@ impl SleuthreApp {
                                 ui.label(egui::RichText::new("Size").strong().size(11.0));
                                 ui.end_row();
 
+                                let mut previous_end = 0;
                                 for field in &cand.fields {
+                                    let overlap = field.offset < previous_end;
+                                    previous_end = previous_end.max(field.offset.saturating_add(u64::from(field.size)));
+                                    let mixed = field.accesses.iter().any(|a| a.size != field.size);
+                                    if overlap || mixed {
+                                        ui.colored_label(INFERRED_AMBER, if overlap { "Overlapping field" } else { "Mixed widths" });
+                                        ui.end_row();
+                                    }
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "+0x{:x} ({}B, {} access{})",
@@ -291,6 +312,9 @@ impl SleuthreApp {
 /// Accepted (with the materialized type name), gray struck-through Rejected.
 fn status_chip(cand: &StructCandidate) -> egui::RichText {
     match cand.status {
+        EvidenceStatus::Proposed if cand.prior_review.is_some() => {
+            egui::RichText::new("Evidence changed").color(INFERRED_AMBER)
+        }
         EvidenceStatus::Proposed => egui::RichText::new("Proposed").color(INFERRED_AMBER),
         EvidenceStatus::Accepted => {
             let label = match &cand.accepted_type {
@@ -383,6 +407,7 @@ mod tests {
             }],
             confidence,
             status,
+            prior_review: None,
             accepted_type: None,
         }
     }

@@ -28,14 +28,14 @@ const MAX_FIELD_OFFSET: u64 = 0x10000;
 const MIN_QUALIFYING_OFFSET: u64 = 8;
 
 /// Whether a field access read or wrote memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AccessKind {
     Read,
     Write,
 }
 
 /// One concrete `[base + offset]` access supporting a field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AccessSite {
     /// Address of the instruction performing the access.
     pub address: u64,
@@ -45,7 +45,7 @@ pub struct AccessSite {
 }
 
 /// The evidence for one inferred field: every access observed at this offset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FieldEvidence {
     pub offset: u64,
     /// Widest access size seen at this offset (bytes).
@@ -81,6 +81,25 @@ pub struct StructCandidate {
     /// Name of the struct type materialized when the candidate was accepted.
     #[serde(default)]
     pub accepted_type: Option<String>,
+    /// Last reviewed evidence when reanalysis changed the candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_review: Option<PriorReview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriorReview {
+    pub status: EvidenceStatus,
+    pub type_name: Option<String>,
+    pub fields: Vec<FieldEvidence>,
+}
+
+fn normalized(fields: &[FieldEvidence]) -> Vec<FieldEvidence> {
+    let mut sorted = fields.to_vec();
+    for field in &mut sorted {
+        field.accesses.sort_unstable();
+    }
+    sorted.sort_unstable();
+    sorted
 }
 
 impl StructCandidate {
@@ -286,6 +305,7 @@ fn candidates_for_llil(
             confidence,
             status: EvidenceStatus::Proposed,
             accepted_type: None,
+            prior_review: None,
         });
     }
     candidates
@@ -331,18 +351,31 @@ pub(super) fn infer_with_decoder(
     candidates
 }
 
-/// Carry analyst decisions (status + accepted type) from a previous run onto
-/// freshly inferred candidates, matching by (function, base). Re-analysis must
-/// not silently reset reviews.
+/// Only carry a decision across equivalent evidence. Keep the prior review
+/// visible until the analyst has considered the changed access sites.
 pub fn merge_candidate_statuses(new: &mut [StructCandidate], old: &[StructCandidate]) {
-    for cand in new.iter_mut() {
-        if let Some(prev) = old
-            .iter()
-            .find(|o| o.function == cand.function && o.base == cand.base)
-            && prev.status != EvidenceStatus::Proposed
+    let index: BTreeMap<_, _> = old
+        .iter()
+        .map(|c| ((c.function, c.base.as_str()), c))
+        .collect();
+    for cand in new {
+        let Some(prev) = index.get(&(cand.function, cand.base.as_str())) else {
+            continue;
+        };
+        if prev.status == EvidenceStatus::Proposed {
+            cand.prior_review.clone_from(&prev.prior_review);
+        } else if prev.fields == cand.fields || normalized(&prev.fields) == normalized(&cand.fields)
         {
             cand.status = prev.status;
             cand.accepted_type.clone_from(&prev.accepted_type);
+        } else {
+            cand.status = EvidenceStatus::Proposed;
+            cand.accepted_type = None;
+            cand.prior_review = Some(PriorReview {
+                status: prev.status,
+                type_name: prev.accepted_type.clone(),
+                fields: prev.fields.clone(),
+            });
         }
     }
 }
@@ -550,6 +583,40 @@ mod tests {
         merge_candidate_statuses(&mut new, &old);
         assert_eq!(new[0].status, EvidenceStatus::Accepted);
         assert_eq!(new[0].accepted_type.as_deref(), Some("struct_1000_rdi"));
+    }
+
+    #[test]
+    fn reordered_evidence_survives_but_changed_evidence_requires_review() {
+        let mut old = candidates_for_llil(&sample_llil(), 0x1000, "f");
+        old[0].fields[0].accesses.push(AccessSite {
+            address: 0x1010,
+            kind: AccessKind::Write,
+            size: 4,
+        });
+        let mut fresh = old.clone();
+        old[0].status = EvidenceStatus::Accepted;
+        old[0].accepted_type = Some("Record".into());
+        fresh[0].fields[0].accesses.reverse();
+        fresh[0].fields.reverse();
+        merge_candidate_statuses(&mut fresh, &old);
+        assert_eq!(fresh[0].status, EvidenceStatus::Accepted);
+        fresh[0].fields[1].accesses[0].size = 8;
+        merge_candidate_statuses(&mut fresh, &old);
+        assert_eq!(fresh[0].status, EvidenceStatus::Proposed);
+        assert!(fresh[0].accepted_type.is_none());
+        let mut next = candidates_for_llil(&sample_llil(), 0x1000, "f");
+        merge_candidate_statuses(&mut next, &fresh);
+        let prior = next[0].prior_review.as_ref().unwrap();
+        assert_eq!(prior.type_name.as_deref(), Some("Record"));
+        assert_eq!(prior.fields, old[0].fields);
+        old[0].status = EvidenceStatus::Rejected;
+        old[0].accepted_type = None;
+        merge_candidate_statuses(&mut next, &old);
+        assert_eq!(next[0].status, EvidenceStatus::Proposed);
+        assert_eq!(
+            next[0].prior_review.as_ref().unwrap().status,
+            EvidenceStatus::Rejected
+        );
     }
 
     #[test]

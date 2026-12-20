@@ -1386,6 +1386,7 @@ mod tests {
             }],
             confidence: 0.7,
             status: EvidenceStatus::Accepted,
+            prior_review: None,
             accepted_type: Some("struct_401000_rdi".to_string()),
         };
         db.save_struct_candidate(&cand).unwrap();

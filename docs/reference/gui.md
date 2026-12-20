@@ -549,6 +549,13 @@ it places Pseudocode beside Disassembly or below it if space is limited.
   reference. Press **Alt+Left** to return. When Pseudocode is shown alone, a single click
   still follows the link.
 
+### Reviewing changed fields
+
+In **Inference Evidence**, expand a candidate marked **Evidence changed**. Compare the previous
+accesses with the current sites, sizes and read/write directions. Mixed widths and overlapping
+fields are marked for inspection. Reanalysis preserves an existing type when evidence changes.
+To materialize the revised layout separately, choose a new type name before accepting.
+
 ### Adding the control-flow graph
 
 Choose **View → Compare with graph** or type `>compare with graph` in the command bar.
