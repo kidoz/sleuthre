@@ -148,6 +148,12 @@ pub struct SourceAnnotation {
 pub enum AnnotationKind {
     /// Instruction that produced this statement, distinct from a link destination.
     Instruction(u64),
+    /// The override requires a register with no known local definition.
+    UnresolvedArgument {
+        call: u64,
+        register: String,
+        index: usize,
+    },
     /// A recovered register argument and the instruction that defined it.
     Argument {
         call: u64,
@@ -229,6 +235,7 @@ pub(super) type CallOrigins = std::collections::HashMap<(u64, usize), Annotation
 struct SourceWriter {
     code: DecompiledCode,
     current_indent: usize,
+    casts: std::collections::HashMap<(u64, usize), String>,
     call_origins: CallOrigins,
     call_site: Option<u64>,
 }
@@ -238,6 +245,7 @@ impl SourceWriter {
         Self {
             code: DecompiledCode::default(),
             current_indent: 0,
+            casts: Default::default(),
             call_origins: Default::default(),
             call_site: None,
         }
@@ -456,7 +464,14 @@ pub fn render_pseudocode_with_info(
     info: &crate::il::structuring::DecompileInfo,
     types: &crate::types::TypeManager,
 ) -> DecompiledCode {
-    render_with_origins(name, stmts, info, types, Default::default())
+    render_with_origins(
+        name,
+        stmts,
+        info,
+        types,
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 pub(super) fn render_with_origins(
@@ -465,9 +480,15 @@ pub(super) fn render_with_origins(
     info: &crate::il::structuring::DecompileInfo,
     types: &crate::types::TypeManager,
     origins: CallOrigins,
+    calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
 ) -> DecompiledCode {
     let mut w = SourceWriter::new();
     w.call_origins = origins;
+    for (&a, p) in calls {
+        for (i, t) in p.parameters.iter().enumerate() {
+            w.casts.insert((a, i), t.clone());
+        }
+    }
     w.write("// Decompiled with Sleuthre\n\n");
 
     // Includes. Entries prefixed with `<GUARDED>` are wrapped in a
@@ -970,7 +991,14 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
                     w.write(", ");
                 }
                 let start = w.code.text.len();
-                write_expr(w, arg);
+                if let Some(ty) = w.call_site.and_then(|a| w.casts.remove(&(a, i))) {
+                    w.write("(");
+                    w.write_annotated(&ty, AnnotationKind::Type(ty.clone()));
+                    w.write(")");
+                    write_expr_prec(w, arg, 10);
+                } else {
+                    write_expr(w, arg);
+                }
                 if let Some(call) = w.call_site
                     && let Some(kind) = w.call_origins.remove(&(call, i))
                 {

@@ -24,7 +24,7 @@ An open-source reverse engineering desktop application built in Rust.
 ### Decompiler
 - **Compilable C output** — typed dereferences, function-pointer casts on indirect calls, SSE/AVX intrinsic calls instead of placeholders, switch-default `break;`, return-type fall-through guard. The emitted text passes `cc -fsyntax-only -std=c11` (verified by integration test).
 - **Recompile-diff** — `analysis::recompile_diff` writes the decomp output to a temp `.c`, runs `cc -c`, disassembles the result, and reports per-category instruction divergence vs. the original. Closes the loop on "did the decompilation preserve semantics?" — no commercial RE tool ships this.
-- **Surgical cache invalidation** — annotation-driven dependency graph invalidates only the affected functions on a rename or type edit; full clears are gone.
+- **Cache invalidation** targets dependent functions after renames and type edits. Listing and call-site edits clear cached pseudocode.
 
 ### Collaboration & automation
 - **Live broadcast collab** — A loopback TCP listener publishes local edits as line-delimited JSON. Viewer edits require review. Switching projects stops the session.
@@ -107,6 +107,9 @@ cargo fmt --check
 The desktop UI provides:
 
 - **Disassembly view** — address, bytes, mnemonic, operands with inline comments
+- **Edit listing** — right-click an instruction and select **Edit listing…**. Enter the exclusive end in hexadecimal. Mark up to 64 KiB of mapped bytes as code, data or undefined. **Automatic** clears the classification. Decompilation stops at the first non-code range. The original bytes stay intact.
+- **Function boundaries** — create a function at a new entry or select an existing entry to set its end, split at another instruction or merge with the adjacent function. Set unknown ends before splitting or merging. A merge keeps the first name.
+- **Call prototype** — select a call and specify Win64, System V AMD64 or AArch64 AAPCS register arguments. Use comma-separated fixed-width integer types, `uintptr_t`, `intptr_t`, `void *`, `char *` or `const char *`. An empty list means no arguments. Only that call changes. The Arguments menu identifies missing definitions.
 - **Graph view** — control flow graph with Bezier curve edges and back-edge highlighting
 - **Triage** — open an executable, choose **Windows → Analysis → Triage**, and select a finding to highlight its bytes in Hex View. Export JSON or Markdown from this tab. The report describes the original executable at load time.
 - **Hex view** — traditional hex dump with ASCII column

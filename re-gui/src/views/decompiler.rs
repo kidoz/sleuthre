@@ -257,14 +257,20 @@ impl SleuthreApp {
                 .annotations
                 .iter()
                 .filter(|ann| {
-                    matches!(ann.kind, AnnotationKind::Argument { call, definition, .. }
-                    if call == cursor || definition == cursor)
+                    (matches!(ann.kind, AnnotationKind::Argument { call, definition, .. }
+                    if call == cursor || definition == cursor) || matches!(ann.kind,AnnotationKind::UnresolvedArgument{call,..} if call==cursor))
                         && valid_span(code, ann)
                 })
                 .peekable();
             if args.peek().is_some() {
                 ui.menu_button("Arguments", |ui| {
                     for ann in args {
+                        if let AnnotationKind::UnresolvedArgument{call,index,register}=&ann.kind{
+                            ui.label(format!("Argument {} · {register} · unresolved",index.saturating_add(1)));
+                            if let Some(proto)=self.project.as_ref().and_then(|p|p.call_prototype(*call)) && let Some(ty)=proto.parameters.get(*index){
+                                ui.monospace(format!("Override · {} · {ty}",proto.convention));
+                            }
+                        }
                         if let AnnotationKind::Argument {
                             call,
                             definition,
@@ -278,7 +284,9 @@ impl SleuthreApp {
                                 index.saturating_add(1),
                                 register
                             ));
-                            if let Some(project) = &self.project
+                            if let Some(proto)=self.project.as_ref().and_then(|p|p.call_prototype(*call)) && let Some(ty)=proto.parameters.get(*index){
+                                ui.monospace(format!("Override · {} · {ty}",proto.convention));
+                            }else if let Some(project) = &self.project
                                 && let Some(target) = target
                             {
                                 let sig =

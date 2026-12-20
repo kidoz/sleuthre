@@ -193,6 +193,7 @@ impl Entry {
             }
         };
         match cmd {
+            Listing(edit) => Self::new(edit.description.clone(), None, None),
             TypeEdit(edit) => Self::type_edit(edit),
             Rename {
                 address,

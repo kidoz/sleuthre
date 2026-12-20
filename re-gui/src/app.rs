@@ -145,6 +145,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) command_bar_active: bool,
 
     pub(crate) merge_dialog: Option<crate::dialogs::merge::MergeDialog>,
+    pub(crate) listing_dialog: Option<crate::dialogs::listing::ListingDialog>,
     pub(crate) raw_dialog: Option<crate::dialogs::raw_image::RawImageDialog>,
 
     // Background analysis work
@@ -655,6 +656,7 @@ impl Default for SleuthreApp {
             command_bar_selected: 0,
             command_bar_active: false,
             merge_dialog: None,
+            listing_dialog: None,
             raw_dialog: None,
             load_receiver: None,
             load_stage: None,
@@ -1149,6 +1151,7 @@ impl SleuthreApp {
             self.focus_or_open_tab(Tab::Disassembly);
         }
         self.merge_dialog = None;
+        self.listing_dialog = None;
         self.raw_dialog = None;
         self.pending_triage_finding = None;
         self.hex_selected_addr = None;
@@ -1180,7 +1183,7 @@ impl SleuthreApp {
         let p = self.project.as_ref()?;
         let cursor = self.cursor();
         let segment = p.memory_map.segment_at(cursor)?;
-        if !p.memory_map.is_executable(cursor) {
+        if !p.is_code_address(cursor) {
             return None;
         }
         p.functions
@@ -1192,8 +1195,7 @@ impl SleuthreApp {
         let address = self.selected_address()?;
         self.project
             .as_ref()?
-            .memory_map
-            .is_executable(address)
+            .is_code_address(address)
             .then(|| self.function_at_cursor().unwrap_or(address))
     }
 
@@ -1263,7 +1265,9 @@ impl SleuthreApp {
         if let (Some(project), Some(disasm), Some(entry)) = (&self.project, &self.disasm, target) {
             let mut cfg = ControlFlowGraph::new();
             if cfg
-                .build_for_function(&project.memory_map, disasm, entry)
+                .build_filtered(&project.memory_map, disasm, entry, |a, b| {
+                    project.accepts_instruction(entry, a, b)
+                })
                 .is_ok()
             {
                 self.current_cfg = Some(cfg);
@@ -1472,6 +1476,7 @@ impl SleuthreApp {
             || self.collab_dialog_active
             || self.workspace.show_shortcuts
             || self.merge_dialog.is_some()
+            || self.listing_dialog.is_some()
             || self.raw_dialog.is_some()
             || self.rename_address.is_some()
             || self.comment_address.is_some()
@@ -5930,6 +5935,56 @@ mod tests {
         assert_eq!(
             app.project.as_mut().unwrap().navigate_back(),
             Some(0x14000100b)
+        );
+    }
+
+    #[test]
+    fn listing_modal_updates_linked_views_and_undo_restores_the_call() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = 0x14000100b;
+        app.listing_dialog = Some(crate::dialogs::listing::ListingDialog::new(
+            app.project.as_ref().unwrap(),
+            address,
+            6,
+        ));
+        assert!(app.any_modal_active());
+        click(&mut app, &ctx, "Apply");
+        assert!(app.listing_dialog.is_none());
+        draw(&mut app, &ctx, 800., vec![]);
+        assert!(
+            app.disasm_cache
+                .iter()
+                .any(|i| i.address == address && i.mnemonic == ".byte")
+        );
+        app.decompile_current_function();
+        assert!(!app.decompiled_code.text.contains("OutputDebugStringA"));
+        app.ensure_cfg();
+        assert!(
+            !app.current_cfg
+                .as_ref()
+                .unwrap()
+                .graph
+                .node_weights()
+                .any(|b| b.instructions.contains(&address))
+        );
+        app.project.as_mut().unwrap().undo().unwrap();
+        draw(&mut app, &ctx, 800., vec![]);
+        app.decompile_current_function();
+        assert!(app.decompiled_code.text.contains("OutputDebugStringA"));
+        app.listing_dialog = Some(crate::dialogs::listing::ListingDialog::new(
+            app.project.as_ref().unwrap(),
+            address,
+            6,
+        ));
+        click(&mut app, &ctx, "Call prototype");
+        click(&mut app, &ctx, "Apply");
+        draw(&mut app, &ctx, 800., vec![]);
+        app.decompile_current_function();
+        assert!(
+            app.decompiled_code.text.contains("OutputDebugStringA()"),
+            "{}",
+            app.decompiled_code.text
         );
     }
 

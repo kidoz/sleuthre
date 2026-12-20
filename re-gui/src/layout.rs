@@ -3870,7 +3870,7 @@ fn undo_command_to_events(
     let mut first = None;
     let (kind, payload) = match cmd {
         // Type-library commands are local. Peers have no review protocol for them.
-        UndoCommand::TypeEdit(_) => return None.into_iter().chain(None),
+        UndoCommand::Listing(_) | UndoCommand::TypeEdit(_) => return None.into_iter().chain(None),
         UndoCommand::Rename {
             address,
             old_name,

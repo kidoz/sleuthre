@@ -40,7 +40,11 @@ impl Project {
                 "Function at {address:#x} exceeds the 64 KiB decompilation limit"
             )));
         }
-        disasm.disassemble_range(&self.memory_map, address, size as usize)
+        let end = self.code_limit(address, address.saturating_add(size));
+        if end == address {
+            return Err(Error::Analysis(format!("Non-code address {address:#x}")));
+        }
+        self.listing_instructions(disasm, address, (end - address) as usize)
     }
 
     /// Propagate a hypothetical value locally without modifying the project or its caches.
@@ -65,6 +69,7 @@ impl Project {
             caller,
             convention,
             &self.types,
+            &self.listing.calls,
         );
         mlil::preview_value(func, address, value)
     }
@@ -98,7 +103,7 @@ impl Project {
                 signature: Some(signature.clone()),
                 var_types: Default::default(),
             });
-        crate::il::structuring::decompile(
+        crate::il::structuring::decompile_with_calls(
             name,
             instructions,
             self.arch,
@@ -107,6 +112,7 @@ impl Project {
             &self.types,
             &self.memory_map,
             &conventions,
+            &self.listing.calls,
         )
     }
 

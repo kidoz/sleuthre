@@ -1,4 +1,6 @@
 mod decompile;
+mod listing;
+pub use listing::{CallPrototype, FunctionChange, ListingEdit, ListingKind};
 mod merge;
 mod replay;
 mod review;
@@ -26,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "5";
+const DECOMPILER_CACHE_VERSION: &str = "6";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -103,6 +105,7 @@ pub struct ReviewedAction {
 /// A reversible command for the undo/redo system.
 #[derive(Debug, Clone)]
 pub enum UndoCommand {
+    Listing(Box<ListingEdit>),
     TypeEdit(Box<TypeEdit>),
     SetBookmark {
         address: u64,
@@ -256,6 +259,7 @@ pub struct Project {
     pub raw_mapping: Option<RawImageMapping>,
     /// Immutable evidence captured from the original file, including unmapped bytes.
     pub triage_report: Option<Arc<TriageReport>>,
+    listing: listing::Listing,
     pub analysis_recipe: Option<AnalysisRecipe>,
     /// PE load/image base (0 for non-PE); used to relate PDB/external symbol
     /// offsets to the loaded segment addresses.
@@ -448,6 +452,7 @@ impl Project {
             binary_format: BinaryFormat::Raw,
             raw_mapping: None,
             triage_report: None,
+            listing: Default::default(),
             analysis_recipe: None,
             image_base: 0,
             view_address: None,
@@ -535,6 +540,7 @@ impl Project {
     fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> String {
         self.mark_edited();
         match cmd {
+            UndoCommand::Listing(edit) => self.apply_listing(edit, undo),
             UndoCommand::TypeEdit(edit) => self.apply_type_edit(edit, undo),
             UndoCommand::Rename {
                 address,
@@ -1297,6 +1303,11 @@ impl Project {
                 &serde_json::to_string(&self.analysis_recipe)
                     .map_err(|e| Error::Database(format!("Cannot save analysis recipe: {e}")))?,
             )?;
+            db.set_metadata(
+                "listing_edits",
+                &serde_json::to_string(&self.listing)
+                    .map_err(|e| Error::Database(e.to_string()))?,
+            )?;
             db.set_metadata("schema_version", &Database::SCHEMA_VERSION.to_string())?;
 
             Ok(())
@@ -1463,6 +1474,11 @@ impl Project {
             project.strings.scan_macho_cstrings(&project.memory_map);
         }
 
+        if let Some(value) = db.get_metadata("listing_edits")? {
+            project.listing = serde_json::from_str(&value)
+                .map_err(|e| Error::Database(format!("Invalid listing edits: {e}")))?;
+            project.validate_listing()?;
+        }
         project.saved_revision = db.get_metadata("revision")?;
         if let Some(history) = db.get_metadata("review_history")? {
             project.review_history = serde_json::from_str(&history)

@@ -567,6 +567,7 @@ pub(crate) fn recover_register_call_args(
     caller: CallingConvention,
     convention: impl Fn(u64) -> Option<CallingConvention>,
     types: &TypeManager,
+    calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
 ) -> hlil::CallOrigins {
     use crate::arch::Architecture;
     let mut origins = HashMap::new();
@@ -604,19 +605,40 @@ pub(crate) fn recover_register_call_args(
                         },
                         _ => None,
                     };
-                    let cc = address
-                        .and_then(&convention)
+                    let proto = calls.get(&inst.address);
+                    let cc = proto
+                        .map(|p| p.convention)
+                        .or_else(|| address.and_then(&convention))
                         .filter(|cc| *cc != CallingConvention::Unknown)
                         .unwrap_or(caller);
                     let count = address
                         .and_then(|a| types.function_signatures.get(&a))
                         .filter(|sig| !sig.is_variadic && !sig.source.is_inferred())
                         .map_or(usize::MAX, |sig| sig.parameters.len());
+                    let count = proto.map_or(count, |p| p.parameters.len());
+                    if proto.is_some() {
+                        args.clear();
+                    }
                     if args.is_empty()
                         && let Some(abi) = resolve_abi(arch, cc)
                     {
                         for &reg in abi.arg_regs.iter().take(count) {
                             let Some(&(version, site)) = defined.get(reg) else {
+                                if proto.is_some() {
+                                    origins.insert(
+                                        (inst.address, args.len()),
+                                        hlil::AnnotationKind::UnresolvedArgument {
+                                            call: inst.address,
+                                            register: reg.into(),
+                                            index: args.len(),
+                                        },
+                                    );
+                                    args.push(MlilExpr::Var(SsaVar {
+                                        name: reg.into(),
+                                        version: crate::il::mlil::VER_UNKNOWN,
+                                    }));
+                                    continue;
+                                }
                                 break;
                             };
                             origins.insert(
@@ -2847,6 +2869,31 @@ pub fn decompile(
     memory: &crate::memory::MemoryMap,
     conventions: &HashMap<u64, CallingConvention>,
 ) -> hlil::DecompiledCode {
+    decompile_with_calls(
+        name,
+        instructions,
+        arch,
+        symbols,
+        type_info,
+        types,
+        memory,
+        conventions,
+        &Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decompile_with_calls(
+    name: &str,
+    instructions: &[crate::disasm::Instruction],
+    arch: crate::arch::Architecture,
+    symbols: &HashMap<u64, String>,
+    type_info: Option<&FunctionTypeInfo>,
+    types: &TypeManager,
+    memory: &crate::memory::MemoryMap,
+    conventions: &HashMap<u64, CallingConvention>,
+    calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
+) -> hlil::DecompiledCode {
     if instructions.is_empty() {
         return hlil::DecompiledCode {
             text: format!("// {}: empty function\n", name),
@@ -2873,8 +2920,14 @@ pub fn decompile(
     // version defs and uses together so each use names its reaching definition.
     crate::il::mlil::reconstruct_stack_operations(&mut mlil);
     crate::il::mlil::version_defs_and_uses(&mut mlil);
-    let origins =
-        recover_register_call_args(&mut mlil, arch, cc, |a| conventions.get(&a).copied(), types);
+    let origins = recover_register_call_args(
+        &mut mlil,
+        arch,
+        cc,
+        |a| conventions.get(&a).copied(),
+        types,
+        calls,
+    );
     recover_x86_this_arguments(&mut mlil, arch, conventions);
     crate::il::mlil::propagate_values(&mut mlil);
     crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
@@ -2983,7 +3036,7 @@ pub fn decompile(
     }
     info.locals.extend(ssa_locals);
 
-    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins)
+    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins, calls)
 }
 
 /// Walk HLIL statements looking for indirect calls through a vtable pointer.
@@ -3943,6 +3996,7 @@ mod tests {
             CallingConvention::Unknown,
             |_| None,
             &TypeManager::default(),
+            &Default::default(),
         );
         let args = m
             .instructions
@@ -3976,6 +4030,7 @@ mod tests {
             CallingConvention::Unknown,
             |_| None,
             &TypeManager::default(),
+            &Default::default(),
         );
 
         let args = m
@@ -4072,6 +4127,7 @@ mod tests {
             CallingConvention::Unknown,
             |_| None,
             &TypeManager::default(),
+            &Default::default(),
         );
         let args = m
             .instructions

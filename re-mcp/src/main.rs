@@ -871,7 +871,7 @@ impl McpServer {
                             let remaining = segment.size - (addr - segment.start);
                             remaining.min(byte_limit as u64) as usize
                         });
-                    match disasm.disassemble_range(&project.memory_map, addr, size) {
+                    match project.listing_instructions(disasm, addr, size) {
                         Ok(insns) => {
                             let result: Vec<_> = insns.into_iter().take(count).collect();
                             tool_result(&id, &result)
@@ -995,7 +995,9 @@ impl McpServer {
                 };
                 if let (Some(project), Some(disasm)) = (&self.project, &self.disasm) {
                     let mut cfg = ControlFlowGraph::new();
-                    match cfg.build_for_function(&project.memory_map, disasm, addr) {
+                    match cfg.build_filtered(&project.memory_map, disasm, addr, |a, b| {
+                        project.accepts_instruction(addr, a, b)
+                    }) {
                         Ok(()) => {
                             let blocks: Vec<_> = cfg
                                 .graph
@@ -1286,16 +1288,7 @@ impl McpServer {
                 let Some(func) = project.functions.get_function(addr) else {
                     return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": format!("No function at 0x{:x}", addr) } });
                 };
-                let size = func
-                    .end_address
-                    .and_then(|end| end.checked_sub(func.start_address))
-                    .map(|s| s as usize)
-                    .unwrap_or(0x100);
-                let instructions = match disasm.disassemble_range(
-                    &project.memory_map,
-                    func.start_address,
-                    size,
-                ) {
+                let instructions = match project.function_instructions(disasm, func.start_address) {
                     Ok(insns) => insns,
                     Err(e) => {
                         return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": e.to_string() } });
@@ -1325,16 +1318,7 @@ impl McpServer {
                 let Some(func) = project.functions.get_function(addr) else {
                     return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": format!("No function at 0x{:x}", addr) } });
                 };
-                let size = func
-                    .end_address
-                    .and_then(|end| end.checked_sub(func.start_address))
-                    .map(|s| s as usize)
-                    .unwrap_or(0x100);
-                let instructions = match disasm.disassemble_range(
-                    &project.memory_map,
-                    func.start_address,
-                    size,
-                ) {
+                let instructions = match project.function_instructions(disasm, func.start_address) {
                     Ok(insns) => insns,
                     Err(e) => {
                         return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": e.to_string() } });
@@ -1398,16 +1382,7 @@ impl McpServer {
                 let Some(func) = project.functions.get_function(addr) else {
                     return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": format!("No function at 0x{:x}", addr) } });
                 };
-                let size = func
-                    .end_address
-                    .and_then(|end| end.checked_sub(func.start_address))
-                    .map(|s| s as usize)
-                    .unwrap_or(0x100);
-                let instructions = match disasm.disassemble_range(
-                    &project.memory_map,
-                    func.start_address,
-                    size,
-                ) {
+                let instructions = match project.function_instructions(disasm, func.start_address) {
                     Ok(insns) => insns,
                     Err(e) => {
                         return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": e.to_string() } });

@@ -24,14 +24,12 @@ impl SleuthreApp {
         });
         match size {
             None => self.disasm_error = Some(format!("Address {address:#x} is unmapped.")),
-            Some(size) => match disasm.disassemble_range(
-                &project.memory_map,
-                address,
-                size.min(DISASM_CACHE_SIZE),
-            ) {
-                Ok(insns) => self.disasm_cache = insns,
-                Err(e) => self.disasm_error = Some(format!("Cannot decode {address:#x}: {e}")),
-            },
+            Some(size) => {
+                match project.listing_instructions(disasm, address, size.min(DISASM_CACHE_SIZE)) {
+                    Ok(insns) => self.disasm_cache = insns,
+                    Err(e) => self.disasm_error = Some(format!("Cannot decode {address:#x}: {e}")),
+                }
+            }
         }
         self.disasm_cache_base = self.current_address;
     }
@@ -156,6 +154,13 @@ impl SleuthreApp {
                     .as_deref()
                     .unwrap_or("No instructions decoded at this address."),
             );
+            if let Some(p) = &self.project
+                && p.memory_map.contains_address(cursor)
+                && ui.button("Edit listing…").clicked()
+            {
+                self.listing_dialog =
+                    Some(crate::dialogs::listing::ListingDialog::new(p, cursor, 1));
+            }
             if ui.button("Inspect bytes in Hex View").clicked() {
                 self.deferred_tab = Some(crate::app::Tab::HexView);
             }
@@ -318,6 +323,14 @@ impl SleuthreApp {
                         && ui.button(format!("Follow {to:08X}  (Enter)")).clicked()
                     {
                         follow = Some((addr, to));
+                        ui.close();
+                    }
+                    if ui.button("Edit listing…").clicked() {
+                        self.listing_dialog = Some(crate::dialogs::listing::ListingDialog::new(
+                            project,
+                            addr,
+                            insn.bytes.len(),
+                        ));
                         ui.close();
                     }
                     if ui.button("Copy instruction bytes").clicked() {

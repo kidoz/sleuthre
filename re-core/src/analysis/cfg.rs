@@ -67,6 +67,16 @@ impl ControlFlowGraph {
         disasm: &Disassembler,
         start_addr: u64,
     ) -> Result<()> {
+        self.build_filtered(memory, disasm, start_addr, |_, _| true)
+    }
+
+    pub fn build_filtered(
+        &mut self,
+        memory: &MemoryMap,
+        disasm: &Disassembler,
+        start_addr: u64,
+        accept: impl Fn(u64, u64) -> bool,
+    ) -> Result<()> {
         /// One decoded instruction: where the next one starts, its branch
         /// successors (target + edge kind), and whether it ends a basic block.
         struct InsnInfo {
@@ -96,7 +106,12 @@ impl ControlFlowGraph {
             let Ok(insn) = disasm.disassemble_one(memory, addr) else {
                 continue;
             };
-            let next = insn.address + insn.bytes.len() as u64;
+            let Some(next) = insn.address.checked_add(insn.bytes.len() as u64) else {
+                continue;
+            };
+            if !accept(addr, next) {
+                continue;
+            }
             let is_branch = insn
                 .groups
                 .iter()

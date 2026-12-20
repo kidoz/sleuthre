@@ -451,12 +451,7 @@ fn analyze_loaded_with_bytes(
     {
         check_cancelled(cancellation)?;
         on_progress(AnalysisStage::ScanningXrefs);
-        let _ = project.xrefs.scan_all(
-            &project.memory_map,
-            ds,
-            &project.functions,
-            &project.strings.strings,
-        );
+        project.scan_listing_xrefs(ds)?;
     }
 
     // --- Constants ---
@@ -747,6 +742,22 @@ pub fn reanalyze_with_cancellation(
     mut on_progress: impl FnMut(AnalysisStage),
 ) -> Result<Vec<AnalysisFinding>> {
     check_cancelled(cancellation)?;
+    let pinned = project.pinned_functions();
+    let result = reanalyze_inner(project, config, cancellation, &mut on_progress, &pinned);
+    for f in pinned {
+        project.functions.add_function(f);
+    }
+    project.enforce_listing();
+    result
+}
+
+fn reanalyze_inner(
+    project: &mut Project,
+    config: &AnalysisConfig,
+    cancellation: Option<&AnalysisCancellation>,
+    mut on_progress: impl FnMut(AnalysisStage),
+    pinned: &[crate::analysis::functions::Function],
+) -> Result<Vec<AnalysisFinding>> {
     // Even a cancelled run can complete some passes before it returns.
     project.decompilation_cache.clear();
     project.cache_deps = Default::default();
@@ -782,6 +793,10 @@ pub fn reanalyze_with_cancellation(
         }
     }
 
+    for f in pinned {
+        project.functions.add_function(f.clone());
+    }
+    project.enforce_listing();
     if config.scan_strings {
         check_cancelled(cancellation)?;
         on_progress(AnalysisStage::ScanningStrings);
@@ -793,12 +808,7 @@ pub fn reanalyze_with_cancellation(
     {
         check_cancelled(cancellation)?;
         on_progress(AnalysisStage::ScanningXrefs);
-        let _ = project.xrefs.scan_all(
-            &project.memory_map,
-            ds,
-            &project.functions,
-            &project.strings.strings,
-        );
+        project.scan_listing_xrefs(ds)?;
     }
 
     if config.scan_constants {

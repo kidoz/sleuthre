@@ -50,6 +50,26 @@ impl XrefManager {
             .push(xref);
     }
 
+    pub(crate) fn replace_sources(&mut self, range: std::ops::Range<u64>, refs: &[Xref]) {
+        let mut targets = std::collections::HashSet::new();
+        for a in range.clone() {
+            if let Some(old) = self.from_address_xrefs.remove(&a) {
+                targets.extend(old.into_iter().map(|x| x.to_address));
+            }
+        }
+        for a in targets {
+            if let Some(edges) = self.to_address_xrefs.get_mut(&a) {
+                edges.retain(|x| !range.contains(&x.from_address));
+                if edges.is_empty() {
+                    self.to_address_xrefs.remove(&a);
+                }
+            }
+        }
+        for &x in refs {
+            self.add_xref(x);
+        }
+    }
+
     pub fn scan_xrefs(
         &mut self,
         memory: &MemoryMap,
@@ -69,12 +89,6 @@ impl XrefManager {
         functions: &crate::analysis::functions::FunctionManager,
         strings: &[crate::analysis::strings::DiscoveredString],
     ) -> Result<()> {
-        self.to_address_xrefs.clear();
-        self.from_address_xrefs.clear();
-
-        let string_addrs: std::collections::HashSet<u64> =
-            strings.iter().map(|s| s.address).collect();
-
         let func_starts: Vec<u64> = functions.functions.keys().copied().collect();
         let ranges: Vec<(u64, u64)> = func_starts
             .iter()
@@ -84,9 +98,30 @@ impl XrefManager {
                     .get(idx + 1)
                     .copied()
                     .unwrap_or(start_addr.saturating_add(0x10000));
-                (start_addr, end_boundary)
+                (
+                    start_addr,
+                    functions.functions[&start_addr]
+                        .end_address
+                        .map_or(end_boundary, |end| end.min(end_boundary)),
+                )
             })
             .collect();
+
+        self.scan_ranges(memory, disasm, &ranges, strings)
+    }
+
+    pub(crate) fn scan_ranges(
+        &mut self,
+        memory: &MemoryMap,
+        disasm: &Disassembler,
+        ranges: &[(u64, u64)],
+        strings: &[crate::analysis::strings::DiscoveredString],
+    ) -> Result<()> {
+        self.to_address_xrefs.clear();
+        self.from_address_xrefs.clear();
+
+        let string_addrs: std::collections::HashSet<u64> =
+            strings.iter().map(|s| s.address).collect();
 
         // Each function's range is walked independently, so the scan is split
         // across threads (each with its own `Disassembler`, since Capstone is
@@ -286,7 +321,7 @@ fn collect_data_xrefs(
 }
 
 /// Walk `[start, end)` and append every xref found, in instruction order.
-fn collect_range_xrefs(
+pub(crate) fn collect_range_xrefs(
     memory: &MemoryMap,
     disasm: &Disassembler,
     start: u64,
@@ -301,6 +336,9 @@ fn collect_range_xrefs(
             Err(_) => break,
         };
 
+        if insn.bytes.is_empty() || insn.bytes.len() as u64 > end - addr {
+            break;
+        }
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
 
         // Code xrefs: call/jump targets
