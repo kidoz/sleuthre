@@ -1,10 +1,12 @@
+pub(crate) mod layouts;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use re_core::analysis::{pipeline::AnalysisResult, triage::TriageReport};
 
-use crate::app::{SleuthreApp, ToastKind};
+use crate::app::{SleuthreApp, Tab, ToastKind};
 use crate::theme::ThemeMode;
 use crate::views::functions::FunctionOptions;
 use re_core::project::Project;
@@ -17,6 +19,9 @@ pub(crate) enum Transition {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub layouts: layouts::Layouts,
+    /// Original active tab while temporarily displaying one view. Never persisted.
+    pub focus_origin: Option<Tab>,
     pub pending: Option<Transition>,
     pub saved_generation: u64,
     pub named: bool,
@@ -53,6 +58,7 @@ impl Workspace {
         std::fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         let value = serde_json::json!({
+            "layouts": self.layouts,
             "theme": format!("{theme:?}"),
             "inspector": self.inspector,
             "compact": self.compact,
@@ -75,7 +81,7 @@ impl SleuthreApp {
             return;
         };
         let Ok(mut value) =
-            serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(file, 128 * 1024))
+            serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(file, 256 * 1024))
         else {
             return;
         };
@@ -92,6 +98,9 @@ impl SleuthreApp {
         };
         self.workspace.recent = paths("recent");
         self.workspace.recovery = paths("recovery");
+        if let Some(data) = value.get_mut("layouts") {
+            self.workspace.layouts = layouts::Layouts::load(data);
+        }
         self.workspace.inspector = value["inspector"].as_bool().unwrap_or_default();
         self.workspace.compact = value["compact"].as_bool().unwrap_or_default();
         if let Ok(widths) = serde_json::from_value::<[f32; 3]>(value["function_widths"].take())
@@ -134,7 +143,7 @@ impl SleuthreApp {
             .clone_from(&self.function_options);
     }
 
-    pub(crate) fn update_function_preferences(&mut self, ctx: &egui::Context, changed: bool) {
+    pub(crate) fn update_workspace_preferences(&mut self, ctx: &egui::Context, changed: bool) {
         let now = ctx.input(|i| i.time);
         if changed {
             self.workspace.preferences_due = Some(now + 0.4);
@@ -375,7 +384,7 @@ mod tests {
         assert!(restored.function_options == app.function_options);
         assert_eq!(restored.function_widths, app.function_widths);
         restored.function_options.query = "new search".into();
-        restored.update_function_preferences(&egui::Context::default(), true);
+        restored.update_workspace_preferences(&egui::Context::default(), true);
         restored.load_project_from_path(&second);
         assert!(restored.function_options == FunctionOptions::default());
         assert_eq!(restored.function_widths, app.function_widths);

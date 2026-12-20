@@ -112,7 +112,6 @@ pub(crate) struct SleuthreApp {
 
     // Output panel
     pub(crate) output_panel_visible: bool,
-    pub(crate) output_panel_height: f32,
 
     pub(crate) function_options: FunctionOptions,
     pub(crate) cached_function_options: FunctionOptions,
@@ -373,7 +372,7 @@ pub(crate) enum ToastKind {
     Error,
 }
 
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Tab {
     Disassembly,
     Graph,
@@ -472,6 +471,7 @@ pub(crate) enum CommandBarResultKind {
     Export,
     StringRef,
     View(Tab),
+    Layout(String),
     Action(CommandAction),
 }
 
@@ -611,7 +611,6 @@ impl Default for SleuthreApp {
             script_input: String::new(),
             last_save_time: 0.0,
             output_panel_visible: false,
-            output_panel_height: 150.0,
             function_options: Default::default(),
             cached_function_options: Default::default(),
             cached_function_tags: Vec::new(),
@@ -1109,7 +1108,12 @@ impl SleuthreApp {
         self.compare_requested = None;
         self.graph_view = Default::default();
         self.call_graph_view = Default::default();
-        self.focus_or_open_tab(Tab::Disassembly);
+        self.workspace.layouts.dialog = None;
+        if !self.workspace.layouts.pending_restore
+            && self.dock_state.iter_all_tabs().next().is_none()
+        {
+            self.focus_or_open_tab(Tab::Disassembly);
+        }
         self.merge_dialog = None;
         self.raw_dialog = None;
         self.pending_triage_finding = None;
@@ -1422,6 +1426,7 @@ impl SleuthreApp {
 
     pub(crate) fn any_modal_active(&self) -> bool {
         self.workspace.pending.is_some()
+            || self.workspace.layouts.dialog.is_some()
             || self.is_loading()
             || self.structures.editing(self.active_tab)
             || self.reanalyze_active
@@ -3625,6 +3630,224 @@ mod tests {
         click(&mut app, &ctx, "Graph");
         assert_eq!(app.active_tab, Tab::Graph);
         assert!(!app.command_bar_active);
+    }
+
+    fn layout_key(key: egui::Key) -> egui::Event {
+        let mut event = press(key);
+        if let egui::Event::Key { modifiers, .. } = &mut event {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+        event
+    }
+
+    #[test]
+    fn workspace_layout_shortcuts_preserve_project_and_restore_independent_panes() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        let generation = app.project.as_ref().unwrap().edit_generation();
+        draw(&mut app, &ctx, 1320.0, vec![layout_key(egui::Key::Num1)]);
+        assert!(matches!(
+            app.dock_state.main_surface().root_node(),
+            Some(egui_dock::Node::Horizontal(_))
+        ));
+        app.focus_or_open_tab(Tab::Xrefs);
+        app.workspace.inspector = true;
+        draw(&mut app, &ctx, 1320.0, vec![layout_key(egui::Key::Num2)]);
+        assert!(app.dock_state.find_tab(&Tab::Debugger).is_some());
+        assert!(!app.workspace.inspector);
+        assert!(app.debugger_remote.is_none());
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num3)]);
+        assert!(matches!(
+            app.dock_state.main_surface().root_node(),
+            Some(egui_dock::Node::Vertical(_))
+        ));
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert!(app.dock_state.find_tab(&Tab::DataInspector).is_some());
+        draw(&mut app, &ctx, 1320.0, vec![layout_key(egui::Key::Num1)]);
+        assert_eq!(app.active_tab, Tab::Xrefs);
+        assert!(app.workspace.inspector);
+        assert_eq!(app.cursor(), origin);
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.edit_generation(), generation);
+        assert_eq!(p.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn workspace_layout_save_switch_and_delete_from_menu_and_palette() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Layout  ·  Default  ▾");
+        click(&mut app, &ctx, "Save layout as…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Notes".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num2)]);
+        assert_eq!(app.workspace.layouts.active, "Default");
+        click(&mut app, &ctx, "Save layout");
+        assert_eq!(app.workspace.layouts.active, "Notes");
+        app.focus_or_open_tab(Tab::EditHistory);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num3)]);
+        assert_eq!(app.workspace.layouts.active, "Data inspection");
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::G)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text(">layout notes".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num1)]);
+        assert_eq!(app.workspace.layouts.active, "Data inspection");
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        click(&mut app, &ctx, "Layout  ·  Notes  ▾");
+        click(&mut app, &ctx, "Delete layout…");
+        click(&mut app, &ctx, "Cancel");
+        assert_eq!(app.workspace.layouts.active, "Notes");
+        click(&mut app, &ctx, "Layout  ·  Notes  ▾");
+        click(&mut app, &ctx, "Delete layout…");
+        click(&mut app, &ctx, "Delete layout");
+        assert_eq!(app.workspace.layouts.active, "Default");
+        assert!(!app.workspace.layouts.names().any(|name| name == "Notes"));
+        assert_eq!(app.active_tab, Tab::Disassembly);
+    }
+
+    #[test]
+    fn workspace_layout_reset_preserves_renamed_copy_and_rejects_reserved_names() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.restore_workspace(file.clone());
+        app.focus_or_open_tab(Tab::EditHistory);
+        click(&mut app, &ctx, "Layout  ·  Default  ▾");
+        click(&mut app, &ctx, "Save layout as…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let frame = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("analysis".into())],
+        );
+        assert!(graph_text(&frame, "That layout name is already in use.").is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.any_modal_active());
+        click(&mut app, &ctx, "Cancel");
+        click(&mut app, &ctx, "Layout  ·  Default  ▾");
+        click(&mut app, &ctx, "Save layout as…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Review".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        click(&mut app, &ctx, "Layout  ·  Review  ▾");
+        click(&mut app, &ctx, "Rename layout…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text(" log".into())],
+        );
+        click(&mut app, &ctx, "Rename");
+        assert_eq!(app.workspace.layouts.active, "Review log");
+        click(&mut app, &ctx, "Layout  ·  Review log  ▾");
+        click(&mut app, &ctx, "Default");
+        click(&mut app, &ctx, "Layout  ·  Default  ▾");
+        click(&mut app, &ctx, "Reset layout…");
+        click(&mut app, &ctx, "Reset layout");
+        assert!(app.dock_state.find_tab(&Tab::EditHistory).is_none());
+        let mut reopened = fixture();
+        reopened.restore_workspace(file);
+        draw(&mut reopened, &ctx, 800.0, vec![]);
+        assert!(!reopened.workspace.layouts.names().any(|n| n == "Review"));
+        reopened.switch_layout("Review log", &ctx);
+        assert_eq!(reopened.active_tab, Tab::EditHistory);
+    }
+
+    #[test]
+    fn workspace_layout_reopens_with_split_ratios_focused_tab_and_floating_window() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let project_file = dir.path().join("layout.slre");
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.restore_workspace(file.clone());
+        draw(&mut app, &ctx, 1320.0, vec![layout_key(egui::Key::Num1)]);
+        let tree = app.dock_state.main_surface_mut();
+        tree.split_below(
+            egui_dock::NodeIndex::root().left(),
+            0.62,
+            vec![Tab::HexView, Tab::Strings],
+        );
+        app.dock_state.add_window(vec![Tab::EditHistory]);
+        app.focus_or_open_tab(Tab::Strings);
+        for _ in 0..3 {
+            draw(&mut app, &ctx, 1320.0, vec![]);
+        }
+        let bounds = |app: &SleuthreApp| {
+            app.dock_state[egui_dock::SurfaceIndex(1)]
+                .root_node()
+                .unwrap()
+                .rect()
+                .unwrap()
+        };
+        let original = bounds(&app);
+        let egui_dock::Node::Vertical(before) =
+            &app.dock_state.main_surface()[egui_dock::NodeIndex::root().left()]
+        else {
+            panic!()
+        };
+        let fraction = before.fraction;
+        // The dock constrains the requested ratio to the available height.
+        assert!(fraction > 0.55);
+        assert!(app.save_to(&project_file));
+        let mut restored = SleuthreApp::default();
+        restored.restore_workspace(file);
+        let ctx = egui::Context::default();
+        draw(&mut restored, &ctx, 1320.0, vec![]);
+        assert!(restored.project.is_none());
+        assert_eq!(restored.dock_state.iter_all_tabs().count(), 1);
+        restored.load_project_from_path(&project_file);
+        draw(&mut restored, &ctx, 1320.0, vec![]);
+        assert_eq!(restored.workspace.layouts.active, "Analysis");
+        draw(&mut restored, &ctx, 1320.0, vec![]);
+        let reopened = bounds(&restored);
+        assert!(
+            original.min.distance(reopened.min) < 2.0 && original.max.distance(reopened.max) < 2.0,
+            "{original:?} vs {reopened:?}"
+        );
+        assert_eq!(restored.active_tab, Tab::Strings);
+        let tree = restored.dock_state.main_surface();
+        let egui_dock::Node::Vertical(split) = &tree[egui_dock::NodeIndex::root().left()] else {
+            panic!()
+        };
+        assert!(
+            (split.fraction - fraction).abs() < 0.01,
+            "expected {fraction}, got {}",
+            split.fraction
+        );
+        let path = restored.dock_state.find_tab(&Tab::Strings).unwrap();
+        assert_eq!(
+            restored.dock_state.leaf(path.node_path()).unwrap().tabs,
+            [Tab::HexView, Tab::Strings]
+        );
+        assert_ne!(
+            restored
+                .dock_state
+                .find_tab(&Tab::EditHistory)
+                .unwrap()
+                .surface
+                .0,
+            0
+        );
     }
 
     fn compare_key() -> egui::Event {

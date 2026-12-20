@@ -9,6 +9,7 @@ use crate::dialogs::locations::List;
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
 use crate::views::functions::{Category, FunctionOptions, Sort};
 use crate::views::preview;
+use crate::workspace::layouts::{PRESETS, SHORTCUTS};
 
 const COMPARE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::F5);
@@ -139,6 +140,7 @@ impl eframe::App for SleuthreApp {
         self.poll_load();
         self.poll_triage_export();
         self.poll_reanalysis();
+        self.restore_layout(&ctx);
 
         if self.trigger_decompile {
             self.focus_or_open_tab(Tab::Decompiler);
@@ -246,6 +248,14 @@ impl eframe::App for SleuthreApp {
             let editing_text = ctx.text_edit_focused()
                 || self.command_bar_active
                 || egui::Popup::is_any_open(&ctx);
+            if !editing_text && self.project.is_some() {
+                for (shortcut, name) in SHORTCUTS.iter().zip(PRESETS) {
+                    if ctx.input_mut(|i| i.consume_shortcut(shortcut)) {
+                        self.switch_layout(name, &ctx);
+                        break;
+                    }
+                }
+            }
             if !editing_text
                 && self.project.is_some()
                 && ctx.input_mut(|i| {
@@ -387,6 +397,8 @@ impl eframe::App for SleuthreApp {
         }
         // Windows / areas / overlays render on the context, independent of the
         // panel layout.
+        self.track_layout(&ctx);
+        self.show_layout_dialog(&ctx);
         self.show_shortcuts(&ctx);
         if self.workspace.pending.is_none() {
             self.show_modals(&ctx);
@@ -947,6 +959,7 @@ impl SleuthreApp {
                         CommandBarResultKind::Import => ("Import", self.syntax.keyword),
                         CommandBarResultKind::Export => ("Export", self.syntax.number),
                         CommandBarResultKind::StringRef => ("String", self.syntax.string),
+                        CommandBarResultKind::Layout(_) => ("Layout", self.syntax.link),
                         CommandBarResultKind::View(_) => ("View", self.syntax.link),
                         CommandBarResultKind::Action(_) => ("Command", self.syntax.keyword),
                     };
@@ -979,7 +992,9 @@ impl SleuthreApp {
             && let Some(result) = self.command_bar_results.get(self.command_bar_selected)
             && !matches!(
                 result.kind,
-                CommandBarResultKind::Action(_) | CommandBarResultKind::View(_)
+                CommandBarResultKind::Action(_)
+                    | CommandBarResultKind::View(_)
+                    | CommandBarResultKind::Layout(_)
             )
         {
             ui.separator();
@@ -1014,6 +1029,7 @@ impl SleuthreApp {
             CommandBarResultKind::View(tab) => {
                 self.focus_or_open_tab(tab);
             }
+            CommandBarResultKind::Layout(name) => self.switch_layout(&name, ctx),
             CommandBarResultKind::Action(action) => self.execute_command_action(action, ctx),
         }
     }
@@ -1058,6 +1074,18 @@ impl SleuthreApp {
         let action_query = query.strip_prefix('>').unwrap_or(query).trim();
         if action_query.is_empty() && !query.starts_with('>') {
             return;
+        }
+        if self.project.is_some() && query.starts_with('>') && !action_query.is_empty() {
+            for name in self.workspace.layouts.names() {
+                let label = format!("Layout · {name}");
+                if fuzzy_match(&label, action_query) {
+                    self.command_bar_results.push(CommandBarResult {
+                        label,
+                        address: 0,
+                        kind: CommandBarResultKind::Layout(name.into()),
+                    });
+                }
+            }
         }
         for (label, action, requires_project) in [
             ("Open Binary", CommandAction::OpenBinary, false),
@@ -1591,6 +1619,9 @@ impl SleuthreApp {
                     ui.close();
                 }
             });
+            if self.project.is_some() {
+                self.layout_menu(ui);
+            }
         });
     }
 
@@ -1835,8 +1866,8 @@ impl SleuthreApp {
 
     fn show_inspector(&mut self, ui: &mut egui::Ui) {
         let mut open = true;
-        egui::Panel::right("selection_inspector")
-            .default_size(245.0)
+        let panel = egui::Panel::right(("selection_inspector", self.workspace.layouts.revision))
+            .default_size(self.workspace.layouts.sizes[1])
             .min_size(200.0)
             .max_size(ui.available_width() - 400.0)
             .resizable(true)
@@ -1967,6 +1998,7 @@ impl SleuthreApp {
                     }
                 });
             });
+        self.workspace.layouts.sizes[1] = panel.response.rect.width();
         if !open {
             self.workspace.inspector = false;
             self.store_workspace();
@@ -2220,9 +2252,10 @@ impl SleuthreApp {
     }
 
     fn show_bottom_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("bottom_panel")
+        let panel = egui::Panel::bottom(("bottom_panel", self.workspace.layouts.revision))
             .resizable(true)
-            .default_size(self.output_panel_height)
+            .default_size(self.workspace.layouts.sizes[2])
+            .max_size((ui.available_height() - 180.0).max(80.0))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -2277,6 +2310,7 @@ impl SleuthreApp {
                     });
                 });
             });
+        self.workspace.layouts.sizes[2] = panel.response.rect.height();
     }
 
     fn execute_command(&mut self) {
@@ -2524,9 +2558,9 @@ impl SleuthreApp {
         }
         let old_widths = self.function_widths;
         let mut changed = false;
-        egui::Panel::left("left_panel")
+        let panel = egui::Panel::left(("left_panel", self.workspace.layouts.revision))
             .resizable(true)
-            .default_size(350.0)
+            .default_size(self.workspace.layouts.sizes[0])
             .min_size(250.0)
             .max_size((ui.available_width() - 440.0).max(250.0))
             .show(ui, |ui| {
@@ -2683,7 +2717,8 @@ impl SleuthreApp {
                     self.jump_to(addr);
                 }
             });
-        self.update_function_preferences(ui.ctx(), changed || old_widths != self.function_widths);
+        self.workspace.layouts.sizes[0] = panel.response.rect.width();
+        self.update_workspace_preferences(ui.ctx(), changed || old_widths != self.function_widths);
     }
 
     fn show_bookmarks(
