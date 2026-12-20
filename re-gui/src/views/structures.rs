@@ -11,22 +11,6 @@ use crate::app::{SleuthreApp, Tab};
 use crate::layout::truncate_str;
 use crate::theme::SyntaxColors;
 
-/// Drop cached decompilation only for functions that the dependency graph
-/// records as referencing this type. Falls back to a full clear if the graph
-/// has no entry — that case is conservative and matches the legacy behavior.
-fn invalidate_type(project: &mut Project, type_name: &str) {
-    project.mark_edited();
-    let dependents = project.cache_deps.dependents_of_type(type_name);
-    if dependents.is_empty() {
-        project.decompilation_cache.clear();
-        return;
-    }
-    for addr in dependents {
-        project.decompilation_cache.remove(&addr);
-        project.cache_deps.forget(addr);
-    }
-}
-
 fn compact(text: &str) -> String {
     truncate_str(text, 96).replace(['\n', '\r', '\t'], " ")
 }

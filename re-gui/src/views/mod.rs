@@ -8,6 +8,7 @@ pub(crate) mod debugger;
 mod decompiler;
 mod diff;
 mod disassembly;
+pub(crate) mod edit_history;
 mod entropy;
 mod exports;
 pub(crate) mod functions;

@@ -248,15 +248,11 @@ impl SleuthreApp {
             let index = match change {
                 Change::Save(o) => {
                     if let Some(i) = editor.index {
-                        if let Some(current) = project.struct_overlays.get_mut(i) {
+                        if let Some(current) = project.struct_overlays.get(i) {
                             reset = current.address != o.address
                                 || current.type_name != o.type_name
                                 || current.count != o.count;
-                            if reset || current.label != o.label {
-                                *current = o;
-                                project.mark_edited();
-                                project.sync_overlay_globals();
-                            }
+                            project.update_struct_overlay(i, o);
                         }
                         i
                     } else {

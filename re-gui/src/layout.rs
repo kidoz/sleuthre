@@ -42,6 +42,10 @@ const HISTORY_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
 );
 const BOOKMARK_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D);
+const EDIT_HISTORY_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::U,
+);
 const UNDO_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
 const REDO_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
@@ -77,6 +81,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
                 | Tab::Exports
                 | Tab::HexView
                 | Tab::DataInspector
+                | Tab::EditHistory
         ); 2]
     }
 
@@ -104,6 +109,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
             Tab::Diff => self.app.show_diff(ui),
             Tab::Archives => self.app.show_archives(ui),
             Tab::DataInspector => self.app.show_data_inspector(ui),
+            Tab::EditHistory => self.app.show_edit_history(ui),
             Tab::SourceCompare => self.app.show_source_compare(ui),
             Tab::Tabular => self.app.show_tabular_data(ui),
             Tab::ImagePreview => {
@@ -223,6 +229,10 @@ impl eframe::App for SleuthreApp {
             {
                 self.annotations.open();
             } else if self.project.is_some()
+                && ctx.input_mut(|i| i.consume_shortcut(&EDIT_HISTORY_SHORTCUT))
+            {
+                self.focus_or_open_tab(Tab::EditHistory);
+            } else if self.project.is_some()
                 && ctx.input_mut(|i| i.consume_shortcut(&BOOKMARKS_SHORTCUT))
             {
                 self.locations.open(List::Bookmarks);
@@ -283,6 +293,13 @@ impl eframe::App for SleuthreApp {
             {
                 self.open_comment(address);
             }
+            if !editing_text {
+                if ctx.input_mut(|i| i.consume_shortcut(&REDO_SHORTCUT)) {
+                    self.history_step(true);
+                } else if ctx.input_mut(|i| i.consume_shortcut(&UNDO_SHORTCUT)) {
+                    self.history_step(false);
+                }
+            }
             ctx.input(|i| {
                 if !editing_text
                     && self.project.is_some()
@@ -321,24 +338,6 @@ impl eframe::App for SleuthreApp {
                             self.xref_address = Some(address);
                         }
                     }
-                }
-                if !editing_text
-                    && i.modifiers.command
-                    && !i.modifiers.shift
-                    && i.key_pressed(egui::Key::Z)
-                    && let Some(ref mut project) = self.project
-                    && let Some(msg) = project.undo()
-                {
-                    self.output.push_str(&format!("{}\n", msg));
-                }
-                if !editing_text
-                    && i.modifiers.command
-                    && i.modifiers.shift
-                    && i.key_pressed(egui::Key::Z)
-                    && let Some(ref mut project) = self.project
-                    && let Some(msg) = project.redo()
-                {
-                    self.output.push_str(&format!("{}\n", msg));
                 }
                 if !editing_text
                     && i.modifiers.alt
@@ -611,24 +610,7 @@ impl SleuthreApp {
                 }
                 ui.separator();
                 if wide {
-                    let can_undo = self.project.as_ref().is_some_and(|p| p.can_undo());
-                    let can_redo = self.project.as_ref().is_some_and(|p| p.can_redo());
-                    if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo"))
-                        .clicked()
-                        && let Some(ref mut project) = self.project
-                        && let Some(msg) = project.undo()
-                    {
-                        self.output.push_str(&format!("{}\n", msg));
-                    }
-                    if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo"))
-                        .clicked()
-                        && let Some(ref mut project) = self.project
-                        && let Some(msg) = project.redo()
-                    {
-                        self.output.push_str(&format!("{}\n", msg));
-                    }
+                    self.history_buttons(ui, false);
                     ui.separator();
                 }
                 if !narrow {
@@ -1142,6 +1124,7 @@ impl SleuthreApp {
             Tab::Bytecode,
             Tab::Debugger,
             Tab::InferenceEvidence,
+            Tab::EditHistory,
         ] {
             let label = tab.to_string();
             if fuzzy_match(&label, view_query) {
@@ -1150,6 +1133,41 @@ impl SleuthreApp {
                     address: tab as u64,
                     kind: CommandBarResultKind::View(tab),
                 });
+            }
+        }
+    }
+
+    fn history_buttons(&mut self, ui: &mut egui::Ui, menu: bool) {
+        let enabled = !self.any_modal_active();
+        for (redo, label, shortcut) in [
+            (false, "Undo", UNDO_SHORTCUT),
+            (true, "Redo", REDO_SHORTCUT),
+        ] {
+            let item = self.project.as_ref().and_then(|p| {
+                if redo {
+                    p.redo_stack.last()
+                } else {
+                    p.undo_stack.last()
+                }
+            });
+            let mut button = egui::Button::new(label);
+            if menu {
+                button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+            }
+            let response = ui.add_enabled(enabled && item.is_some(), button);
+            if let Some(cmd) = item {
+                response.clone().on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "{label} {}",
+                        crate::views::edit_history::title(cmd)
+                    ));
+                });
+            }
+            if response.clicked() {
+                self.history_step(redo);
+                if menu {
+                    ui.close();
+                }
             }
         }
     }
@@ -1221,6 +1239,19 @@ impl SleuthreApp {
                 }
             });
             ui.menu_button("Edit", |ui| {
+                self.history_buttons(ui, true);
+                if ui
+                    .add_enabled(
+                        self.project.is_some(),
+                        egui::Button::new("Edit History")
+                            .shortcut_text(ctx.format_shortcut(&EDIT_HISTORY_SHORTCUT)),
+                    )
+                    .clicked()
+                {
+                    self.focus_or_open_tab(Tab::EditHistory);
+                    ui.close();
+                }
+                ui.separator();
                 let address = self.selected_address();
                 if ui
                     .add_enabled(
@@ -1527,6 +1558,7 @@ impl SleuthreApp {
                             Tab::Signatures,
                             Tab::Diff,
                             Tab::InferenceEvidence,
+                            Tab::EditHistory,
                         ][..],
                     ),
                     (
@@ -3475,6 +3507,8 @@ fn undo_command_to_events(
     use re_core::project::UndoCommand;
     let mut first = None;
     let (kind, payload) = match cmd {
+        // Type-library commands are local. Peers have no review protocol for them.
+        UndoCommand::TypeEdit(_) => return None.into_iter().chain(None),
         UndoCommand::Rename {
             address,
             old_name,
@@ -3588,14 +3622,12 @@ fn undo_command_to_events(
             }),
         ),
     };
-    first
-        .into_iter()
-        .chain(std::iter::once(re_core::collab::CollabEvent {
-            kind: kind.into(),
-            author: "local".into(),
-            seq: 0,
-            payload,
-        }))
+    first.into_iter().chain(Some(re_core::collab::CollabEvent {
+        kind: kind.into(),
+        author: "local".into(),
+        seq: 0,
+        payload,
+    }))
 }
 
 /// Import symbols from a file, applying renames and comments to the project.

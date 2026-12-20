@@ -338,14 +338,29 @@ pub(crate) fn highlighted_text(
     if range.is_empty() {
         return egui::text::LayoutJob::simple_singleline(text, font, color);
     }
+    let mut job = egui::text::LayoutJob::default();
+    append_highlighted(&mut job, &text, range, font, color, syntax);
+    job
+}
+
+pub(crate) fn append_highlighted(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    range: Range<usize>,
+    font: egui::FontId,
+    color: egui::Color32,
+    syntax: &SyntaxColors,
+) {
     let plain = egui::TextFormat::simple(font.clone(), color);
+    if range.is_empty() {
+        job.append(text, 0.0, plain);
+        return;
+    }
     let mut emphasis = egui::TextFormat::simple(font, syntax.text);
     emphasis.background = syntax.label.gamma_multiply(0.30);
-    let mut job = egui::text::LayoutJob::default();
     job.append(&text[..range.start], 0.0, plain.clone());
     job.append(&text[range.clone()], 0.0, emphasis);
     job.append(&text[range.end..], 0.0, plain);
-    job
 }
 
 const GUTTER: f32 = 23.0;

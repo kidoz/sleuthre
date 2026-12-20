@@ -1,7 +1,9 @@
 mod decompile;
 mod merge;
 mod review;
+mod type_edits;
 pub use merge::{MergeConflict, MergeResult, MergeReview, MergeSide, merge_jsonl_3way};
+pub use type_edits::TypeEdit;
 
 use crate::Result;
 use crate::analysis::constants::ConstantScanner;
@@ -99,6 +101,7 @@ pub struct ReviewedAction {
 /// A reversible command for the undo/redo system.
 #[derive(Debug, Clone)]
 pub enum UndoCommand {
+    TypeEdit(Box<TypeEdit>),
     SetBookmark {
         address: u64,
         before: Option<String>,
@@ -263,7 +266,8 @@ pub struct Project {
     pub struct_candidates: Vec<StructCandidate>,
     /// Global-variable addresses synthesized from [`Self::struct_overlays`],
     /// tracked so a removed overlay can retract exactly what it added.
-    overlay_derived_globals: Vec<u64>,
+    /// The flag records whether the accompanying annotation is also ours.
+    overlay_derived_globals: BTreeMap<u64, bool>,
 }
 
 /// Tracks which functions a cached decompilation depends on so a single edit
@@ -360,7 +364,7 @@ impl CacheDependencyGraph {
 }
 
 /// A named struct/type applied to a memory address, optionally as an array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructOverlay {
     pub address: u64,
     pub type_name: String,
@@ -446,7 +450,7 @@ impl Project {
             struct_overlays: Vec::new(),
             debug_profiles: Vec::new(),
             struct_candidates: Vec::new(),
-            overlay_derived_globals: Vec::new(),
+            overlay_derived_globals: BTreeMap::new(),
         }
     }
 
@@ -527,6 +531,7 @@ impl Project {
     fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> String {
         self.mark_edited();
         match cmd {
+            UndoCommand::TypeEdit(edit) => self.apply_type_edit(edit, undo),
             UndoCommand::Rename {
                 address,
                 old_name,
@@ -799,23 +804,6 @@ impl Project {
         }
     }
 
-    /// Add a struct overlay and make it visible to analysis.
-    pub fn add_struct_overlay(&mut self, overlay: StructOverlay) {
-        self.mark_edited();
-        self.struct_overlays.push(overlay);
-        self.sync_overlay_globals();
-    }
-
-    /// Remove the overlay at `index` (no-op when out of range) and refresh the
-    /// derived globals.
-    pub fn remove_struct_overlay(&mut self, index: usize) {
-        if index < self.struct_overlays.len() {
-            self.mark_edited();
-            self.struct_overlays.remove(index);
-            self.sync_overlay_globals();
-        }
-    }
-
     /// Project each struct overlay into a typed, named global variable and a
     /// type annotation, so an overlay actually reaches the decompiler: a bare
     /// constant at the overlay address renders as its label instead of a raw
@@ -829,21 +817,29 @@ impl Project {
     /// Invalidates cached pseudocode, since existing output may render the
     /// affected addresses as bare constants.
     pub fn sync_overlay_globals(&mut self) {
-        self.derive_overlay_globals();
+        self.derive_overlay_globals(false);
         self.decompilation_cache.clear();
         self.cache_deps = CacheDependencyGraph::default();
     }
 
     /// The projection itself, without cache invalidation — used on load, where
     /// the restored cache was already produced with these overlays applied.
-    fn derive_overlay_globals(&mut self) {
+    fn derive_overlay_globals(&mut self, loading: bool) {
         use crate::types::{TypeAnnotation, TypeRef, VariableInfo, VariableLocation};
 
         // Drop globals/annotations previously derived from overlays.
         let owned = std::mem::take(&mut self.overlay_derived_globals);
-        for addr in owned {
-            self.types.global_variables.remove(&addr);
-            self.types.annotations.remove(&addr);
+        for (addr, owns_annotation) in owned {
+            if let Some(global) = self.types.global_variables.remove(&addr)
+                && owns_annotation
+                && self
+                    .types
+                    .annotations
+                    .get(&addr)
+                    .is_some_and(|ann| ann.name == global.name && ann.type_ref == global.type_ref)
+            {
+                self.types.annotations.remove(&addr);
+            }
         }
 
         for overlay in &self.struct_overlays {
@@ -867,15 +863,22 @@ impl Project {
                     location: VariableLocation::Address(overlay.address),
                 },
             );
-            self.types.annotations.insert(
-                overlay.address,
-                TypeAnnotation {
-                    address: overlay.address,
-                    type_ref,
-                    name: overlay.label.clone(),
-                },
-            );
-            self.overlay_derived_globals.push(overlay.address);
+            // Saved projects include derived annotations. During editing even
+            // an identical annotation predating the overlay belongs to the user.
+            let owned = match self.types.annotations.entry(overlay.address) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(TypeAnnotation {
+                        address: overlay.address,
+                        type_ref,
+                        name: overlay.label.clone(),
+                    });
+                    true
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    loading && slot.get().name == overlay.label && slot.get().type_ref == type_ref
+                }
+            };
+            self.overlay_derived_globals.insert(overlay.address, owned);
         }
     }
 
@@ -1217,7 +1220,7 @@ impl Project {
             // are skipped — they are re-derived on load, so persisting them
             // would strand copies when the overlay is later removed.
             for (&addr, var) in &self.types.global_variables {
-                if self.overlay_derived_globals.contains(&addr) {
+                if self.overlay_derived_globals.contains_key(&addr) {
                     continue;
                 }
                 db.save_global_variable(addr, var)?;
@@ -1383,7 +1386,7 @@ impl Project {
         project.struct_candidates = db.load_struct_candidates()?;
 
         // Re-derive overlay globals (they are deliberately not persisted).
-        project.derive_overlay_globals();
+        project.derive_overlay_globals(true);
 
         // Restore class metadata.
         project.types.classes = db.load_classes()?;

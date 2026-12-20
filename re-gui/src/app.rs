@@ -65,6 +65,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) annotations: crate::dialogs::annotations::Annotations,
     pub(crate) locations: crate::dialogs::locations::Locations,
 
+    pub(crate) edit_history: crate::views::edit_history::History,
     pub(crate) structures: crate::views::structures::Browser,
     pub(crate) call_graph_filter: String,
     pub(crate) xref_browser: crate::views::xrefs::Browser,
@@ -396,6 +397,7 @@ pub(crate) enum Tab {
     Debugger,
     InferenceEvidence,
     Triage,
+    EditHistory,
 }
 
 impl std::fmt::Display for Tab {
@@ -412,6 +414,7 @@ impl std::fmt::Display for Tab {
             Tab::CallGraph => write!(f, "Call Graph"),
             Tab::Xrefs => write!(f, "Cross References"),
             Tab::Triage => write!(f, "Triage"),
+            Tab::EditHistory => write!(f, "Edit History"),
             Tab::Entropy => write!(f, "Entropy"),
             Tab::Signatures => write!(f, "Signatures"),
             Tab::Diff => write!(f, "Binary Diff"),
@@ -571,6 +574,7 @@ impl Default for SleuthreApp {
             search: Default::default(),
             annotations: Default::default(),
             locations: Default::default(),
+            edit_history: Default::default(),
             structures: Default::default(),
             call_graph_filter: String::new(),
             xref_browser: Default::default(),
@@ -948,6 +952,7 @@ impl SleuthreApp {
                     self.export_browser = Default::default();
                     self.hex_view = Default::default();
                     self.search = Default::default();
+                    self.edit_history = Default::default();
                     self.structures = Default::default();
                     self.data_inspector = Default::default();
                     self.annotations = Default::default();
@@ -1120,6 +1125,7 @@ impl SleuthreApp {
         self.export_browser = Default::default();
         self.hex_view = Default::default();
         self.search = Default::default();
+        self.edit_history = Default::default();
         self.structures = Default::default();
         self.data_inspector = Default::default();
         self.annotations = Default::default();
@@ -2789,6 +2795,128 @@ mod tests {
             *modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
         }
         event
+    }
+
+    #[test]
+    fn edit_history_filtered_range_requires_confirmation_and_preserves_cursor() {
+        use re_core::project::UndoCommand;
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let address = app.cursor();
+        let p = app.project.as_mut().unwrap();
+        p.create_type(re_core::types::CompoundType::Struct {
+            name: "Résumé".into(),
+            fields: vec![],
+            size: 0,
+        });
+        p.execute(UndoCommand::Comment {
+            address,
+            old_comment: None,
+            new_comment: Some("review".into()),
+        });
+        p.execute(UndoCommand::AddTag {
+            address,
+            tag: "seen".into(),
+        });
+        draw(&mut app, &ctx, 800.0, vec![location_shortcut(egui::Key::U)]);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        click(&mut app, &ctx, "Find edit, name, address or value…");
+        let filtered = draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("RÉSUMÉ".into())],
+        );
+        assert!(graph_text(&filtered, "1 of 3 edits").is_some());
+        click(&mut app, &ctx, "Undo 3 edits…");
+        click(&mut app, &ctx, "Cancel");
+        assert_eq!(app.project.as_ref().unwrap().undo_stack.len(), 3);
+        click(&mut app, &ctx, "Undo 3 edits…");
+        click(&mut app, &ctx, "Confirm undo");
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.redo_stack.len(), 3);
+        assert!(!p.types.types.contains_key("Résumé"));
+        assert!(!p.comments.contains_key(&address));
+        click(&mut app, &ctx, "Redo this edit");
+        assert!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .types
+                .types
+                .contains_key("Résumé")
+        );
+        click(&mut app, &ctx, "Redo next");
+        assert_eq!(app.project.as_ref().unwrap().comments[&address], "review");
+        assert_eq!(app.cursor(), address);
+    }
+
+    #[test]
+    fn edit_history_shortcuts_restore_field_and_overlay() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        let size = |app: &SleuthreApp| {
+            let re_core::types::CompoundType::Struct { size, .. } =
+                &app.project.as_ref().unwrap().types.types["Header"]
+            else {
+                panic!()
+            };
+            *size
+        };
+        click(&mut app, &ctx, "+ Add Field");
+        click(&mut app, &ctx, "uint16_t");
+        click(&mut app, &ctx, "Save field");
+        assert_eq!(size(&app), 14);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let mut undo = press(egui::Key::Z);
+        if let egui::Event::Key { modifiers, .. } = &mut undo {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+        draw(&mut app, &ctx, 800.0, vec![undo.clone()]);
+        assert_eq!(size(&app), 12);
+        draw(&mut app, &ctx, 800.0, vec![location_shortcut(egui::Key::Z)]);
+        assert_eq!(size(&app), 14);
+        app.focus_or_open_tab(Tab::EditHistory);
+        click(&mut app, &ctx, "Find edit, name, address or value…");
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("Header".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![undo]);
+        assert_eq!(size(&app), 14);
+        click(&mut app, &ctx, "Undo last");
+        click(&mut app, &ctx, "Undo last");
+        assert!(app.project.as_ref().unwrap().struct_overlays.is_empty());
+        click(&mut app, &ctx, "Redo next");
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.types.global_variables[&0x140002000].name, "sample");
+        assert_eq!(size(&app), 12);
+    }
+
+    #[test]
+    fn edit_history_new_edit_replaces_redo_and_saved_project_reopens_without_history() {
+        let mut app = structures_fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::EditHistory);
+        click(&mut app, &ctx, "Undo last");
+        click(&mut app, &ctx, "Undone 1");
+        let p = app.project.as_mut().unwrap();
+        p.rename_type("Header", "Packet");
+        assert!(p.redo_stack.is_empty());
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "Undone 0").is_some());
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("history.slre");
+        app.project.as_mut().unwrap().save(&file).unwrap();
+        let loaded = Project::load(&file).unwrap();
+        assert!(loaded.types.types.contains_key("Packet"));
+        assert!(loaded.undo_stack.is_empty() && loaded.redo_stack.is_empty());
+        app.set_project(loaded);
+        app.focus_or_open_tab(Tab::EditHistory);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "No undoable edits yet.").is_some());
     }
 
     #[test]

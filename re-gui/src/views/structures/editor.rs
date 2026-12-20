@@ -2,7 +2,7 @@ use eframe::egui;
 use re_core::project::Project;
 use re_core::types::{CompoundType, PrimitiveType, StructField, TypeRef, parse_type_str};
 
-use super::{compact, fields, invalidate_type, members, width};
+use super::{compact, fields, members, width};
 use crate::app::SleuthreApp;
 
 fn parse_offset(text: &str) -> Option<usize> {
@@ -238,7 +238,7 @@ impl Draft {
             }
             if self.index.is_some() && !stale {
                 ui.menu_button(format!("Remove {noun}…"), |ui| {
-                    ui.weak("This cannot be undone.");
+                    ui.weak("Undo restores this member.");
                     if ui.button("Confirm removal").clicked() {
                         self.change = Some(Change::Remove);
                         self.finished = true;
@@ -253,53 +253,18 @@ impl Draft {
         if project.edit_generation() != self.generation {
             return None;
         }
-        let ty = project.types.types.get_mut(&self.owner)?;
-        let change = self.change.take()?;
-        let selected = match ty {
-            CompoundType::Struct { fields, size, .. }
-            | CompoundType::Union { fields, size, .. } => {
-                match change {
-                    Change::Field(field, end) => {
-                        let offset = field.offset;
-                        let name = field.name.clone();
-                        if let Some(i) = self.index {
-                            *fields.get_mut(i)? = field;
-                        } else {
-                            fields.push(field);
-                        }
-                        // Imported sizes can include padding. Never silently shrink the declared layout.
-                        *size = (*size).max(end);
-                        fields.sort_by_key(|f| f.offset);
-                        fields
-                            .iter()
-                            .position(|f| f.offset == offset && f.name == name)
-                    }
-                    Change::Remove => {
-                        fields.remove(self.index.filter(|&i| i < fields.len())?);
-                        None
-                    }
-                    _ => return None,
-                }
+        let selected = match self.change.take()? {
+            Change::Field(field, end) => {
+                project.edit_field(&self.owner, self.index, Some((field, end)))
             }
-            CompoundType::Enum { variants, .. } => match change {
-                Change::Variant(key, val) => {
-                    if let Some(i) = self.index {
-                        *variants.get_mut(i)? = (key, val);
-                        Some(i)
-                    } else {
-                        variants.push((key, val));
-                        Some(variants.len() - 1)
-                    }
-                }
-                Change::Remove => {
-                    variants.remove(self.index.filter(|&i| i < variants.len())?);
-                    None
-                }
-                _ => return None,
+            Change::Variant(key, val) => {
+                project.edit_variant(&self.owner, self.index, Some((key, val)))
+            }
+            Change::Remove => match project.types.get_type(&self.owner)? {
+                CompoundType::Enum { .. } => project.edit_variant(&self.owner, self.index, None),
+                _ => project.edit_field(&self.owner, self.index, None),
             },
-            _ => return None,
         };
-        invalidate_type(project, &self.owner);
         Some(selected)
     }
 }
@@ -353,7 +318,7 @@ impl Dialog {
         if let Operation::Delete(name) = &self.operation {
             ui.heading("Delete type");
             ui.label(format!(
-                "Remove {} from the project? This cannot be undone.",
+                "Remove {} from the project? Undo restores the definition.",
                 compact(name)
             ));
             let in_use = project.struct_overlays.iter().any(|o| o.type_name == *name)
@@ -467,12 +432,12 @@ impl SleuthreApp {
         if modal.inner {
             let name = dialog.name.trim().to_owned();
             match &dialog.operation {
-                Operation::CreateStruct => project.types.add_type(CompoundType::Struct {
+                Operation::CreateStruct => project.create_type(CompoundType::Struct {
                     name: name.clone(),
                     size: 0,
                     fields: vec![],
                 }),
-                Operation::CreateEnum(rows) => project.types.add_type(CompoundType::Enum {
+                Operation::CreateEnum(rows) => project.create_type(CompoundType::Enum {
                     name: name.clone(),
                     size: 4,
                     variants: rows
@@ -480,22 +445,9 @@ impl SleuthreApp {
                         .filter_map(|(k, v)| Some((k.trim().into(), v.trim().parse().ok()?)))
                         .collect(),
                 }),
-                Operation::Rename(old) => {
-                    if project.types.rename_type(old, &name) {
-                        for overlay in &mut project.struct_overlays {
-                            if overlay.type_name == *old {
-                                overlay.type_name.clone_from(&name);
-                            }
-                        }
-                        project.sync_overlay_globals();
-                    }
-                }
-                Operation::Delete(old) => {
-                    project.types.remove_type(old);
-                    project.types.classes.remove(old);
-                }
+                Operation::Rename(old) => project.rename_type(old, &name),
+                Operation::Delete(old) => project.delete_type(old),
             }
-            invalidate_type(project, &name);
             self.structures.dialog = None;
             self.structures.show_type(project, &name);
         } else if modal.should_close() {

@@ -336,16 +336,13 @@ impl SleuthreApp {
                                 },
                                 vtable_address: addr,
                             };
-                            project.mark_edited();
-                            project.types.classes.insert(type_name.clone(), info);
-                            project.decompilation_cache.clear();
+                            project.set_class_info(&type_name, Some(info));
                         }
                         self.class_edit_active = false;
                     }
                     if ui.button("Remove Class Metadata").clicked() {
                         if let Some(ref mut project) = self.project {
-                            project.mark_edited();
-                            project.types.classes.remove(&type_name);
+                            project.set_class_info(&type_name, None);
                         }
                         self.class_edit_active = false;
                     }

@@ -59,7 +59,7 @@ impl PrimitiveType {
 }
 
 /// A field within a struct or union
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructField {
     pub name: String,
     pub type_ref: TypeRef,
@@ -257,7 +257,7 @@ pub struct SourceLineInfo {
 }
 
 /// Class-level metadata for a struct treated as a C++ class.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassInfo {
     /// Name of the base class (must exist in `types` as a Struct).
     pub base: Option<String>,
@@ -304,6 +304,18 @@ impl TypeManager {
     /// Rename a definition and its uses, including nested declarators and class metadata.
     /// Reject collisions before changing any references.
     pub fn rename_type(&mut self, old: &str, new: &str) -> bool {
+        if !self.rename_definition(old, new) {
+            return false;
+        }
+        self.visit_references(new, |name| {
+            if name == old {
+                *name = new.into();
+            }
+        });
+        true
+    }
+
+    pub(crate) fn rename_definition(&mut self, old: &str, new: &str) -> bool {
         if new.trim().is_empty() || self.types.contains_key(new) || self.classes.contains_key(new) {
             return false;
         }
@@ -320,59 +332,71 @@ impl TypeManager {
         if let Some(class) = self.classes.remove(old) {
             self.classes.insert(new.into(), class);
         }
-        for info in self.classes.values_mut() {
-            if info.base.as_deref() == Some(old) {
-                info.base = Some(new.into());
-            }
-        }
-        fn update(ty: &mut TypeRef, old: &str, new: &str) {
+        true
+    }
+
+    /// Visit the renamed definition first so its change of sort position in
+    /// either BTreeMap cannot affect the order of the other references.
+    pub(crate) fn visit_references(&mut self, owner: &str, mut visit: impl FnMut(&mut String)) {
+        fn walk(ty: &mut TypeRef, visit: &mut impl FnMut(&mut String)) {
             match ty {
-                TypeRef::Named(name) if name == old => *name = new.into(),
+                TypeRef::Named(name) => visit(name),
                 TypeRef::Array { element: t, .. }
                 | TypeRef::Pointer(t)
                 | TypeRef::Const(t)
-                | TypeRef::Volatile(t) => update(t, old, new),
+                | TypeRef::Volatile(t) => walk(t, visit),
                 TypeRef::FunctionPointer {
                     return_type,
                     params,
                     ..
                 } => {
-                    update(return_type, old, new);
+                    walk(return_type, visit);
                     for p in params {
-                        update(p, old, new);
+                        walk(p, visit);
                     }
                 }
-                _ => {}
+                TypeRef::Primitive(_) => {}
             }
         }
-        for ty in self.types.values_mut() {
-            match ty {
-                CompoundType::Struct { fields, .. } | CompoundType::Union { fields, .. } => {
-                    for f in fields {
-                        update(&mut f.type_ref, old, new);
-                    }
+        for own in [true, false] {
+            for (name, info) in &mut self.classes {
+                if (name == owner) == own
+                    && let Some(base) = &mut info.base
+                {
+                    visit(base);
                 }
-                CompoundType::Typedef { target, .. } => update(target, old, new),
-                CompoundType::Enum { .. } => {}
+            }
+            for (name, ty) in &mut self.types {
+                if (name == owner) != own {
+                    continue;
+                }
+                match ty {
+                    CompoundType::Struct { fields, .. } | CompoundType::Union { fields, .. } => {
+                        for f in fields {
+                            walk(&mut f.type_ref, &mut visit);
+                        }
+                    }
+                    CompoundType::Typedef { target, .. } => walk(target, &mut visit),
+                    CompoundType::Enum { .. } => {}
+                }
             }
         }
         for ann in self.annotations.values_mut() {
-            update(&mut ann.type_ref, old, new);
+            walk(&mut ann.type_ref, &mut visit);
         }
         for var in self
             .global_variables
             .values_mut()
             .chain(self.local_variables.values_mut().flatten())
         {
-            update(&mut var.type_ref, old, new);
+            walk(&mut var.type_ref, &mut visit);
         }
         for sig in self.function_signatures.values_mut() {
-            update(&mut sig.return_type, old, new);
+            walk(&mut sig.return_type, &mut visit);
             for param in &mut sig.parameters {
-                update(&mut param.type_ref, old, new);
+                walk(&mut param.type_ref, &mut visit);
             }
         }
-        true
     }
 
     pub fn add_struct_field(&mut self, struct_name: &str, field: StructField) {
