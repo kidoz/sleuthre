@@ -963,7 +963,12 @@ fn collect_used_labels(stmts: &[HlilStmt], used: &mut HashSet<u64>) {
 }
 
 /// Post-pass: fold `result = expr; return;` into `return expr;`.
+#[cfg(test)]
 fn fold_return_values(stmts: &mut Vec<HlilStmt>) {
+    fold_register_returns(stmts, "result")
+}
+
+fn fold_register_returns(stmts: &mut Vec<HlilStmt>, register: &str) {
     let mut i = 0;
     while i + 1 < stmts.len() {
         let should_fold = {
@@ -972,7 +977,10 @@ fn fold_return_values(stmts: &mut Vec<HlilStmt>) {
                 ..
             } = stmts[i].statement()
             {
-                name.starts_with("result")
+                (name == register
+                    || name
+                        .strip_prefix(register)
+                        .is_some_and(|suffix| suffix.starts_with('_')))
                     && matches!(stmts[i + 1].statement(), HlilStmt::Return(None))
             } else {
                 false
@@ -998,20 +1006,20 @@ fn fold_return_values(stmts: &mut Vec<HlilStmt>) {
                 else_body,
                 ..
             } => {
-                fold_return_values(then_body);
-                fold_return_values(else_body);
+                fold_register_returns(then_body, register);
+                fold_register_returns(else_body, register);
             }
             HlilStmt::While { body, .. }
             | HlilStmt::DoWhile { body, .. }
             | HlilStmt::For { body, .. } => {
-                fold_return_values(body);
+                fold_register_returns(body, register);
             }
-            HlilStmt::Block(inner) => fold_return_values(inner),
+            HlilStmt::Block(inner) => fold_register_returns(inner, register),
             HlilStmt::Switch { cases, default, .. } => {
                 for (_, body) in cases {
-                    fold_return_values(body);
+                    fold_register_returns(body, register);
                 }
-                fold_return_values(default);
+                fold_register_returns(default, register);
             }
             _ => {}
         }
@@ -2919,7 +2927,7 @@ pub(crate) fn decompile_with_calls(
     // Structural cleanup first (operates on names, before versioning), then
     // version defs and uses together so each use names its reaching definition.
     crate::il::mlil::reconstruct_stack_operations(&mut mlil);
-    crate::il::mlil::version_defs_and_uses(&mut mlil);
+    let flow = crate::il::mlil::build_flow_ssa(&mut mlil);
     let origins = recover_register_call_args(
         &mut mlil,
         arch,
@@ -2929,12 +2937,17 @@ pub(crate) fn decompile_with_calls(
         calls,
     );
     recover_x86_this_arguments(&mut mlil, arch, conventions);
+    let expressions = super::origins::Expressions::collect(&mlil, &flow);
     crate::il::mlil::propagate_values(&mut mlil);
+    flow.lower(&mut mlil);
     crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
 
     let (mut info, stack_map) =
         analyze_function_signature(&mlil, instructions, arch, symbols, type_info, types, cc);
     let accumulator = abi_return_regs(arch, cc).first().and_then(|reg| {
+        if flow.joined_return(reg) {
+            return Some((hlil::register_display_name(reg), false));
+        }
         let address = crate::il::mlil::merge_return_accumulator(&mut mlil, reg)?;
         let narrow = instructions.iter().any(|ins| {
             ins.address == address && matches!(ins.op_str.split(',').next(), Some("eax" | "w0"))
@@ -2961,7 +2974,9 @@ pub(crate) fn decompile_with_calls(
         }
     }
     detect_for_loops(&mut hlil_stmts);
-    fold_return_values(&mut hlil_stmts);
+    if let Some(reg) = abi_return_regs(arch, cc).first() {
+        fold_register_returns(&mut hlil_stmts, &hlil::register_display_name(reg));
+    }
 
     // Phase 1 Improvements:
     // 1. Lift stack references to named variables
@@ -3036,7 +3051,7 @@ pub(crate) fn decompile_with_calls(
     }
     info.locals.extend(ssa_locals);
 
-    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins, calls)
+    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins, calls, expressions)
 }
 
 /// Walk HLIL statements looking for indirect calls through a vtable pointer.

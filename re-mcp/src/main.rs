@@ -324,6 +324,7 @@ fn collect_ssa_vars(func: &re_core::il::mlil::MlilFunction) -> Vec<serde_json::V
     }
 
     let mut map: BTreeMap<(String, u32), Vec<u64>> = BTreeMap::new();
+    let mut phis = BTreeMap::new();
     for inst in &func.instructions {
         for stmt in &inst.stmts {
             match stmt {
@@ -331,6 +332,12 @@ fn collect_ssa_vars(func: &re_core::il::mlil::MlilFunction) -> Vec<serde_json::V
                     map.entry((dest.name.clone(), dest.version))
                         .or_default()
                         .push(inst.address);
+                    if let MlilExpr::Phi(inputs) = src {
+                        phis.insert(
+                            (dest.name.clone(), dest.version),
+                            inputs.iter().map(|v| v.version).collect::<Vec<_>>(),
+                        );
+                    }
                     walk_expr(src, inst.address, &mut map);
                 }
                 MlilStmt::Store { addr, value, .. } => {
@@ -354,11 +361,15 @@ fn collect_ssa_vars(func: &re_core::il::mlil::MlilFunction) -> Vec<serde_json::V
     }
     map.into_iter()
         .map(|((name, version), sites)| {
-            json!({
+            let mut item = json!({
                 "name": name,
                 "version": version,
                 "sites": sites.into_iter().map(|a| format!("0x{:x}", a)).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(inputs) = phis.get(&(name, version)) {
+                item["phi_inputs"] = json!(inputs);
+            }
+            item
         })
         .collect()
 }
@@ -1303,7 +1314,7 @@ impl McpServer {
                 let text = if tier == "llil" {
                     format_llil(&llil)
                 } else {
-                    let mlil = re_core::il::mlil::lower_to_mlil(&llil);
+                    let mlil = project.ssa_listing(&llil);
                     format_mlil(&mlil)
                 };
                 tool_text_result(&id, &text)
@@ -1330,7 +1341,7 @@ impl McpServer {
                     func.start_address,
                     &instructions,
                 );
-                let mlil = re_core::il::mlil::lower_to_mlil(&llil);
+                let mlil = project.ssa_listing(&llil);
                 let ssa_vars = collect_ssa_vars(&mlil);
                 tool_result(&id, &ssa_vars)
             }
@@ -1394,7 +1405,7 @@ impl McpServer {
                     func.start_address,
                     &instructions,
                 );
-                let mlil = re_core::il::mlil::lower_to_mlil(&llil);
+                let mlil = project.ssa_listing(&llil);
                 let all = collect_ssa_vars(&mlil);
                 let filtered: Vec<_> = all
                     .into_iter()

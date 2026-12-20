@@ -3,6 +3,8 @@
 //! Simplifies LLIL by: folding constants, building expression trees,
 //! eliminating dead stores, and constructing SSA form.
 
+mod flow;
+pub use flow::{FlowSsa, PhiNode, build_flow_ssa};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -421,7 +423,7 @@ pub fn apply_ssa(func: &mut MlilFunction) {
 ///
 /// Without a full CFG this is sound only within straight-line code, so the
 /// reaching map is reset at branch targets (join points): uses there fall back
-/// to version 0 (the merged/incoming value) rather than a possibly-wrong guess.
+/// to VER_UNKNOWN. Use [`build_flow_ssa`] for predecessor-aware versioning.
 pub fn version_defs_and_uses(func: &mut MlilFunction) {
     // Addresses that are jump/branch targets begin a new block (possible join).
     let mut targets: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -489,6 +491,7 @@ pub fn version_defs_and_uses(func: &mut MlilFunction) {
                     for a in args {
                         rename_uses(a, &current);
                     }
+                    current.clear();
                 }
                 // Unknown effects: every register may have been redefined, so
                 // later uses must not be linked to definitions above it.
@@ -1017,7 +1020,7 @@ pub(super) fn merge_return_accumulator(func: &mut MlilFunction, reg: &str) -> Op
                         collect_ssavars_in_expr(src, &mut reads);
                         if !reads
                             .iter()
-                            .any(|v| v.name == reg && v.version == VER_UNKNOWN)
+                            .any(|v| v.name == reg && matches!(v.version, VER_UNKNOWN | 0))
                             || update.replace((dest.clone(), inst.address)).is_some()
                         {
                             return None;

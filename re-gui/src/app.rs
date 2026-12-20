@@ -1361,7 +1361,7 @@ impl SleuthreApp {
             && self.decompiled_code.annotations.iter().any(|a| {
                 matches!(a.kind,
                 re_core::il::hlil::AnnotationKind::Instruction(origin)
-                | re_core::il::hlil::AnnotationKind::Argument { definition: origin, .. } if origin == address)
+                | re_core::il::hlil::AnnotationKind::Argument { definition: origin, .. } if origin == address) || matches!(&a.kind,re_core::il::hlil::AnnotationKind::Expression{producers,..} if producers.contains(&address))
             })
         {
             return;

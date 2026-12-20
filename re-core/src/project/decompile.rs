@@ -74,6 +74,45 @@ impl Project {
         mlil::preview_value(func, address, value)
     }
 
+    /// Explicit phi statements for IL consumers. The pseudocode path lowers
+    /// the same phis to mutable register assignments before rendering.
+    pub fn ssa_listing(
+        &self,
+        llil: &crate::il::llil::LlilFunction,
+    ) -> crate::il::mlil::MlilFunction {
+        use crate::il::{mlil, structuring};
+        let mut func = mlil::lower_to_mlil(llil);
+        mlil::reconstruct_stack_operations(&mut func);
+        let flow = mlil::build_flow_ssa(&mut func);
+        let convention = |a| self.functions.get_function(a).map(|f| f.calling_convention);
+        let caller = convention(func.entry).unwrap_or_default();
+        structuring::recover_register_call_args(
+            &mut func,
+            self.arch,
+            caller,
+            convention,
+            &self.types,
+            &self.listing.calls,
+        );
+        for phi in flow.phis.into_iter().rev() {
+            if let Ok(index) = func
+                .instructions
+                .binary_search_by_key(&phi.address, |i| i.address)
+            {
+                func.instructions[index].stmts.insert(
+                    0,
+                    mlil::MlilStmt::Assign {
+                        dest: phi.result,
+                        src: mlil::MlilExpr::Phi(
+                            phi.incoming.into_iter().map(|(_, v)| v).collect(),
+                        ),
+                    },
+                );
+            }
+        }
+        func
+    }
+
     pub fn decompile_instructions(
         &self,
         address: u64,

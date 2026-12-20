@@ -442,11 +442,13 @@ fn find_c_compiler() -> Option<PathBuf> {
     None
 }
 
-/// Only this reviewed, project-owned loop is compiled and executed. A regression
+/// Only reviewed, project-owned fixture code is compiled and executed. A regression
 /// that loses the counter update must fail instead of hanging the test runner.
 #[test]
 fn generated_loop_returns_the_accumulated_value() {
-    let source = decompile_case("loop_sum", &loop_sum_code(), &no_symbols());
+    let source = decompile_case("loop_sum", &loop_sum_code(), &no_symbols())
+        + decompile_case("pick", &diamond_code(), &no_symbols()).as_str()
+        + arm_diamond().as_str();
     assert!(source.contains("return result;"), "{source}");
     let Some(cc) = find_c_compiler() else {
         assert!(std::env::var_os("SLEUTHRE_REQUIRE_CC").is_none());
@@ -461,6 +463,10 @@ fn generated_loop_returns_the_accumulated_value() {
         source
             + r#"
 int main(void) {
+    for (int i = -10; i <= 10; i++) {
+        int expected = i == 0 ? 8 : 5;
+        if (pick(i) != expected || pick_arm(i) != expected) return 1;
+    }
     return loop_sum(1) != 1 || loop_sum(2) != 3 || loop_sum(5) != 15
         || loop_sum(100000) != 705082704u;
 }
@@ -495,4 +501,175 @@ int main(void) {
     std::fs::remove_file(input).unwrap();
     std::fs::remove_dir(dir).unwrap();
     assert!(status.success(), "wrong loop result or timeout: {status}");
+}
+
+fn diamond_code() -> Vec<u8> {
+    vec![
+        0x83, 0xff, 0x00, // cmp edi,0
+        0x74, 7, // je other
+        0xb9, 5, 0, 0, 0, // mov ecx,5
+        0xeb, 5, // jmp join
+        0xb9, 8, 0, 0, 0, // other: mov ecx,8
+        0x89, 0xc8, 0xc3,
+    ] // join: mov eax,ecx; ret
+}
+
+#[test]
+fn branch_register_reaches_both_paths() {
+    let source = decompile_case("pick", &diamond_code(), &no_symbols());
+    assert!(
+        source.contains("counter = 5;")
+            && source.contains("counter = 8;")
+            && source.contains("return counter;"),
+        "{source}"
+    );
+}
+
+fn arm_diamond() -> String {
+    let data: Vec<_> = [
+        0x7100001fu32,
+        0x54000060,
+        0x528000a1,
+        0x14000002,
+        0x52800101,
+        0x2a0103e0,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let ds = Disassembler::new(Architecture::Arm64).unwrap();
+    let insns = ds.disassemble_bytes(&data, BASE).unwrap();
+    let code = decompile(
+        "pick_arm",
+        &insns,
+        Architecture::Arm64,
+        &no_symbols(),
+        None,
+        &TypeManager::default(),
+        &MemoryMap::default(),
+        &HashMap::new(),
+    );
+    code.text
+}
+
+#[test]
+fn aarch64_branch_register_reaches_both_paths() {
+    let source = arm_diamond();
+    assert!(
+        source.contains(" = 5;") && source.contains(" = 8;") && source.contains("return arg1;"),
+        "{source}"
+    );
+}
+
+#[test]
+fn phi_inputs_and_expression_spans_keep_both_predecessors() {
+    use re_core::il::{
+        hlil::AnnotationKind,
+        mlil::{MlilExpr, MlilStmt, build_flow_ssa, lower_to_mlil},
+    };
+    let (insns, mem) = disassemble(&diamond_code());
+    let llil = re_core::il::lift_function(Architecture::X86_64, "choose", BASE, &insns);
+    let mut m = lower_to_mlil(&llil);
+    let flow = build_flow_ssa(&mut m);
+    assert!(!flow.conservative);
+    let phi = flow.phis.iter().find(|p| p.result.name == "rcx").unwrap();
+    assert_eq!(phi.address, BASE + 17);
+    assert_eq!(
+        phi.incoming
+            .iter()
+            .map(|(a, v)| (*a, v.version))
+            .collect::<Vec<_>>(),
+        [(Some(BASE + 5), 1), (Some(BASE + 12), 2)]
+    );
+    assert!(
+        m.instructions
+            .iter()
+            .flat_map(|i| &i.stmts)
+            .any(|s| matches!(s,MlilStmt::Assign{src:MlilExpr::Var(v),..} if v==&phi.result))
+    );
+    let code = decompile(
+        "résultat",
+        &insns,
+        Architecture::X86_64,
+        &no_symbols(),
+        None,
+        &TypeManager::default(),
+        &mem,
+        &HashMap::new(),
+    );
+    for a in &code.annotations {
+        assert!(code.text.get(a.start..a.end).is_some());
+    }
+    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers} if *instruction==BASE+17 && producers==&[BASE+5,BASE+12]) && &code.text[a.start..a.end]=="counter"),"{code:?}");
+}
+
+#[test]
+fn loop_phi_uses_initializer_and_back_edge() {
+    use re_core::il::mlil::{build_flow_ssa, lower_to_mlil};
+    let (insns, _) = disassemble(&loop_sum_code());
+    let llil = re_core::il::lift_function(Architecture::X86_64, "sum", BASE, &insns);
+    let mut m = lower_to_mlil(&llil);
+    let flow = build_flow_ssa(&mut m);
+    let phi = flow.phis.iter().find(|p| p.result.name == "rax").unwrap();
+    assert_eq!(phi.address, BASE + 2);
+    assert_eq!(
+        phi.incoming
+            .iter()
+            .map(|(a, v)| (*a, v.version))
+            .collect::<Vec<_>>(),
+        [(Some(BASE), 1), (Some(BASE + 2), 2)]
+    );
+}
+
+#[test]
+fn nested_expression_links_propagated_constant_to_its_own_instruction() {
+    use re_core::il::hlil::AnnotationKind;
+    let (insns, mem) = disassemble(&[0xb9, 5, 0, 0, 0, 0x89, 0xf8, 0x01, 0xc8, 0xc3]);
+    let code = decompile(
+        "résultat",
+        &insns,
+        Architecture::X86_64,
+        &no_symbols(),
+        None,
+        &TypeManager::default(),
+        &mem,
+        &HashMap::new(),
+    );
+    assert!(code.annotations.iter().any(|a|matches!(&a.kind,AnnotationKind::Expression{instruction,producers} if *instruction==BASE+7 && producers==&[BASE]) && &code.text[a.start..a.end]=="5"),"{code:?}");
+}
+
+#[test]
+fn folded_literals_keep_their_producers_on_both_architectures() {
+    use re_core::il::hlil::AnnotationKind;
+    let x86 = vec![0xb8, 3, 0, 0, 0, 0xb9, 4, 0, 0, 0, 0x01, 0xc8, 0xc3];
+    let arm = [0x52800060u32, 0x52800081, 0x0b010000, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for (arch, bytes, width) in [
+        (Architecture::X86_64, x86, 5),
+        (Architecture::Arm64, arm, 4),
+    ] {
+        let ds = Disassembler::new(arch).unwrap();
+        let instructions = ds.disassemble_bytes(&bytes, BASE).unwrap();
+        let code = decompile(
+            "résultat",
+            &instructions,
+            arch,
+            &no_symbols(),
+            None,
+            &TypeManager::default(),
+            &MemoryMap::default(),
+            &HashMap::new(),
+        );
+        assert!(
+            code.annotations.iter().any(
+                |a| matches!(&a.kind,AnnotationKind::Expression{instruction,producers}
+            if *instruction==BASE+2*width && producers==&[BASE,BASE+width])
+                    && code.text.get(a.start..a.end) == Some("7")
+            ),
+            "{code:?}"
+        );
+    }
 }

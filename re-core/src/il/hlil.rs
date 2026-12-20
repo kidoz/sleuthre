@@ -148,6 +148,11 @@ pub struct SourceAnnotation {
 pub enum AnnotationKind {
     /// Instruction that produced this statement, distinct from a link destination.
     Instruction(u64),
+    /// Exact rendered operand span and its producer(s), including phi inputs.
+    Expression {
+        instruction: u64,
+        producers: Vec<u64>,
+    },
     /// The override requires a register with no known local definition.
     UnresolvedArgument {
         call: u64,
@@ -238,6 +243,8 @@ struct SourceWriter {
     casts: std::collections::HashMap<(u64, usize), String>,
     call_origins: CallOrigins,
     call_site: Option<u64>,
+    expressions: super::origins::Expressions,
+    path: u64,
 }
 
 impl SourceWriter {
@@ -248,6 +255,8 @@ impl SourceWriter {
             casts: Default::default(),
             call_origins: Default::default(),
             call_site: None,
+            expressions: Default::default(),
+            path: 0,
         }
     }
 
@@ -315,10 +324,14 @@ pub fn mlil_to_hlil_expr(expr: &MlilExpr) -> HlilExpr {
             operand: Box::new(mlil_to_hlil_expr(operand)),
         },
         MlilExpr::Phi(vars) => {
-            if let Some(first) = vars.first() {
-                HlilExpr::Var(pretty_var_name(first))
-            } else {
-                HlilExpr::Var("phi_undef".into())
+            // Raw SSA displays the merge explicitly. Selecting the first input
+            // would silently discard every other predecessor.
+            HlilExpr::Call {
+                target: Box::new(HlilExpr::Var("phi".into())),
+                args: vars
+                    .iter()
+                    .map(|v| HlilExpr::Var(pretty_var_name(v)))
+                    .collect(),
             }
         }
         MlilExpr::Call { target, args } => HlilExpr::Call {
@@ -471,6 +484,7 @@ pub fn render_pseudocode_with_info(
         types,
         Default::default(),
         &Default::default(),
+        Default::default(),
     )
 }
 
@@ -481,9 +495,11 @@ pub(super) fn render_with_origins(
     types: &crate::types::TypeManager,
     origins: CallOrigins,
     calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
+    expressions: super::origins::Expressions,
 ) -> DecompiledCode {
     let mut w = SourceWriter::new();
     w.call_origins = origins;
+    w.expressions = expressions;
     for (&a, p) in calls {
         for (i, t) in p.parameters.iter().enumerate() {
             w.casts.insert((a, i), t.clone());
@@ -693,14 +709,14 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
         HlilStmt::Assign { dest, src } => {
             write_expr(w, dest);
             w.write(" = ");
-            write_expr(w, src);
+            write_mapped(w, src);
             w.write(";\n");
         }
         HlilStmt::Store { addr, value } => {
             w.write("*");
             write_expr_prec(w, addr, 10);
             w.write(" = ");
-            write_expr(w, value);
+            write_mapped(w, value);
             w.write(";\n");
         }
         HlilStmt::Expr(e) => {
@@ -711,7 +727,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             w.write("return");
             if let Some(e) = opt {
                 w.write(" ");
-                write_expr(w, e);
+                write_mapped(w, e);
             }
             w.write(";\n");
         }
@@ -721,7 +737,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             else_body,
         } => {
             w.write("if (");
-            write_expr(w, cond);
+            write_mapped(w, cond);
             w.write(") {\n");
             w.indent();
             for s in then_body {
@@ -744,7 +760,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
         }
         HlilStmt::While { cond, body } => {
             w.write("while (");
-            write_expr(w, cond);
+            write_mapped(w, cond);
             w.write(") {\n");
             w.indent();
             for s in body {
@@ -763,7 +779,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             w.unindent();
             w.write_indent();
             w.write("} while (");
-            write_expr(w, cond);
+            write_mapped(w, cond);
             w.write(");\n");
         }
         HlilStmt::For {
@@ -775,7 +791,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             w.write("for (");
             write_stmt_inline(w, init);
             w.write("; ");
-            write_expr(w, cond);
+            write_mapped(w, cond);
             w.write("; ");
             write_stmt_inline(w, update);
             w.write(") {\n");
@@ -793,7 +809,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             default,
         } => {
             w.write("switch (");
-            write_expr(w, cond);
+            write_mapped(w, cond);
             w.write(") {\n");
             w.indent();
             for (val, body) in cases {
@@ -876,7 +892,49 @@ fn write_expr(w: &mut SourceWriter, expr: &HlilExpr) {
     write_expr_prec(w, expr, 0);
 }
 
+fn write_mapped(w: &mut SourceWriter, expr: &HlilExpr) {
+    w.path = 1;
+    write_expr(w, expr);
+    w.path = 0;
+}
+
+fn write_child(w: &mut SourceWriter, expr: &HlilExpr, prec: u8, right: bool) {
+    let prev = w.path;
+    w.path = if prev == 0 || prev >= 1 << 62 {
+        0
+    } else {
+        prev * 2 + u64::from(right)
+    };
+    write_expr_prec(w, expr, prec);
+    w.path = prev;
+}
+
 fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
+    let start = w.code.text.len();
+    write_inner(w, expr, parent_prec);
+    let end = w.code.text.len();
+    if let Some(instruction) = w.call_site
+        && w.path != 0
+        && end > start
+    {
+        let producers = w
+            .expressions
+            .sites
+            .get(&(instruction, w.path))
+            .cloned()
+            .unwrap_or_default();
+        w.code.annotations.push(SourceAnnotation {
+            start,
+            end,
+            kind: AnnotationKind::Expression {
+                instruction,
+                producers,
+            },
+        });
+    }
+}
+
+fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
     match expr {
         HlilExpr::Var(name) => {
             w.write_annotated(name, AnnotationKind::Local(name.clone()));
@@ -898,7 +956,7 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
                 _ => "uint8_t",
             };
             w.write(&format!("*(({} *)(", cast));
-            write_expr_prec(w, addr, 0);
+            write_child(w, addr, 0, false);
             w.write("))");
         }
         HlilExpr::BinOp { op, left, right } => {
@@ -906,11 +964,11 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
             if prec < parent_prec {
                 w.write("(");
             }
-            write_expr_prec(w, left, prec);
+            write_child(w, left, prec, false);
             w.write(" ");
             w.write(&op.to_string());
             w.write(" ");
-            write_expr_prec(w, right, prec + 1);
+            write_child(w, right, prec + 1, true);
             if prec < parent_prec {
                 w.write(")");
             }
@@ -921,7 +979,7 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
                 crate::il::llil::UnaryOp::Neg => "-",
             };
             w.write(prefix);
-            write_expr_prec(w, operand, 10);
+            write_child(w, operand, 10, false);
         }
         HlilExpr::Cast {
             signed,
@@ -944,7 +1002,7 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
                 w.write("(");
             }
             w.write(&format!("({})", ty));
-            write_expr_prec(w, operand, 10);
+            write_child(w, operand, 10, false);
             if parens {
                 w.write(")");
             }

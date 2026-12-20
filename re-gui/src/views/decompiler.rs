@@ -216,7 +216,7 @@ impl SleuthreApp {
         let starts: Vec<_> = std::iter::once(0)
             .chain(code.text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let selected: Vec<_> = code
+        let mut selected: Vec<_> = code
             .annotations
             .iter()
             .filter_map(|ann| {
@@ -227,6 +227,12 @@ impl SleuthreApp {
                     AnnotationKind::Instruction(a) if a == cursor => {
                         starts.binary_search(&ann.start).ok()
                     }
+                    AnnotationKind::Expression {
+                        instruction,
+                        ref producers,
+                    } if instruction == cursor || producers.contains(&cursor) => starts
+                        .partition_point(|&start| start <= ann.start)
+                        .checked_sub(1),
                     AnnotationKind::Argument { definition, .. } if definition == cursor => starts
                         .partition_point(|&start| start <= ann.start)
                         .checked_sub(1),
@@ -234,6 +240,8 @@ impl SleuthreApp {
                 }
             })
             .collect();
+        selected.sort_unstable();
+        selected.dedup();
         let reveal = self.revealed_pseudocode != Some(cursor);
         self.revealed_pseudocode = Some(cursor);
         let mut argument_jump = None;
@@ -367,20 +375,22 @@ impl SleuthreApp {
                 }
                 ui.painter().set(background, egui::Shape::Vec(bands));
 
-                let (origin, destination) = response
+                let (origin, destination, mut contributors) = response
                     .hover_pos()
                     .and_then(|pos| {
                         source_hit(code, &starts, &galley, pos - response.rect.min, cursor)
                     })
                     .unwrap_or_default();
-                let origin = origin.filter(|&a| {
+                let valid = |&a: &u64| {
                     self.project.as_ref().is_some_and(|p| {
                         a >= entry
                             && p.memory_map.is_executable(a)
                             && p.memory_map.segment_at(a).map(|s| s.start)
                                 == p.memory_map.segment_at(entry).map(|s| s.start)
                     })
-                });
+                };
+                contributors.retain(valid);
+                let origin = origin.filter(valid);
                 if response.clicked() {
                     if let Some(to) = destination
                         && (!linked || origin.is_none() || response.double_clicked())
@@ -409,11 +419,11 @@ impl SleuthreApp {
                 // The context menu outlives the original hover.
                 let menu_id = response.id.with(("source_target", entry));
                 if response.secondary_clicked() {
-                    ui.data_mut(|d| d.insert_temp(menu_id, (origin, destination)));
+                    ui.data_mut(|d| d.insert_temp(menu_id, (origin, destination, contributors)));
                 }
                 response.context_menu(|ui| {
-                    let (target, link) = ui
-                        .data(|d| d.get_temp::<(Option<u64>, Option<u64>)>(menu_id))
+                    let (target, link, contributors) = ui
+                        .data(|d| d.get_temp::<(Option<u64>, Option<u64>, Vec<u64>)>(menu_id))
                         .unwrap_or_default();
                     if let Some(address) = target
                         && ui
@@ -423,6 +433,15 @@ impl SleuthreApp {
                         selection = Some(address);
                         self.deferred_tab = Some(Tab::Disassembly);
                         ui.close();
+                    }
+                    for address in contributors.into_iter().filter(|a| Some(*a) != target) {
+                        if ui
+                            .button(format!("Contributing instruction {address:08X}"))
+                            .clicked()
+                        {
+                            selection = Some(address);
+                            ui.close();
+                        }
                     }
                     if ui.button("Show Inference Evidence").clicked() {
                         self.trigger_inference_view = true;
@@ -470,13 +489,14 @@ fn valid_span(code: &DecompiledCode, ann: &SourceAnnotation) -> bool {
 
 /// A statement's source is independent of the function or global under the pointer.
 /// The renderer records UTF-8 bytes, while egui lays out one glyph per character.
+type SourceHit = (Option<u64>, Option<u64>, Vec<u64>);
 fn source_hit(
     code: &DecompiledCode,
     starts: &[usize],
     galley: &egui::Galley,
     pos: egui::Vec2,
     cursor: u64,
-) -> Option<(Option<u64>, Option<u64>)> {
+) -> Option<SourceHit> {
     let line = galley.rows.partition_point(|row| row.max_y() <= pos.y);
     let row = galley.rows.get(line)?;
     let start = *starts.get(line)?;
@@ -490,6 +510,9 @@ fn source_hit(
         .take(row.glyphs.len())
         .nth(column)
         .map(|(i, _)| start + i);
+    let mut expression = None;
+    let mut length = usize::MAX;
+    let mut contributors = Vec::new();
     let mut argument = None;
     let mut origin = None;
     let mut destination = None;
@@ -498,6 +521,23 @@ fn source_hit(
             continue;
         }
         match ann.kind {
+            AnnotationKind::Expression {
+                instruction,
+                ref producers,
+            } if byte.is_some_and(|i| (ann.start..ann.end).contains(&i))
+                && ann.end - ann.start < length =>
+            {
+                length = ann.end - ann.start;
+                contributors = producers.clone();
+                if !contributors.contains(&instruction) {
+                    contributors.push(instruction);
+                }
+                expression = if producers.len() == 1 {
+                    Some(producers[0])
+                } else {
+                    Some(instruction)
+                };
+            }
             AnnotationKind::Instruction(a) if ann.start == start => {
                 // A folded statement may represent several instructions. Keep
                 // the current one if it already belongs to this line.
@@ -518,7 +558,11 @@ fn source_hit(
             _ => {}
         }
     }
-    Some((argument.or(origin), destination))
+    Some((
+        argument.or(expression).or(origin),
+        destination,
+        contributors,
+    ))
 }
 
 fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::LayoutJob {
@@ -683,4 +727,65 @@ fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::Layout
     }
 
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expression_hit_prefers_inner_utf8_span_and_lists_other_inputs() {
+        let text = "é + 7";
+        let code = DecompiledCode {
+            text: text.into(),
+            annotations: vec![
+                SourceAnnotation {
+                    start: 0,
+                    end: text.len(),
+                    kind: AnnotationKind::Instruction(16),
+                },
+                SourceAnnotation {
+                    start: 0,
+                    end: text.len(),
+                    kind: AnnotationKind::Expression {
+                        instruction: 16,
+                        producers: vec![8, 12],
+                    },
+                },
+                SourceAnnotation {
+                    start: 5,
+                    end: 6,
+                    kind: AnnotationKind::Expression {
+                        instruction: 16,
+                        producers: vec![12],
+                    },
+                },
+            ],
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap(
+                text.into(),
+                egui::FontId::monospace(14.),
+                egui::Color32::WHITE,
+            );
+            let row = &galley.rows[0];
+            let hit = |idx: usize| {
+                let g = &row.glyphs[idx];
+                source_hit(
+                    &code,
+                    &[0],
+                    &galley,
+                    egui::vec2(
+                        row.pos.x + g.pos.x + g.advance_width * 0.5,
+                        row.rect().center().y,
+                    ),
+                    16,
+                )
+                .unwrap()
+            };
+            assert_eq!(hit(4), (Some(12), None, vec![12, 16]));
+            assert_eq!(hit(2), (Some(16), None, vec![8, 12, 16]));
+        });
+        output.textures_delta.clear();
+    }
 }
