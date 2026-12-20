@@ -197,6 +197,7 @@ fn lower_expr(llil_func: &LlilFunction, id: ExprId) -> MlilExpr {
             op: *op,
             operand: Box::new(lower_expr(llil_func, *operand)),
         },
+        llil::LlilExpr::Float { operand, .. } => lower_expr(llil_func, *operand),
         llil::LlilExpr::Zx { bits, operand } => MlilExpr::Cast {
             signed: false,
             bits: *bits,
@@ -683,12 +684,16 @@ fn collect_ssavars_in_expr(expr: &MlilExpr, used: &mut std::collections::HashSet
 /// variable. Return registers and synthetic registers are always kept (the
 /// return value is consumed implicitly, not by a statement).
 pub fn eliminate_dead_stores_ssa(func: &mut MlilFunction) {
-    eliminate_unused_definitions(func, true);
+    eliminate_unused_definitions(func, true, None);
 }
 
 /// When every return already has a recovered value, a register copy used
 /// only for the implicit return is redundant. Keep loads and other effects.
-pub(super) fn eliminate_unused_definitions(func: &mut MlilFunction, implicit_return: bool) {
+pub(super) fn eliminate_unused_definitions(
+    func: &mut MlilFunction,
+    implicit_return: bool,
+    fp_return: Option<&str>,
+) {
     use std::collections::HashSet;
 
     // An unimplemented instruction reads an unknown set of registers (e.g.
@@ -743,11 +748,16 @@ pub(super) fn eliminate_unused_definitions(func: &mut MlilFunction, implicit_ret
                 // Keep implicit return registers and synthetic flags. The register
                 // list covers every lifted architecture: x86 (rax/eax), ARM64
                 // (x0/w0), ARM32 (r0), MIPS (v0/v1), RISC-V (a0/a1).
-                ((implicit_return || !matches!(src, MlilExpr::Var(_)))
+                // A cast of a register or bound parameter is also a pure
+                // copy. It can become dead when a call consumes a whole pair.
+                let copy = matches!(src, MlilExpr::Var(_))
+                    || matches!(src, MlilExpr::Cast { operand, .. } if matches!(operand.as_ref(), MlilExpr::Var(_)));
+                ((implicit_return || !copy)
                     && matches!(
                         dest.name.as_str(),
                         "rax" | "eax" | "x0" | "w0" | "r0" | "v0" | "v1" | "a0" | "a1"
                     ))
+                    || (implicit_return && fp_return==Some(dest.name.as_str()))
                     || dest.name.starts_with("flag_")
                     || dest.name.starts_with("__")
                     || used.contains(dest)

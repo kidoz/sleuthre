@@ -413,11 +413,16 @@ fn signature_source(anchor: &re_core::analysis::type_propagation::SignatureAncho
         Some(SignatureSource::Manual) => "manual",
         Some(SignatureSource::DebugInfo) => "debug info",
         Some(SignatureSource::TypeLibrary) => "type library",
-        Some(SignatureSource::Inferred) => "inferred",
+        Some(SignatureSource::Inferred) => "scalar instruction",
         None => "reviewed layout",
     };
+    let promotion = anchor
+        .promoted_to
+        .as_ref()
+        .map(|ty| format!(" → {ty}"))
+        .unwrap_or_default();
     format!(
-        "{} · {source} {:#x} {}",
+        "{}{promotion} · {source} {:#x} {}",
         anchor.type_name,
         anchor.function,
         slot_name(anchor.parameter)

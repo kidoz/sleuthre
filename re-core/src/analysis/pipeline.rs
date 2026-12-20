@@ -649,6 +649,13 @@ fn propagate_types(
     // worker builds its own `Disassembler` (Capstone is `!Send`) and takes a
     // contiguous chunk; concatenating the chunk results in order reproduces
     // the sequential fact order exactly.
+    let propagator = TypePropagator::new(
+        &project.functions,
+        &project.xrefs,
+        &project.type_libs,
+        &project.imports,
+    );
+    let seeds = propagator.signature_seeds(debug_info, &project.types);
     let mut call_flow_facts = Vec::new();
     let mut flows = Vec::new();
     if let Some(decoder) = disasm {
@@ -658,6 +665,7 @@ fn propagate_types(
         let imports: std::collections::HashSet<_> =
             project.imports.iter().map(|i| i.address).collect();
         let imports = &imports;
+        let seeds = &seeds;
         let funcs: Vec<_> = functions
             .values()
             .filter_map(|func| {
@@ -719,8 +727,19 @@ fn propagate_types(
                                 func,
                                 Some(stop),
                                 |il, abi| {
-                                    if matches!(arch, Architecture::X86_64 | Architecture::Arm64) {
-                                        flow.inspect(il, func.start_address, abi, callee_abi);
+                                    if matches!(
+                                        arch,
+                                        Architecture::X86
+                                            | Architecture::X86_64
+                                            | Architecture::Arm64
+                                    ) {
+                                        flow.inspect(
+                                            il,
+                                            func.start_address,
+                                            abi,
+                                            callee_abi,
+                                            seeds,
+                                        );
                                     }
                                 },
                             ) {
@@ -764,15 +783,10 @@ fn propagate_types(
             flows.push(flow);
         }
     }
-    let propagator = TypePropagator::new(
-        &project.functions,
-        &project.xrefs,
-        &project.type_libs,
-        &project.imports,
-    )
-    .with_call_flow_facts(call_flow_facts)
-    .with_flows(project, flows);
-    let type_info = propagator.propagate(debug_info, &project.types);
+    let propagator = propagator
+        .with_call_flow_facts(call_flow_facts)
+        .with_flows(project, flows);
+    let type_info = propagator.propagate_seeded(&seeds);
     check_cancelled(cancellation)?;
     // Guesses from an earlier run must never become their own evidence.
     project

@@ -44,6 +44,36 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         return lift_branch_cond(func, cond, &ops_raw);
     }
 
+    // Scalar S/D registers alias the low part of V registers. Exclude
+    // vector arrangements and bitwise transfers to integer registers.
+    if matches!(mn.as_str(), "fmov" | "fadd" | "fsub" | "fmul" | "fdiv")
+        && ops_raw.len() == if mn == "fmov" { 2 } else { 3 }
+        && let Some(prefix @ (b's' | b'd')) = ops_raw[0].bytes().next()
+        && ops_raw.iter().all(|r| {
+            r.starts_with(char::from(prefix)) && r[1..].parse::<u8>().is_ok_and(|n| n < 32)
+        })
+    {
+        let bits = if prefix == b's' { 32 } else { 64 };
+        let left = func.reg(ops_raw[1]);
+        let operand = if mn == "fmov" {
+            left
+        } else {
+            let op = match mn.as_str() {
+                "fadd" => BinOp::FAdd,
+                "fsub" => BinOp::FSub,
+                "fmul" => BinOp::FMul,
+                _ => BinOp::FDiv,
+            };
+            let right = func.reg(ops_raw[2]);
+            func.binop(op, left, right)
+        };
+        let src = func.add_expr(LlilExpr::Float { bits, operand });
+        return vec![LlilStmt::SetReg {
+            dest: ops_raw[0].into(),
+            src,
+        }];
+    }
+
     // Try NEON SIMD instructions first. For mnemonics shared with scalar
     // ARM64 (add, sub, mul, etc.), check if the operands contain NEON
     // arrangement specifiers (e.g. ".4s", ".16b").
@@ -55,6 +85,23 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "nop" => vec![LlilStmt::Nop],
 
         // --- Data movement ---
+        "sxtb" | "sxth" | "sxtw" | "uxtb" | "uxth" | "uxtw" if ops_raw.len() == 2 => {
+            let bits = match mn.as_ref() {
+                "sxtb" | "uxtb" => 8,
+                "sxth" | "uxth" => 16,
+                _ => 32,
+            };
+            let operand = parse_operand(func, ops_raw[1]);
+            let src = func.add_expr(if mn.starts_with('s') {
+                LlilExpr::Sx { bits, operand }
+            } else {
+                LlilExpr::Zx { bits, operand }
+            });
+            vec![LlilStmt::SetReg {
+                dest: ops_raw[0].into(),
+                src,
+            }]
+        }
         "mov" | "movz" => lift_mov(func, &ops_raw),
         "movk" => lift_movk(func, &ops_raw),
         "movn" => lift_movn(func, &ops_raw),
@@ -81,7 +128,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "tst" => lift_tst(func, &ops_raw),
 
         // --- Loads / stores ---
-        "ldr" | "ldrb" | "ldrh" | "ldrsw" => lift_ldr(func, &mn, &ops_raw),
+        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" => lift_ldr(func, &mn, &ops_raw),
         "str" | "strb" | "strh" => lift_str(func, &mn, &ops_raw),
         "ldp" => lift_ldp(func, &ops_raw),
         "stp" => lift_stp(func, &ops_raw),
@@ -297,8 +344,8 @@ fn parse_mem_inner(func: &mut LlilFunction, inner: &str) -> ExprId {
 /// Determine the memory access size from the load/store mnemonic.
 fn mem_size_from_mnemonic(mn: &str) -> u8 {
     match mn {
-        "ldrb" | "strb" => 1,
-        "ldrh" | "strh" => 2,
+        "ldrb" | "ldrsb" | "strb" => 1,
+        "ldrh" | "ldrsh" | "strh" => 2,
         "ldrsw" => 4,
         "ldr" | "str" => 8, // default; caller may override based on register width
         _ => 8,
@@ -1060,10 +1107,9 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
         };
         let access = parse_mem_access(func, &full_mem);
         let mut loaded = func.load(access.addr, size);
-        if mn == "ldrsw" {
-            // 32-bit load sign-extended to the 64-bit register.
+        if matches!(mn, "ldrsb" | "ldrsh" | "ldrsw") {
             loaded = func.add_expr(LlilExpr::Sx {
-                bits: 32,
+                bits: size * 8,
                 operand: loaded,
             });
         }

@@ -9,7 +9,7 @@ mod branch_calls;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::analysis::abi::abi_registers;
+use crate::analysis::abi::{abi_registers, float_bits};
 use crate::analysis::functions::CallingConvention;
 use crate::analysis::stack::{StackBase, StackVariable};
 use crate::analysis::type_propagation::{FunctionTypeInfo, register_type};
@@ -85,6 +85,28 @@ fn abi_arg_regs(arch: crate::arch::Architecture, cc: CallingConvention) -> Vec<S
     resolve_abi(arch, cc)
         .map(|abi| abi.arg_regs.iter().map(|r| widen_to_mlil_name(r)).collect())
         .unwrap_or_default()
+}
+
+// Keep unknown 32-bit x86 signatures consistent with analysis. The
+// register heuristic for an untyped function is intentionally separate.
+fn signature_regs(
+    arch: crate::arch::Architecture,
+    cc: CallingConvention,
+    sig: &crate::types::FunctionSignature,
+) -> Vec<String> {
+    if sig
+        .parameters
+        .iter()
+        .any(|p| float_bits(&p.type_ref).is_some())
+        && let Some(regs) = resolve_abi(arch, cc).and_then(|abi| abi.scalar_registers(sig))
+    {
+        return regs.into_iter().map(str::to_owned).collect();
+    }
+    if arch == crate::arch::Architecture::X86 && cc == CallingConvention::Unknown {
+        Vec::new()
+    } else {
+        abi_arg_regs(arch, cc)
+    }
 }
 
 /// Registers that carry the integer return value, in MLIL-canonical naming.
@@ -194,12 +216,12 @@ fn analyze_function_signature(
             ) {
                 return_type = sig.return_type.display_name();
             }
-            for (slot, (reg, p)) in abi_arg_regs(arch, cc)
-                .iter()
-                .zip(&sig.parameters)
-                .enumerate()
-            {
-                let name = hlil::register_display_name(reg);
+            let regs = signature_regs(arch, cc, sig);
+            for (slot, p) in sig.parameters.iter().enumerate() {
+                let name = regs.get(slot).map_or_else(
+                    || format!("arg{slot}"),
+                    |reg| hlil::register_display_name(reg),
+                );
                 params.retain(|(_, n)| n != &name);
                 params.insert(slot, (p.type_ref.display_name(), name));
             }
@@ -2976,8 +2998,14 @@ pub(crate) fn decompile_with_calls(
     let explicit_returns = branch_calls
         .as_ref()
         .is_some_and(|plan| plan.covers_returns(&mlil));
-    crate::il::mlil::eliminate_unused_definitions(&mut mlil, !explicit_returns);
+    let fp_return = type_info
+        .and_then(|ti| ti.signature.as_ref())
+        .and_then(|sig| float_bits(&sig.return_type))
+        .and_then(|bits| resolve_abi(arch, cc)?.float_register(0, bits));
+    let return_regs = fp_return.map_or_else(|| abi_return_regs(arch, cc), |r| vec![r.to_owned()]);
+    crate::il::mlil::eliminate_unused_definitions(&mut mlil, !explicit_returns, fp_return);
 
+    let bound_stack = branch_calls.as_ref().is_some_and(|p| p.bound_stack);
     let (mut info, stack_map) = analyze_function_signature(
         &mlil,
         local_instructions,
@@ -2987,7 +3015,7 @@ pub(crate) fn decompile_with_calls(
         types,
         cc,
     );
-    let accumulator = abi_return_regs(arch, cc).first().and_then(|reg| {
+    let accumulator = return_regs.first().and_then(|reg| {
         if flow.joined_return(reg) {
             return Some((hlil::register_display_name(reg), false));
         }
@@ -3030,7 +3058,7 @@ pub(crate) fn decompile_with_calls(
         }
     }
     detect_for_loops(&mut hlil_stmts);
-    if let Some(reg) = abi_return_regs(arch, cc).first() {
+    if let Some(reg) = return_regs.first() {
         let register = hlil::register_display_name(reg);
         fold_register_returns(&mut hlil_stmts, &register);
         // A trailing store leaves the return register intact. Keep the
@@ -3076,6 +3104,24 @@ pub(crate) fn decompile_with_calls(
     // 3. Infer local types (Phase 3)
     let mut inferred_types = HashMap::new();
     infer_local_types(&hlil_stmts, &mut inferred_types, types);
+    // Keep the precision of each SSA definition, even when the same
+    // hardware register is reused for different precisions.
+    for ins in &llil.instructions {
+        if let [crate::il::llil::LlilStmt::SetReg { src, .. }] = ins.stmts.as_slice()
+            && let Some(crate::il::llil::LlilExpr::Float { bits, .. }) = llil.exprs.get(*src)
+            && let Ok(i) = mlil
+                .instructions
+                .binary_search_by_key(&ins.address, |m| m.address)
+            && let [MlilStmt::Assign { dest, .. }] = mlil.instructions[i].stmts.as_slice()
+        {
+            let ty = if *bits == 32 {
+                PrimitiveType::F32
+            } else {
+                PrimitiveType::F64
+            };
+            inferred_types.insert(hlil::pretty_var_name(dest), TypeRef::Primitive(ty));
+        }
+    }
     if let Some((name, true)) = accumulator {
         inferred_types.insert(name, TypeRef::Primitive(PrimitiveType::U32));
     }
@@ -3121,22 +3167,45 @@ pub(crate) fn decompile_with_calls(
     }
     remove_unused_labels(&mut hlil_stmts);
 
+    if bound_stack {
+        // The raw stack scan also sees incoming arguments and outgoing
+        // stores. Omit only unused synthetic locals after binding those.
+        let mut used = HashSet::new();
+        collect_ssa_vars_stmts(&hlil_stmts, &mut used);
+        let synthetic: HashSet<_> = stack_map
+            .values()
+            .filter(|v| v.debug_type.is_none())
+            .map(|v| &v.name)
+            .collect();
+        info.locals
+            .retain(|(_, name)| !synthetic.contains(name) || used.contains(name));
+    }
+
     // 4. Collect remaining SSA variables and declare them
     let mut known_vars: HashSet<&str> = HashSet::new();
     // Respect analyst/debug parameter names in both the declaration and
     // body without changing the register identities used for data flow.
-    if let Some(sig) = type_info
-        .and_then(|ti| ti.signature.as_ref())
-        .filter(|s| !s.source.is_inferred())
-    {
-        for (reg, p) in abi_arg_regs(arch, cc).iter().zip(&sig.parameters) {
-            if !register_type(&p.type_ref) {
+    if let Some(sig) = type_info.and_then(|ti| ti.signature.as_ref()) {
+        let regs = signature_regs(arch, cc, sig);
+        for (i, p) in sig.parameters.iter().enumerate() {
+            if !register_type(&p.type_ref) && float_bits(&p.type_ref).is_none() {
                 break;
             }
-            if !p.name.is_empty() {
+            if let Some(reg) = regs.get(i) {
+                if !sig.source.is_inferred() && !p.name.is_empty() {
+                    expressions
+                        .parameter_names
+                        .insert(hlil::register_display_name(reg), p.name.clone());
+                }
+            } else {
+                let label = if sig.source.is_inferred() || p.name.is_empty() {
+                    format!("arg{i}")
+                } else {
+                    p.name.clone()
+                };
                 expressions
                     .parameter_names
-                    .insert(hlil::register_display_name(reg), p.name.clone());
+                    .insert(branch_calls::stack_input(i), label);
             }
         }
         known_vars.extend(expressions.parameter_names.keys().map(String::as_str));

@@ -4,14 +4,20 @@ use super::{
     CallingConvention, DecompileInfo, MlilExpr, MlilFunction, MlilStmt, SsaVar, TypeManager,
     TypeRef, register_type, resolve_abi,
 };
+use crate::analysis::abi::float_bits;
 use crate::analysis::type_propagation::forwarding::{Value, forwarding};
 use crate::arch::Architecture;
 use crate::il::llil::{LlilFunction, LlilStmt};
 use crate::il::mlil::VER_UNKNOWN;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub(super) fn stack_input(slot: usize) -> String {
+    format!("__stack_input_{slot}")
+}
+
 #[derive(Default)]
 pub(super) struct BranchCalls {
+    pub(super) bound_stack: bool,
     captures: BTreeMap<u64, String>,
     locals: BTreeMap<String, TypeRef>,
     result: Option<(&'static str, String)>,
@@ -36,7 +42,7 @@ impl BranchCalls {
         types: &TypeManager,
         entry: u64,
     ) -> Option<String> {
-        if sources.is_empty() || !register_type(ty) {
+        if sources.is_empty() || (!register_type(ty) && float_bits(ty).is_none()) {
             return None;
         }
         let mut sites = vec![];
@@ -76,27 +82,74 @@ impl BranchCalls {
         overrides: &BTreeMap<u64, crate::project::CallPrototype>,
     ) -> Option<Self> {
         if types.function_signatures.is_empty()
-            || !matches!(arch, Architecture::X86_64 | Architecture::Arm64)
-            || !llil
-                .instructions
-                .iter()
-                .flat_map(|i| &i.stmts)
-                .any(|s| matches!(s, LlilStmt::BranchIf { .. } | LlilStmt::Jump { .. }))
+            || !matches!(
+                arch,
+                Architecture::X86 | Architecture::X86_64 | Architecture::Arm64
+            )
         {
             return None;
         }
+        let branches = llil
+            .instructions
+            .iter()
+            .flat_map(|i| &i.stmts)
+            .any(|s| matches!(s, LlilStmt::BranchIf { .. } | LlilStmt::Jump { .. }));
+        let valid_type = |ty: &TypeRef| {
+            crate::analysis::type_propagation::single_slot(ty, arch == Architecture::X86)
+        };
         let entry = mlil.entry;
-        let cc = conventions.get(&entry).copied().unwrap_or_default();
-        let abi = resolve_abi(arch, cc)?;
+        let registers = |addr| {
+            let cc = *conventions.get(&addr)?;
+            if arch == Architecture::X86 {
+                crate::analysis::abi::abi_registers(arch, cc, crate::loader::BinaryFormat::Raw)
+            } else {
+                resolve_abi(arch, cc)
+            }
+        };
+        let abi = registers(entry)?;
         let callee_abi = |site, callee| {
             if overrides.contains_key(&site) {
                 return None;
             }
-            resolve_abi(arch, *conventions.get(&callee)?)
+            registers(callee)
         };
-        let report = forwarding(llil, abi, callee_abi)?;
+        let mut report = forwarding(llil, abi, callee_abi, |addr| {
+            types.function_signatures.get(&addr)
+        })?;
+        if arch == Architecture::X86 && abi.arg_regs.is_empty() {
+            report.combine_words(entry, |addr| types.function_signatures.get(&addr));
+        }
+        let fp_result = report.floats.result_bits();
+        if !branches
+            && report.floats.calls.is_empty()
+            && report.floats.operands.is_empty()
+            && fp_result.is_none()
+            && report.stack_loads.is_empty()
+            && report.stack_arguments.is_empty()
+            && !report
+                .arguments
+                .values()
+                .any(|(_, v)| v.iter().any(|s| matches!(s, Value::Integer { .. })))
+        {
+            return None;
+        }
+        let mut outgoing = BTreeMap::new();
+        let mut promotions = BTreeSet::new();
         let mut plan = Self::default();
         let caller = types.function_signatures.get(&entry);
+        let mut result_reg = abi.ret_reg;
+        if let Some(bits) = fp_result
+            && caller.and_then(|sig| float_bits(&sig.return_type)) == Some(bits)
+            && let Some(reg) = abi.float_register(0, bits)
+        {
+            result_reg = reg;
+            for (&exit, lane) in &report.floats.exits {
+                if let Some(value @ Value::Call { .. }) = lane.source {
+                    report.results.insert(value);
+                    report.call_exits.insert(exit);
+                }
+            }
+        }
         // Some exits may explicitly return an incoming parameter. Preserve
         // their ordinary register assignments instead of reading a call
         // temporary that was initialized only on the other arm.
@@ -119,7 +172,7 @@ impl BranchCalls {
             && (!report.call_exits.is_empty() || initial.is_some())
             && let Some(name) = plan.capture(&results, &sig.return_type, types, entry)
         {
-            plan.result = Some((abi.ret_reg, name));
+            plan.result = Some((result_reg, name));
             plan.call_exits = report.call_exits;
             if initial.is_some() {
                 plan.call_exits.extend(report.mixed_exits.into_keys());
@@ -129,6 +182,69 @@ impl BranchCalls {
 
         for inst in &mut mlil.instructions {
             let site = inst.address;
+            // Scalar arithmetic may consume the result more than once.
+            // Refer to one captured producer at its original call site.
+            if let Some(reads) = report.floats.operands.get(&site)
+                && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
+            {
+                let mut bind = |expr: &mut MlilExpr| {
+                    if let MlilExpr::Var(reg) = expr
+                        && let Some(&v @ Value::Call { callee, .. }) = reads.get(&reg.name)
+                        && let Some(sig) = types.function_signatures.get(&callee)
+                        && let Some(name) =
+                            plan.capture(&BTreeSet::from([v]), &sig.return_type, types, entry)
+                    {
+                        *reg = SsaVar {
+                            name,
+                            version: VER_UNKNOWN,
+                        };
+                    }
+                };
+                match src {
+                    MlilExpr::BinOp { left, right, .. } => {
+                        bind(left);
+                        bind(right);
+                    }
+                    _ => bind(src),
+                }
+            }
+            if let Some(values) = report.stack_loads.get(&site)
+                && values.len() == 1
+                && let Some(slot) = values.first().and_then(|v| v.input())
+                && slot >= abi.arg_regs.len()
+                && let Some(sig) = caller
+                && sig.parameters.get(..=slot).is_some_and(|p| {
+                    report.paired_call.is_some() || p.iter().all(|v| valid_type(&v.type_ref))
+                })
+                && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
+            {
+                let load = match src {
+                    MlilExpr::Cast { operand, .. } => operand.as_mut(),
+                    _ => src,
+                };
+                if matches!(load, MlilExpr::Load { .. }) {
+                    let mut expr = MlilExpr::Var(SsaVar {
+                        name: stack_input(slot),
+                        version: VER_UNKNOWN,
+                    });
+                    if let Some(&high) = report.halves.get(&site) {
+                        if high {
+                            expr = MlilExpr::BinOp {
+                                op: crate::il::llil::BinOp::Shr,
+                                left: Box::new(expr),
+                                right: Box::new(MlilExpr::Const(32)),
+                            };
+                        }
+                        expr = MlilExpr::Cast {
+                            signed: false,
+                            bits: 32,
+                            operand: Box::new(expr),
+                        };
+                    }
+                    *load = expr;
+                    plan.bound_stack = true;
+                }
+            }
             let [
                 MlilStmt::Call {
                     target: MlilExpr::Const(target),
@@ -144,27 +260,129 @@ impl BranchCalls {
             let Some(out) = callee_abi(site, *target) else {
                 continue;
             };
-            for (slot, (param, &reg)) in sig.parameters.iter().zip(out.arg_regs).enumerate() {
-                if !register_type(&param.type_ref) {
+            if sig
+                .parameters
+                .iter()
+                .any(|p| float_bits(&p.type_ref).is_some())
+                && arch != Architecture::X86
+            {
+                // Integer-only recovery cannot fill a mixed register list.
+                args.clear();
+                let Some((_, sources)) = report.floats.calls.get(&site) else {
+                    continue;
+                };
+                let Some(locations) = out.scalar_registers(sig) else {
+                    continue;
+                };
+                let incoming = caller.and_then(|s| abi.scalar_registers(s));
+                let bound: Option<Vec<_>> = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, source)| {
+                        let ty = &sig.parameters.get(slot)?.type_ref;
+                        let name = match *source {
+                            Some(Value::Input(i)) if &caller?.parameters.get(i)?.type_ref == ty => {
+                                incoming.as_ref()?.get(i)?.to_string()
+                            }
+                            Some(v @ Value::Call { .. }) => {
+                                plan.capture(&BTreeSet::from([v]), ty, types, entry)?
+                            }
+                            None => locations.get(slot)?.to_string(),
+                            _ => return None,
+                        };
+                        Some(MlilExpr::Var(SsaVar {
+                            name,
+                            version: VER_UNKNOWN,
+                        }))
+                    })
+                    .collect();
+                if let Some(bound) = bound {
+                    *args = bound;
+                }
+                continue;
+            }
+            if report.paired_call == Some(site) && caller.is_some() {
+                // Both words and the caller's full parameter list were
+                // checked before replacing physical pushes with C arguments.
+                let bound: Option<Vec<_>> = (0..sig.parameters.len())
+                    .map(|slot| {
+                        let input = report.arguments.get(&(site, slot))?.1.first()?.input()?;
+                        Some(MlilExpr::Var(SsaVar {
+                            name: stack_input(input),
+                            version: VER_UNKNOWN,
+                        }))
+                    })
+                    .collect();
+                if let Some(bound) = bound {
+                    for &store in report.stack_arguments.values().flatten() {
+                        outgoing.insert(store, site);
+                    }
+                    *args = bound;
+                    plan.bound_stack = true;
+                }
+                continue;
+            }
+            // The generic push simulation treats pushes as a cdecl prefix.
+            // A proven x64 push follows the register arguments instead.
+            if arch == Architecture::X86_64
+                && sig.parameters.len() > out.arg_regs.len()
+                && matches!(
+                    report.stack_arguments.get(&(site, out.arg_regs.len())),
+                    Some(None)
+                )
+                && (0..out.arg_regs.len()).all(|slot| report.arguments.contains_key(&(site, slot)))
+            {
+                args.clear();
+            }
+            for (slot, param) in sig.parameters.iter().enumerate() {
+                let reg = out.arg_regs.get(slot);
+                if !valid_type(&param.type_ref) {
                     break;
                 }
                 let Some((_, values)) = report.arguments.get(&(site, slot)) else {
+                    if slot < args.len() && reg.is_some() {
+                        continue;
+                    }
                     break;
                 };
-                let name = if values.iter().all(|v| matches!(v, Value::Call { .. })) {
+                let name = if let Some(&v @ Value::Integer { slot: i, .. }) = values.first() {
+                    let Some(caller) = caller else { break };
+                    let Some(source) = caller.parameters.get(i) else {
+                        break;
+                    };
+                    if values.len() != 1
+                        || v.integer_type(&param.type_ref).as_ref() != Some(&source.type_ref)
+                        || !caller.parameters[..=i]
+                            .iter()
+                            .all(|p| valid_type(&p.type_ref))
+                    {
+                        break;
+                    }
+                    if slot < args.len()
+                        && reg.is_some()
+                        && (branches || abi.arg_regs.get(i) != reg)
+                    {
+                        continue;
+                    }
+                    promotions.insert((site, slot));
+                    abi.arg_regs.get(i).map_or_else(
+                        || stack_input(i),
+                        |r| crate::il::mlil::canonical_register(r),
+                    )
+                } else if values.iter().all(|v| matches!(v, Value::Call { .. })) {
                     let Some(name) = plan.capture(values, &param.type_ref, types, entry) else {
                         break;
                     };
                     name
                 } else {
-                    if slot < args.len() {
+                    if slot < args.len() && reg.is_some() {
                         continue;
                     }
                     let Some(caller) = caller else { break };
                     if !values.iter().all(|v| {
                         matches!(v, Value::Input(i)
                         if caller.parameters.get(*i).is_some_and(|p|p.type_ref == param.type_ref)
-                        && caller.parameters[..=*i].iter().all(|p|register_type(&p.type_ref)))
+                        && caller.parameters[..=*i].iter().all(|p|valid_type(&p.type_ref)))
                     }) {
                         break;
                     }
@@ -173,11 +391,21 @@ impl BranchCalls {
                     if values.len() == 1
                         && let Some(Value::Input(i)) = values.first()
                     {
-                        abi.arg_regs.get(*i)?.to_string()
-                    } else {
+                        abi.arg_regs
+                            .get(*i)
+                            .map_or_else(|| stack_input(*i), |r| r.to_string())
+                    } else if let Some(reg) = reg {
                         reg.to_string()
+                    } else {
+                        break;
                     }
                 };
+                if let Some(store) = report.stack_arguments.get(&(site, slot)) {
+                    plan.bound_stack = true;
+                    if let Some(addr) = store {
+                        outgoing.insert(*addr, site);
+                    }
+                }
                 let value = MlilExpr::Var(SsaVar {
                     name,
                     version: VER_UNKNOWN,
@@ -189,27 +417,90 @@ impl BranchCalls {
                 }
             }
         }
-        // A register copy can survive dead-store elimination when the same
-        // register also has live-in uses. Bind its source to the value saved
-        // on every predecessor, avoiding a phantom return-register parameter.
+        // A typed C argument already performs the promotion. Drop a final
+        // redundant copy or cast only if all call inputs are bound directly
+        // and there is no other consumer of that assignment.
+        if !branches
+            && plan.result.is_some()
+            && let [.., prep, call, ret] = mlil.instructions.as_mut_slice()
+            && matches!(ret.stmts.as_slice(), [MlilStmt::Return])
+            && let [MlilStmt::Call { args, .. }] = call.stmts.as_slice()
+            && let [MlilStmt::Assign { dest, src }] = prep.stmts.as_slice()
+            && let MlilExpr::Var(input) = match src {
+                MlilExpr::Cast { operand, .. } => operand.as_ref(),
+                other => other,
+            }
+            && args.iter().enumerate().any(|(i, arg)| {
+                promotions.contains(&(call.address, i))
+                    && matches!(arg, MlilExpr::Var(v) if v.name==input.name)
+            })
+            && args.iter().enumerate().all(|(i, arg)| {
+                matches!(arg, MlilExpr::Var(v)
+                if v.name != dest.name || promotions.contains(&(call.address,i)))
+            })
+        {
+            prep.stmts.clear();
+        }
+        // A private outgoing store directly before its call is represented
+        // by the argument. Retain stores with intervening uses or control flow.
+        if !outgoing.is_empty() && !branches && !report.stack_address_taken {
+            let mut next_call = None;
+            let mut tail = true;
+            for inst in mlil.instructions.iter_mut().rev() {
+                match inst.stmts.as_slice() {
+                    [MlilStmt::Return | MlilStmt::Nop] if next_call.is_none() => {}
+                    [
+                        MlilStmt::Assign {
+                            dest,
+                            src:
+                                MlilExpr::BinOp {
+                                    op: crate::il::llil::BinOp::Add,
+                                    right,
+                                    ..
+                                },
+                        },
+                    ] if next_call.is_none()
+                        && matches!(dest.name.as_str(), "rsp" | "sp")
+                        && matches!(right.as_ref(), MlilExpr::Const(_)) => {}
+                    [MlilStmt::Call { .. }] if tail => {
+                        next_call = Some(inst.address);
+                        tail = false;
+                    }
+                    [MlilStmt::Store { .. }]
+                        if next_call.is_some()
+                            && outgoing.get(&inst.address).copied() == next_call =>
+                    {
+                        inst.stmts.clear();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // A copy or spill can survive dead-store elimination. Bind its
+        // source only when all predecessors used the same captured result,
+        // avoiding a phantom return-register parameter.
         for inst in &mut mlil.instructions {
-            if let Some(values) = report.copies.get(&inst.address)
-                && let Some(Value::Call { site, .. }) = values.first()
-                && let Some(name) = plan.captures.get(site)
-                && values.iter().all(
-                    |v| matches!(v,Value::Call {site,..} if plan.captures.get(site)==Some(name)),
-                )
-                && let [
+            let (src, values) = match inst.stmts.as_mut_slice() {
+                [MlilStmt::Store { value, .. }] => (value, report.stack_stores.get(&inst.address)),
+                [
                     MlilStmt::Assign {
-                        src: MlilExpr::Var(src),
+                        src: src @ MlilExpr::Var(_),
                         ..
                     },
-                ] = inst.stmts.as_mut_slice()
+                ] => (src, report.copies.get(&inst.address)),
+                _ => continue,
+            };
+            if let Some(values) = values
+                && let Some(Value::Call { site, .. }) = values.first()
+                && let Some(name) = plan.captures.get(site)
+                && values.iter().all(|v| {
+                    matches!(v, Value::Call { site, .. } if plan.captures.get(site) == Some(name))
+                })
             {
-                *src = SsaVar {
+                *src = MlilExpr::Var(SsaVar {
                     name: name.clone(),
                     version: VER_UNKNOWN,
-                };
+                });
             }
         }
         Some(plan)

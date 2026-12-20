@@ -84,7 +84,7 @@ pattern.
    type or offset and choose **Save field**. Pseudocode uses the same member name for
    reads and writes. Moving a scalar field or changing its width can leave an access
    unmatched. That access retains its original width and byte offset.
-4. Run **View → Re-Analyze…** with type propagation enabled. On x86-64 and AArch64,
+4. Run **View → Re-Analyze…** with type propagation enabled. On x86, x86-64 and AArch64,
    Sleuthre follows full-width register copies across direct branches. Each path
    reaching a shared use must preserve a tracked value. The callee must use the
    incoming pointer before overwriting it. Conflicts and local overrides limit propagation.
@@ -128,13 +128,64 @@ a `uint32_t`, the wrapper can inherit both types. If the return types disagree,
 the argument can still be recovered. The pseudocode keeps each call on its original
 branch and can store the selected result in a temporary such as `call_value_1005`.
 
-At a join, every reachable predecessor must supply a tracked value for that register.
+At a join, every reachable predecessor must supply a tracked value for the register or stack slot.
 The analysis revisits loops until the incoming values stabilize and checks all
 reachable returns together. A partial write on one path can invalidate a register
 for the whole join. An intervening call clears incoming register values. A void
 alternative cannot establish a shared result. The analysis skips unresolved jump
 targets and limits the number of blocks, alternative sources and instruction visits.
-Stack arguments and floating-point registers are outside this analysis.
+Full-word loads and stores can carry a parameter or call result across branches.
+The analysis follows constant offsets from the stack pointer (SP), including copies
+through a frame pointer. A partial overwrite through an alias, an unknown write,
+a popped slot or another call invalidates the affected evidence. If two paths
+reuse a slot for different values, both sources must support the inferred type.
+
+For integer and pointer arguments, these are the first stack positions in bytes.
+The caller offset uses SP immediately before the call. The callee offset uses SP on entry.
+
+| Calling convention | First stack argument (zero-based) | Caller offset | Callee offset |
+| --- | ---: | ---: | ---: |
+| x86 cdecl / stdcall | 0 | 0 | 4 |
+| x86-64 System V | 6 | 0 | 8 |
+| Windows x64 | 4 | 32 | 40 |
+| AArch64 AAPCS64 | 8 | 0 | 0 |
+
+An outgoing store alone cannot establish that the callee takes an argument.
+The analysis also needs a known parameter or evidence that the callee uses it.
+Tracking covers the first 16 physical argument positions and up to 64 live stack
+stores.
+
+Scalar floating-point recovery covers register moves, addition, subtraction,
+multiplication and division. A single-precision instruction provides evidence
+for `float`, and double precision provides evidence for `double`. The analysis
+also follows typed direct calls and requires compatible precision at all
+reachable returns. A packed vector write invalidates the scalar value.
+
+| Calling convention | Scalar argument registers | Scalar return |
+| --- | --- | --- |
+| x86-64 System V | XMM0–XMM7 | XMM0 |
+| Windows x64 | XMM0–XMM3 by argument position | XMM0 |
+| AArch64 AAPCS64 | S0–S7 or D0–D7 | S0 or D0 |
+
+System V and AAPCS64 count integer and floating-point registers separately.
+For a wrapper without its own signature, Sleuthre uses the typed callee's
+argument order when it can identify every forwarded register. Confirm that
+order when reviewing mixed signatures. The scalar analysis skips variadic
+argument lists, floating-point stack arguments and aggregate layouts.
+
+When an integer argument reaches a typed call through a sign or zero extension,
+Sleuthre can recover the narrower input type. For example, sign-extending a byte
+for an `int32_t` parameter gives `int8_t → int32_t` in the evidence view.
+Zero-extending the same byte gives `uint8_t → int32_t`. The callee keeps its
+declared type. A narrow spill must reload the same bytes. Disagreement across
+paths or an unsupported use such as a pointer prevents this inference.
+
+For 32-bit x86 cdecl and stdcall wrappers, a known `int64_t` or `uint64_t`
+parameter consumes two consecutive stack words. Sleuthre checks the low and
+high halves and the full argument order before showing one C argument.
+It can follow a reordered argument list when every input word is accounted
+for. Missing, reversed or repeated halves, variadic calls and multiple
+candidate calls prevent pairing.
 
 Run **View → Re-Analyze…** with type propagation enabled to recompute inferred signatures.
 Open **Inference Evidence → Signatures** or click a decompiler signature badge. Each
@@ -144,7 +195,8 @@ its pseudocode. Saved projects retain the last report. Re-analysis replaces it a
 never treats previous guesses as independent evidence.
 
 The score ranks evidence on a 100-point scale. A reviewed layout at the same slot
-starts at 95. A direct transfer scores 90, with 10 points deducted for each additional
+starts at 95. Scalar instruction evidence starts at 80. A direct transfer scores
+90, with 10 points deducted for each additional
 transfer down to 40. Agreement from multiple distinct typed slots adds 5. Duplicate
 calls and cycles add no support. These are heuristic scores, not probabilities.
 
@@ -156,8 +208,8 @@ signature. Correct a source or set a call-site override and re-analyze to reasse
 Manual signatures, debug information and library types remain authoritative. A call-site
 override stays local to that instruction. An indirect call can contribute evidence when its target resolves
 to a known function or import. This includes register-held addresses, spilled function
-pointers and pointer-sized entries in read-only tables. Tracking these indirect targets
-and memory spills remains local to a basic block.
+pointers and pointer-sized entries in read-only tables. Tracking indirect targets
+and spills at absolute addresses remains local to a basic block.
 
 ## Editing pseudocode
 

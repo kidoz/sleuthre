@@ -30,6 +30,9 @@ pub enum LlilExpr {
     Zx { bits: u8, operand: ExprId },
     /// Take the low `bits` of `operand` and sign-extend (`movsx`, `ldrsw`).
     Sx { bits: u8, operand: ExprId },
+    /// A scalar floating-point move or arithmetic result. Packed SIMD
+    /// operations use VectorOp even when they share the same register.
+    Float { bits: u8, operand: ExprId },
     /// A flag condition (e.g. result of a comparison).
     Flag(FlagCondition),
     /// SIMD vector operation.

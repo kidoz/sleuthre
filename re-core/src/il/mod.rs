@@ -36,9 +36,8 @@ pub fn lift_function(
         Architecture::RiscV32 | Architecture::RiscV64 => {
             lifter_riscv::lift_function(name, entry, instructions)
         }
-        Architecture::X86 | Architecture::X86_64 => {
-            lifter_x86::lift_function(name, entry, instructions)
-        }
+        Architecture::X86 => lifter_x86::lift_with_word(name, entry, instructions, 4),
+        Architecture::X86_64 => lifter_x86::lift_function(name, entry, instructions),
     }
 }
 

@@ -322,8 +322,8 @@ enum Endpoint {
 pub(crate) mod forwarding;
 mod signatures;
 pub(super) use signatures::SignatureFlow;
-pub(crate) use signatures::register_type;
 pub use signatures::{SignatureAnchor, SignatureEvidence};
+pub(crate) use signatures::{register_type, single_slot};
 
 pub struct TypePropagator<'a> {
     functions: &'a FunctionManager,
@@ -396,6 +396,11 @@ impl<'a> TypePropagator<'a> {
     ) -> Self {
         use super::struct_inference::EvidenceStatus;
         for flow in flows {
+            self.flow.x86_32 |= flow.x86_32;
+            self.flow.scalar_entries.extend(flow.scalar_entries);
+            self.flow.scalar_types.extend(flow.scalar_types);
+            self.flow.paired_entries.extend(flow.paired_entries);
+            self.flow.projections.extend(flow.projections);
             self.flow.reads.extend(flow.reads);
             self.flow.forwards.extend(flow.forwards);
             self.flow.returns.extend(flow.returns);
@@ -439,59 +444,69 @@ impl<'a> TypePropagator<'a> {
         debug_info: &DebugInfo,
         types: &TypeManager,
     ) -> BTreeMap<u64, FunctionTypeInfo> {
-        let mut result: BTreeMap<u64, FunctionTypeInfo> = BTreeMap::new();
+        self.propagate_seeded(&self.signature_seeds(debug_info, types))
+    }
 
-        // === Pass 1: Seed ===
-        for &addr in self.functions.functions.keys() {
-            let mut info = FunctionTypeInfo::default();
-
-            // Priority 1: debug info
-            if let Some(sig) = debug_info.function_signatures.get(&addr) {
-                info.signature = Some(sig.clone());
-            }
-            // Priority 2: existing type manager signatures
-            else if let Some(sig) = types
-                .function_signatures
-                .get(&addr)
-                .filter(|s| !s.source.is_inferred())
-            {
-                info.signature = Some(sig.clone());
-            }
-            // Priority 3: import name → type library lookup. Import names
-            // carry linker decoration (`_GetVersion@0`, `__imp_CreateFileW`),
-            // so match through the undecorated spellings too.
-            else if let Some(import_name) = self.find_import_name(addr)
-                && let Some(lib_sig) = self.type_libs.resolve_symbol(&import_name)
-            {
-                info.signature = Some(lib_sig.clone());
-            }
-            // Priority 4: function name → type library lookup
-            else if let Some(func) = self.functions.functions.get(&addr)
-                && !func.name.starts_with("sub_")
-                && let Some(lib_sig) = self.type_libs.resolve_symbol(&func.name)
-            {
-                info.signature = Some(lib_sig.clone());
-            }
-
-            if info.signature.is_some() {
-                result.insert(addr, info);
-            }
-        }
-
-        // Import slots need not have their own function record. Resolve them
-        // for inference only, without turning data addresses into functions.
+    /// The lifter and the graph solver must agree on which signatures are
+    /// authoritative. Never use a previous inference to lay out stack words.
+    pub(super) fn signature_seeds<'s>(
+        &self,
+        debug_info: &'s DebugInfo,
+        types: &'s TypeManager,
+    ) -> BTreeMap<u64, &'s FunctionSignature>
+    where
+        'a: 's,
+    {
         let mut seeds = BTreeMap::new();
         for imp in self.imports {
             if let Some(sig) = self.type_libs.resolve_symbol(&imp.name) {
                 seeds.insert(imp.address, sig);
             }
         }
-        for (&addr, info) in &result {
-            if let Some(sig) = &info.signature {
+        for (&addr, func) in &self.functions.functions {
+            let sig = debug_info
+                .function_signatures
+                .get(&addr)
+                .or_else(|| {
+                    types
+                        .function_signatures
+                        .get(&addr)
+                        .filter(|s| !s.source.is_inferred())
+                })
+                .or_else(|| {
+                    self.find_import_name(addr)
+                        .and_then(|name| self.type_libs.resolve_symbol(&name))
+                })
+                .or_else(|| {
+                    (!func.name.starts_with("sub_"))
+                        .then(|| self.type_libs.resolve_symbol(&func.name))
+                        .flatten()
+                });
+            if let Some(sig) = sig {
                 seeds.insert(addr, sig);
             }
         }
-        let inferred = self.infer_signatures(&seeds);
+        seeds
+    }
+
+    pub(super) fn propagate_seeded(
+        &self,
+        seeds: &BTreeMap<u64, &FunctionSignature>,
+    ) -> BTreeMap<u64, FunctionTypeInfo> {
+        // Import slots can supply evidence without becoming functions.
+        let mut result = BTreeMap::new();
+        for (&addr, &sig) in seeds {
+            if self.functions.functions.contains_key(&addr) {
+                result.insert(
+                    addr,
+                    FunctionTypeInfo {
+                        signature: Some(sig.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let inferred = self.infer_signatures(seeds);
         for (addr, info) in inferred {
             let item = result.entry(addr).or_default();
             if info.signature.is_some() {

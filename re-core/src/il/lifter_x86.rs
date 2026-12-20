@@ -65,10 +65,19 @@ fn build_source_operands(func: &mut LlilFunction, ops: &str) -> Vec<ExprId> {
 
 /// Lift a sequence of native x86 instructions into an `LlilFunction`.
 pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> LlilFunction {
+    lift_with_word(name, entry, instructions, 8)
+}
+
+pub(super) fn lift_with_word(
+    name: &str,
+    entry: u64,
+    instructions: &[Instruction],
+    word: u8,
+) -> LlilFunction {
     let mut func = LlilFunction::new(name.to_string(), entry);
 
     for insn in instructions {
-        let mut stmts = lift_instruction(&mut func, insn);
+        let mut stmts = lift_instruction(&mut func, insn, word);
         if stmts.is_empty() {
             // A helper bailed on malformed/unexpected operands: record the
             // original text as an explicit barrier instead of silently
@@ -136,7 +145,7 @@ fn rewrite_operand(op_str: &str, next_ip: u64) -> Option<String> {
 }
 
 /// Lift a single native instruction into one or more LLIL statements.
-fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt> {
+fn lift_instruction(func: &mut LlilFunction, insn: &Instruction, word: u8) -> Vec<LlilStmt> {
     let mn = crate::disasm::lower_text(&insn.mnemonic);
     let rewritten;
     let ops_src =
@@ -157,11 +166,56 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
 
         // --- Data movement ---
         "mov" | "movabs" => lift_mov(func, &ops),
+        "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss"
+        | "divsd"
+            if word == 8 && ops.len() == 2 && ops.iter().all(|op| op.starts_with("xmm")) =>
+        {
+            let bits = if mn.ends_with("ss") { 32 } else { 64 };
+            let op = match &mn[..3] {
+                "add" => Some(BinOp::FAdd),
+                "sub" => Some(BinOp::FSub),
+                "mul" => Some(BinOp::FMul),
+                "div" => Some(BinOp::FDiv),
+                _ => None,
+            };
+            let right = func.reg(ops[1]);
+            let operand = if let Some(op) = op {
+                let left = func.reg(ops[0]);
+                func.binop(op, left, right)
+            } else {
+                right
+            };
+            let src = func.add_expr(LlilExpr::Float { bits, operand });
+            vec![LlilStmt::SetReg {
+                dest: ops[0].into(),
+                src,
+            }]
+        }
         "movzx" => lift_mov_extend(func, &ops, false),
         "movsx" | "movsxd" => lift_mov_extend(func, &ops, true),
         "lea" => lift_lea(func, &ops),
-        "push" => lift_push(func, &ops),
-        "pop" => lift_pop(func, &ops),
+        "push" | "pop" => {
+            // The operand-size override changes the slot width, not the
+            // stack register. Only inspect prefixes, never immediate bytes.
+            let narrow = insn
+                .bytes
+                .iter()
+                .copied()
+                .take_while(|b| {
+                    matches!(
+                        *b,
+                        0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+                    ) || (word == 8 && (0x40..=0x4f).contains(b))
+                })
+                .any(|b| b == 0x66);
+            let size = if narrow { 2 } else { word };
+            let sp = if word == 4 { "esp" } else { "rsp" };
+            if mn == "push" {
+                lift_push(func, &ops, sp, size)
+            } else {
+                lift_pop(func, &ops, sp, size)
+            }
+        }
         "xchg" => lift_xchg(func, &ops),
 
         // --- Arithmetic ---
@@ -248,7 +302,7 @@ fn lift_mov_extend(func: &mut LlilFunction, ops: &[&str], signed: bool) -> Vec<L
 /// Bit width of a `movzx`/`movsx` *source* operand — a narrow register name
 /// or a memory size prefix. `None` when unrecognized (degrades to a plain
 /// move, the previous behavior).
-fn x86_operand_width_bits(op: &str) -> Option<u8> {
+pub(crate) fn x86_operand_width_bits(op: &str) -> Option<u8> {
     let op = op.trim();
     if op.contains("ptr") {
         // Check qword/dword before the bare "word" substring they contain.
@@ -435,42 +489,42 @@ fn lift_lea(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     }]
 }
 
-fn lift_push(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
+fn lift_push(func: &mut LlilFunction, ops: &[&str], sp: &str, word: u8) -> Vec<LlilStmt> {
     if ops.is_empty() {
         return vec![LlilStmt::Nop];
     }
     let val = parse_operand(func, ops[0]);
-    let rsp = func.reg("rsp");
-    let eight = func.const_val(8);
-    let new_rsp = func.binop(BinOp::Sub, rsp, eight);
+    let rsp = func.reg(sp);
+    let step = func.const_val(word.into());
+    let new_rsp = func.binop(BinOp::Sub, rsp, step);
     vec![
         LlilStmt::SetReg {
-            dest: "rsp".into(),
+            dest: sp.into(),
             src: new_rsp,
         },
         LlilStmt::Store {
             addr: new_rsp,
             value: val,
-            size: 8,
+            size: word,
         },
     ]
 }
 
-fn lift_pop(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
+fn lift_pop(func: &mut LlilFunction, ops: &[&str], sp: &str, word: u8) -> Vec<LlilStmt> {
     if ops.is_empty() {
         return vec![LlilStmt::Nop];
     }
-    let rsp = func.reg("rsp");
-    let loaded = func.load(rsp, 8);
-    let eight = func.const_val(8);
-    let new_rsp = func.binop(BinOp::Add, rsp, eight);
+    let rsp = func.reg(sp);
+    let loaded = func.load(rsp, word);
+    let step = func.const_val(word.into());
+    let new_rsp = func.binop(BinOp::Add, rsp, step);
     vec![
         LlilStmt::SetReg {
             dest: ops[0].trim().to_string(),
             src: loaded,
         },
         LlilStmt::SetReg {
-            dest: "rsp".into(),
+            dest: sp.into(),
             src: new_rsp,
         },
     ]

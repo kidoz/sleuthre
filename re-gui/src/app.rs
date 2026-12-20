@@ -1979,6 +1979,7 @@ mod tests {
             parameter: None,
             source: Some(SignatureSource::Manual),
             type_name: "uint32_t".into(),
+            promoted_to: None,
         };
         let row = SignatureEvidence {
             parameter: None,
@@ -1993,6 +1994,16 @@ mod tests {
             entry,
             vec![
                 row.clone(),
+                SignatureEvidence {
+                    parameter: Some(1),
+                    anchor: SignatureAnchor {
+                        parameter: Some(0),
+                        type_name: "int8_t".into(),
+                        promoted_to: Some("int32_t".into()),
+                        ..anchor.clone()
+                    },
+                    ..row.clone()
+                },
                 SignatureEvidence {
                     parameter: Some(0),
                     confidence: 0,
@@ -2015,6 +2026,7 @@ mod tests {
         assert!(app.inference_signatures);
         assert_eq!(app.inference_filter, format!("{entry:#x}"));
         assert!(graph_text(&frame, "90/100").is_some());
+        assert!(graph_text(&frame, "int8_t → int32_t · manual 0x140001020 arg0").is_some());
         assert!(graph_text(&frame, "uint32_t · manual 0x140001020 return vs char*").is_some());
         click_at_width(&mut app, &ctx, width, "Conflicts only");
         let frame = draw(&mut app, &ctx, width, vec![]);

@@ -6,13 +6,13 @@
 //! first argument in `rdi` and returns in `rax` lets the type propagator follow
 //! values across call boundaries.
 //!
-//! Only register-passing conventions are modelled. Stack-passed arguments (x86
-//! `cdecl`/`stdcall`) yield an empty `arg_regs` — recovering those needs stack
-//! reasoning that is out of scope here.
+//! Stack-only conventions have an empty register prefix. Signature recovery
+//! models their stack slots separately from the register list.
 
 use crate::analysis::functions::CallingConvention;
 use crate::arch::Architecture;
 use crate::loader::BinaryFormat;
+use crate::types::{FunctionSignature, PrimitiveType, TypeRef};
 
 /// The registers an ABI uses for the first integer/pointer arguments (in order)
 /// and for the integer/pointer return value.
@@ -81,6 +81,79 @@ pub fn abi_registers(
         // MIPS register naming needs verifying against the MIPS lifter first.
         Architecture::Mips | Architecture::Mips64 => return None,
     })
+}
+
+pub(crate) fn float_bits(mut ty: &TypeRef) -> Option<u8> {
+    while let TypeRef::Const(t) | TypeRef::Volatile(t) = ty {
+        ty = t;
+    }
+    match ty {
+        TypeRef::Primitive(PrimitiveType::F32) => Some(32),
+        TypeRef::Primitive(PrimitiveType::F64) => Some(64),
+        _ => None,
+    }
+}
+
+impl AbiRegisters {
+    pub(crate) fn float_register(self, index: usize, bits: u8) -> Option<&'static str> {
+        const XMM: [&str; 8] = [
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        ];
+        const S: [&str; 8] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+        const D: [&str; 8] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"];
+        match (self.ret_reg, bits) {
+            ("rax", 32 | 64) if !self.windows_slots() || index < 4 => XMM.get(index),
+            ("x0", 32) => S.get(index),
+            ("x0", 64) => D.get(index),
+            _ => None,
+        }
+        .copied()
+    }
+
+    fn windows_slots(self) -> bool {
+        self.ret_reg == "rax" && self.arg_regs.first() == Some(&"rcx")
+    }
+
+    /// Microsoft x64 assigns an ordinal to each argument. System V and
+    /// AAPCS64 advance their integer and floating-point banks separately.
+    /// Opaque aggregates, variadics and overflow require a different layout.
+    pub(crate) fn scalar_registers(self, sig: &FunctionSignature) -> Option<Vec<&'static str>> {
+        if sig.is_variadic || sig.parameters.len() > 16 || !matches!(self.ret_reg, "rax" | "x0") {
+            return None;
+        }
+        let (mut integer, mut float) = (0, 0);
+        sig.parameters
+            .iter()
+            .enumerate()
+            .map(|(slot, p)| {
+                if let Some(bits) = float_bits(&p.type_ref) {
+                    let reg =
+                        self.float_register(if self.windows_slots() { slot } else { float }, bits)?;
+                    float += 1;
+                    Some(reg)
+                } else {
+                    let mut ty = &p.type_ref;
+                    while let TypeRef::Const(inner) | TypeRef::Volatile(inner) = ty {
+                        ty = inner;
+                    }
+                    if matches!(
+                        ty,
+                        TypeRef::Named(_)
+                            | TypeRef::Array { .. }
+                            | TypeRef::Primitive(PrimitiveType::Void)
+                    ) {
+                        return None;
+                    }
+                    let reg =
+                        *self
+                            .arg_regs
+                            .get(if self.windows_slots() { slot } else { integer })?;
+                    integer += 1;
+                    Some(reg)
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

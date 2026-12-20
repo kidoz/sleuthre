@@ -392,7 +392,7 @@ pub(crate) fn register_display_name(canonical_reg: &str) -> String {
     })
 }
 
-fn pretty_var_name(ssa: &SsaVar) -> String {
+pub(super) fn pretty_var_name(ssa: &SsaVar) -> String {
     let base: &str = match ssa.name.as_str() {
         // x86 / x86-64 general-purpose: GAS-style low halves map to the same alias.
         "rax" | "eax" | "ax" | "al" | "ah" => "result",

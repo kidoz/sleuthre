@@ -16,6 +16,9 @@ pub struct SignatureAnchor {
     pub parameter: Option<usize>,
     pub source: Option<SignatureSource>,
     pub type_name: String,
+    /// Integer type at the receiving parameter when a cast changed width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_to: Option<String>,
 }
 
 /// One inferred or disputed slot. Scores rank evidence, not probabilities.
@@ -46,9 +49,9 @@ impl Endpoint {
         }
     }
 
-    fn usable(self, seeds: &BTreeMap<u64, &FunctionSignature>) -> bool {
+    fn usable(self, seeds: &BTreeMap<u64, &FunctionSignature>, x86_32: bool) -> bool {
         let (addr, slot) = self.slot();
-        if slot.is_some_and(|i| i >= 8) {
+        if slot.is_some_and(|i| i >= super::forwarding::MAX_ARGUMENTS) {
             return false;
         }
         let Some(sig) = seeds.get(&addr) else {
@@ -60,15 +63,29 @@ impl Endpoint {
             Some(i) => sig
                 .parameters
                 .get(..=i)
-                .is_some_and(|params| params.iter().all(|p| register_type(&p.type_ref))),
-            None => register_type(&sig.return_type),
+                .is_some_and(|params| params.iter().all(|p| single_slot(&p.type_ref, x86_32))),
+            None => single_slot(&sig.return_type, x86_32),
         }
     }
 }
 
-pub(crate) fn register_type(mut ty: &TypeRef) -> bool {
+pub(crate) fn register_type(ty: &TypeRef) -> bool {
+    single_slot(ty, false)
+}
+
+/// A 64-bit scalar occupies two stack words in the 32-bit x86 ABI.
+/// Opaque by-value types may also consume multiple words.
+pub(crate) fn single_slot(mut ty: &TypeRef, x86_32: bool) -> bool {
     while let TypeRef::Const(t) | TypeRef::Volatile(t) = ty {
         ty = t;
+    }
+    if x86_32
+        && matches!(
+            ty,
+            TypeRef::Primitive(PrimitiveType::I64 | PrimitiveType::U64) | TypeRef::Named(_)
+        )
+    {
+        return false;
     }
     !matches!(
         ty,
@@ -80,8 +97,13 @@ pub(crate) fn register_type(mut ty: &TypeRef) -> bool {
 /// Capture full-width copies before MLIL canonicalizes subregisters.
 #[derive(Default)]
 pub(in crate::analysis) struct SignatureFlow {
+    pub(super) x86_32: bool,
+    pub(super) scalar_types: BTreeMap<Endpoint, Vec<TypeRef>>,
+    pub(super) scalar_entries: BTreeSet<u64>,
+    pub(super) paired_entries: BTreeSet<u64>,
+    pub(super) projections: BTreeMap<Endpoint, Vec<(Endpoint, TypeRef)>>,
     pub(super) reads: BTreeSet<Endpoint>,
-    pub(super) forwards: Vec<(Vec<Endpoint>, Endpoint)>,
+    pub(super) forwards: Vec<(Vec<Endpoint>, Endpoint, bool)>,
     pub(super) returns: Vec<(Vec<Endpoint>, Endpoint)>,
 }
 
@@ -92,20 +114,113 @@ impl SignatureFlow {
         entry: u64,
         abi: AbiRegisters,
         callee_abi: impl Fn(u64, u64) -> Option<AbiRegisters>,
+        seeds: &BTreeMap<u64, &FunctionSignature>,
     ) {
-        let Some(report) = forwarding(il, abi, callee_abi) else {
+        self.x86_32 = abi.ret_reg == "eax";
+        let Some(mut report) = forwarding(il, abi, callee_abi, |addr| seeds.get(&addr).copied())
+        else {
             return;
         };
+        if self.x86_32 && abi.arg_regs.is_empty() {
+            report.combine_words(entry, |addr| seeds.get(&addr).copied());
+            if report.paired_call.is_some() {
+                self.paired_entries.insert(entry);
+            }
+        }
+        let fp = &report.floats;
+        let scalar = |bits| {
+            TypeRef::Primitive(if bits == 32 {
+                PrimitiveType::F32
+            } else {
+                PrimitiveType::F64
+            })
+        };
+        if !fp.ambiguous && (!fp.reads.is_empty() || !fp.calls.is_empty()) {
+            self.scalar_entries.insert(entry);
+            // Instruction evidence identifies a hardware lane. Prefer a
+            // declared layout, then the order of a forwarded prototype.
+            let declared = seeds.get(&entry).and_then(|sig| abi.scalar_registers(sig));
+            for &(i, bits) in &fp.reads {
+                if let Some(slot) = fp.slot(declared.as_deref(), i) {
+                    self.scalar_types
+                        .entry(Parameter(entry, slot))
+                        .or_default()
+                        .push(scalar(bits));
+                }
+            }
+            for (callee, args) in fp.calls.values() {
+                for (i, arg) in args.iter().enumerate() {
+                    let to = Parameter(*callee, i);
+                    if let Some(Value::Input(slot)) = arg
+                        && let Some(ty) = to.known(seeds)
+                    {
+                        self.projections
+                            .entry(Parameter(entry, *slot))
+                            .or_default()
+                            .push((to, ty.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(bits) = fp.result_bits() {
+            for lane in fp.exits.values() {
+                let node = Return(entry);
+                if let Some(Value::Call { callee, .. }) = lane.source {
+                    let to = Return(callee);
+                    if let Some(ty) = to.known(seeds) {
+                        self.projections
+                            .entry(node)
+                            .or_default()
+                            .push((to, ty.clone()));
+                    }
+                } else {
+                    self.scalar_types
+                        .entry(node)
+                        .or_default()
+                        .push(scalar(bits));
+                }
+            }
+        }
         let endpoint = |value| match value {
-            Value::Input(i) => Parameter(entry, i),
+            Value::Input(i) | Value::Integer { slot: i, .. } => Parameter(entry, i),
             Value::Call { callee, .. } => Return(callee),
         };
         self.reads
             .extend(report.reads.into_iter().map(|i| Parameter(entry, i)));
-        for ((_, i), (callee, values)) in report.arguments {
+        for ((site, i), (callee, values)) in report.arguments {
+            if report.paired_call == Some(site) {
+                if let Some(&Value::Input(slot)) = values.first()
+                    && let Some(ty) = Parameter(callee, i).known(seeds)
+                {
+                    self.projections
+                        .entry(Parameter(entry, slot))
+                        .or_default()
+                        .push((Parameter(callee, i), ty.clone()));
+                }
+                continue;
+            }
+            if values.iter().any(|v| matches!(v, Value::Integer { .. })) {
+                // A cast is directional. Equating the two endpoints would
+                // import the promoted type back into the narrow source.
+                let to = Parameter(callee, i);
+                if let Some(target) = to.known(seeds)
+                    && to.usable(seeds, self.x86_32)
+                    && values.len() == 1
+                    && let Some(&v) = values.first()
+                    && let Some(ty) = v.integer_type(target)
+                    && endpoint(v).usable(seeds, self.x86_32)
+                {
+                    self.projections
+                        .entry(endpoint(v))
+                        .or_default()
+                        .push((to, ty));
+                }
+                continue;
+            }
             self.forwards.push((
                 values.into_iter().map(endpoint).collect(),
                 Parameter(callee, i),
+                report.stack_arguments.contains_key(&(site, i)),
             ));
         }
         if !report.results.is_empty() {
@@ -122,11 +237,31 @@ type Graph = BTreeMap<Endpoint, BTreeSet<Endpoint>>;
 impl TypePropagator<'_> {
     fn links(&self, seeds: &BTreeMap<u64, &FunctionSignature>) -> Graph {
         let mut links = Graph::new();
-        for &node in self.layouts.keys() {
+        for &node in self
+            .layouts
+            .keys()
+            .chain(self.flow.projections.keys())
+            .chain(self.flow.scalar_types.keys())
+        {
             links.entry(node).or_default();
         }
+        // Physical integer slots cannot stand for a mixed register list,
+        // either half of a pair, or a separately recovered scalar return.
+        let compatible = |node: Endpoint| {
+            let separate = match node {
+                Parameter(addr, _) => {
+                    self.flow.paired_entries.contains(&addr)
+                        || self.flow.scalar_entries.contains(&addr)
+                }
+                Return(_) => {
+                    self.flow.scalar_types.contains_key(&node)
+                        || self.flow.projections.contains_key(&node)
+                }
+            };
+            !separate && node.usable(seeds, self.flow.x86_32)
+        };
         let mut link = |a: Endpoint, b: Endpoint| {
-            if a != b && a.usable(seeds) && b.usable(seeds) {
+            if a != b && compatible(a) && compatible(b) {
                 links.entry(a).or_default().insert(b);
                 links.entry(b).or_default().insert(a);
             }
@@ -138,7 +273,7 @@ impl TypePropagator<'_> {
         // A join is one constraint. Discarding just the void or unsupported
         // alternative would make the remaining path look unconditional.
         let usable = |sources: &[Endpoint], to: Endpoint| {
-            to.usable(seeds) && sources.iter().all(|from| from.usable(seeds))
+            compatible(to) && sources.iter().copied().all(compatible)
         };
         for (sources, to) in &self.flow.returns {
             if usable(sources, *to) {
@@ -153,10 +288,12 @@ impl TypePropagator<'_> {
         // A live entry register alone cannot prove arity. Walk back from a
         // known slot, an observed use, or a call result passed to this slot.
         let mut incoming = Graph::new();
-        for (sources, to) in &self.flow.forwards {
+        for (sources, to, stack) in &self.flow.forwards {
             if usable(sources, *to) {
                 incoming.entry(*to).or_default().extend(sources);
-                if to.known(seeds).is_some() || sources.iter().any(|s| matches!(s, Return(_))) {
+                if to.known(seeds).is_some()
+                    || (!*stack && sources.iter().any(|s| matches!(s, Return(_))))
+                {
                     demand.insert(*to);
                 }
             }
@@ -179,18 +316,24 @@ impl TypePropagator<'_> {
 #[derive(Clone, Copy)]
 struct Witness<'a> {
     node: Endpoint,
+    via: Option<Endpoint>,
     source: Option<SignatureSource>,
     ty: &'a TypeRef,
 }
 
 impl Witness<'_> {
-    fn anchor(self) -> SignatureAnchor {
-        let (function, parameter) = self.node.slot();
+    fn anchor(self, seeds: &BTreeMap<u64, &FunctionSignature>) -> SignatureAnchor {
+        let (function, parameter) = self.via.unwrap_or(self.node).slot();
         SignatureAnchor {
             function,
             parameter,
             source: self.source,
             type_name: self.ty.display_name(),
+            promoted_to: self
+                .via
+                .and_then(|to| to.known(seeds))
+                .filter(|&target| target != self.ty)
+                .map(TypeRef::display_name),
         }
     }
 }
@@ -215,6 +358,7 @@ impl TypePropagator<'_> {
                 if let Some(ty) = node.known(seeds) {
                     witnesses.push(Witness {
                         node,
+                        via: None,
                         source: Some(seeds[&addr].source),
                         ty,
                     });
@@ -222,9 +366,30 @@ impl TypePropagator<'_> {
                 if let Some(ty) = self.layouts.get(&node) {
                     witnesses.push(Witness {
                         node,
+                        via: None,
                         source: None,
                         ty,
                     });
+                }
+                if let Some(scalars) = self.flow.scalar_types.get(&node) {
+                    for ty in scalars {
+                        witnesses.push(Witness {
+                            node,
+                            via: None,
+                            source: Some(SignatureSource::Inferred),
+                            ty,
+                        });
+                    }
+                }
+                if let Some(casts) = self.flow.projections.get(&node) {
+                    for (to, ty) in casts {
+                        witnesses.push(Witness {
+                            node,
+                            via: Some(*to),
+                            source: Some(seeds[&to.slot().0].source),
+                            ty,
+                        });
+                    }
                 }
                 for &next in &links[&node] {
                     if visited.insert(next) {
@@ -240,12 +405,17 @@ impl TypePropagator<'_> {
             // reviewed parameter also present in a signature add no support.
             let mut queue = VecDeque::new();
             let mut reached = BTreeSet::new();
+            let sources = witnesses
+                .iter()
+                .map(|w| w.via.unwrap_or(w.node))
+                .collect::<BTreeSet<_>>()
+                .len();
+            witnesses.sort_by_key(|w| w.via.is_some());
             for w in witnesses {
                 if reached.insert(w.node) {
-                    queue.push_back((w, w.node, 0usize));
+                    queue.push_back((w, w.node, usize::from(w.via.is_some())));
                 }
             }
-            let sources = reached.len();
             // Multi-source BFS gives shortest distances without a traversal
             // per witness. Ordered edges make ties reproducible.
             while let Some((nearest, node, transfers)) = queue.pop_front() {
@@ -262,10 +432,11 @@ impl TypePropagator<'_> {
                 }
                 let (opposing, confidence) = if let Some(other) = conflict {
                     let opposing = if nearest.ty == first.ty { other } else { first };
-                    (Some(opposing.anchor()), 0)
+                    (Some(opposing.anchor(seeds)), 0)
                 } else {
                     resolved.insert(node, nearest.ty);
                     let score = match transfers {
+                        0 if nearest.source == Some(SignatureSource::Inferred) => 80,
                         0 => 95,
                         n => 90 - 10 * n.saturating_sub(1).min(5) as u8,
                     };
@@ -280,7 +451,7 @@ impl TypePropagator<'_> {
                         confidence,
                         transfers,
                         sources,
-                        anchor: nearest.anchor(),
+                        anchor: nearest.anchor(seeds),
                         conflict: opposing,
                         applied: false,
                     });
