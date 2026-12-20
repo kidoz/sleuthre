@@ -483,6 +483,13 @@ pub(crate) enum CloseTabs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneAction {
+    Split(egui_dock::Split),
+    MoveTo(Tab),
+    DockInMain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandAction {
     OpenBinary,
     OpenRawImage,
@@ -500,6 +507,7 @@ pub(crate) enum CommandAction {
     ReopenView,
     TogglePin,
     CloseTabs(CloseTabs),
+    ArrangeTab(PaneAction),
     ToggleOutput,
     Findings,
 }
@@ -3725,6 +3733,179 @@ mod tests {
     fn close_view(app: &mut SleuthreApp, ctx: &egui::Context, tab: Tab) {
         tab_click(app, ctx, tab, egui::PointerButton::Middle);
         assert!(app.dock_state.find_tab(&tab).is_none(), "{tab} still open");
+    }
+
+    fn pane_command(app: &mut SleuthreApp, ctx: &egui::Context, query: &str) {
+        draw(app, ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(app, ctx, 800.0, vec![egui::Event::Text(query.into())]);
+        assert!(
+            matches!(
+                app.command_bar_results.first().map(|r| &r.kind),
+                Some(CommandBarResultKind::Action(CommandAction::ArrangeTab(_)))
+            ),
+            "{query}"
+        );
+        draw(app, ctx, 800.0, vec![press(egui::Key::Enter)]);
+    }
+
+    #[test]
+    fn arrange_tab_split_pinned_background_tab_and_restore_layout() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        app.restore_workspace(file.clone());
+        app.workspace.layouts.toggle_pin(Tab::Strings);
+        close_view(&mut app, &ctx, Tab::HexView);
+        app.focus_or_open_tab(Tab::EditHistory);
+        let cursor = app.cursor();
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Split Right");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let check = |app: &SleuthreApp| {
+            assert!(matches!(
+                app.dock_state.main_surface().root_node(),
+                Some(egui_dock::Node::Horizontal(_))
+            ));
+            let right = app.dock_state.find_tab(&Tab::Strings).unwrap();
+            assert_eq!(right.node, egui_dock::NodeIndex::root().right());
+            assert_eq!(app.dock_state.iter_all_tabs().count(), 3);
+            assert!(app.workspace.layouts.is_pinned(Tab::Strings));
+            assert_eq!(app.active_tab, Tab::Strings);
+        };
+        check(&app);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::HexView);
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+        app.store_workspace();
+        let mut restored = fixture();
+        restored.restore_workspace(file);
+        draw(&mut restored, &egui::Context::default(), 800.0, vec![]);
+        check(&restored);
+    }
+
+    #[test]
+    fn arrange_tab_windows_split_below_and_move_last_tab_back() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        click(&mut app, &ctx, "Windows");
+        click(&mut app, &ctx, "Split Below");
+        assert!(matches!(
+            app.dock_state.main_surface().root_node(),
+            Some(egui_dock::Node::Vertical(_))
+        ));
+        assert_eq!(
+            app.dock_state.find_tab(&Tab::EditHistory).unwrap().node,
+            egui_dock::NodeIndex::root().right()
+        );
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        tab_click(
+            &mut app,
+            &ctx,
+            Tab::EditHistory,
+            egui::PointerButton::Secondary,
+        );
+        click(&mut app, &ctx, "Move to Another Pane");
+        click(&mut app, &ctx, "Docked");
+        assert_eq!(app.dock_state.iter_leaves().count(), 1);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert_eq!(app.dock_state.find_tab(&Tab::EditHistory).unwrap().tab.0, 3);
+        assert!(app.workspace.closed_views.is_empty());
+    }
+
+    #[test]
+    fn arrange_tab_palette_moves_between_floating_and_docked_panes() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let surface = app.dock_state.add_window(vec![Tab::Strings]);
+        app.dock_state
+            .get_window_state_mut(surface)
+            .unwrap()
+            .set_position(egui::pos2(230.0, 170.0))
+            .set_size(egui::vec2(440.0, 300.0));
+        app.focus_or_open_tab(Tab::Disassembly);
+        pane_command(&mut app, &ctx, "move strings");
+        assert!(app.dock_state.main_surface().is_empty());
+        assert_eq!(
+            app.dock_state.find_tab(&Tab::Disassembly).unwrap().surface,
+            surface
+        );
+        pane_command(&mut app, &ctx, "split below");
+        assert_eq!(app.dock_state.iter_leaves().count(), 2);
+        pane_command(&mut app, &ctx, "move main");
+        assert!(
+            app.dock_state
+                .find_tab(&Tab::Disassembly)
+                .unwrap()
+                .surface
+                .is_main()
+        );
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        app.focus_or_open_tab(Tab::Strings);
+        pane_command(&mut app, &ctx, "move disassembly");
+        assert_eq!(app.dock_state.surfaces_count(), 1);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert!(app.workspace.closed_views.is_empty());
+    }
+
+    #[test]
+    fn arrange_tab_preview_and_escape_leave_the_dock_unchanged() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let before = app
+            .dock_state
+            .main_surface()
+            .root_node()
+            .unwrap()
+            .rect()
+            .unwrap();
+        let mut expected = before;
+        expected.min.x = before.center().x;
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("split right".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.stroke.color == app.syntax.link && r.rect == expected.shrink(2.0))));
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.dock_state.iter_leaves().count(), 1);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert!(app.workspace.closed_views.is_empty());
+    }
+
+    #[test]
+    fn arrange_tab_omits_unavailable_palette_actions() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let actions = |app: &mut SleuthreApp| {
+            draw(app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+            let count = app
+                .command_bar_results
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.kind,
+                        CommandBarResultKind::Action(CommandAction::ArrangeTab(_))
+                    )
+                })
+                .count();
+            draw(app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+            count
+        };
+        assert_eq!(actions(&mut app), 0);
+        app.focus_or_open_tab(Tab::Strings);
+        assert_eq!(actions(&mut app), 2);
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_some());
+        assert_eq!(actions(&mut app), 0);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
     }
 
     #[test]

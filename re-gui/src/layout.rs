@@ -1,5 +1,6 @@
 mod close;
 mod focus;
+mod panes;
 pub(crate) mod reopen;
 pub(crate) mod switcher;
 
@@ -8,7 +9,7 @@ use egui_dock::{TabViewer, tab_viewer::OnCloseResponse};
 
 use crate::app::{
     CloseTabs, CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, NavBandLayer,
-    SleuthreApp, Tab,
+    PaneAction, SleuthreApp, Tab,
 };
 use crate::dialogs::locations::List;
 use crate::theme::{SyntaxColors, ThemeMode, apply_theme};
@@ -66,7 +67,8 @@ struct SleuthreTabViewer<'a> {
     app: &'a mut SleuthreApp,
     focus_request: Option<Tab>,
     close_requests: Vec<Tab>,
-    menu_tabs: Vec<(egui_dock::NodePath, Tab)>,
+    panes: panes::Panes,
+    arrange: Option<(Tab, PaneAction)>,
     close_group: Option<(Tab, CloseTabs)>,
 }
 
@@ -100,7 +102,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
         }
     }
 
-    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, path: egui_dock::NodePath) {
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _: egui_dock::NodePath) {
         let enabled = self.app.project.is_some() && !self.app.any_modal_active();
         let pinned = self.app.workspace.layouts.is_pinned(*tab);
         if ui
@@ -130,13 +132,12 @@ impl TabViewer for SleuthreTabViewer<'_> {
             ui.close();
         }
         if enabled {
-            let tabs: Vec<_> = self
-                .menu_tabs
-                .iter()
-                .filter_map(|&(node, tab)| (node == path).then_some(tab))
-                .collect();
             ui.separator();
-            if let Some(action) = self.app.close_tab_menu(ui, *tab, &tabs) {
+            if let Some(action) = self.panes.menu(ui, *tab, &self.app.syntax) {
+                self.arrange = Some((*tab, action));
+            }
+            ui.separator();
+            if let Some(action) = self.app.close_tab_menu(ui, *tab, self.panes.tabs(*tab)) {
                 self.close_group = Some((*tab, action));
             }
             ui.separator();
@@ -1112,6 +1113,13 @@ impl SleuthreApp {
                     }
                 }
             });
+        if let Some(CommandBarResult {
+            kind: CommandBarResultKind::Action(CommandAction::ArrangeTab(action)),
+            ..
+        }) = self.command_bar_results.get(self.command_bar_selected)
+        {
+            self.preview_pane_action(ui, *action);
+        }
         if height > 350.0
             && let Some(project) = &self.project
             && let Some(result) = self.command_bar_results.get(self.command_bar_selected)
@@ -1210,6 +1218,7 @@ impl SleuthreApp {
                 }
             }
             CommandAction::CloseTabs(action) => self.close_tabs(ctx, self.active_tab, action),
+            CommandAction::ArrangeTab(action) => self.arrange_tab(ctx, self.active_tab, action),
             CommandAction::ToggleOutput => {
                 self.output_panel_visible =
                     self.workspace.focus_origin.is_some() || !self.output_panel_visible;
@@ -1279,6 +1288,7 @@ impl SleuthreApp {
         }
         // Keep multi-tab operations out of ordinary address and symbol searches.
         if query.starts_with('>') && self.can_manage_active_tab() {
+            self.push_pane_commands(action_query);
             for (action, label) in CloseTabs::OPTIONS {
                 if fuzzy_match(label, action_query)
                     && !action
@@ -1775,6 +1785,11 @@ impl SleuthreApp {
                     ui.close();
                 }
                 if self.can_manage_active_tab() {
+                    ui.separator();
+                    let panes = panes::Panes::capture(&self.dock_state);
+                    if let Some(action) = panes.menu(ui, self.active_tab, &self.syntax) {
+                        self.arrange_tab(ctx, self.active_tab, action);
+                    }
                     ui.menu_button("Close Tabs", |ui| {
                         if let Some(action) = self.close_tab_menu(
                             ui,
@@ -3134,16 +3149,14 @@ impl SleuthreApp {
             focus_request: None,
             close_requests: Vec::new(),
             close_group: None,
+            arrange: None,
             // DockArea holds the live tree while the tab menu is open.
-            menu_tabs: if egui::Popup::is_any_open(ui.ctx())
+            panes: if egui::Popup::is_any_open(ui.ctx())
                 || ui.input(|i| i.pointer.secondary_clicked())
             {
-                dock_state
-                    .iter_all_tabs()
-                    .map(|(path, &tab)| (path.node_path(), tab))
-                    .collect()
+                panes::Panes::capture(&dock_state)
             } else {
-                Vec::new()
+                panes::Panes::default()
             },
             listing_visible: visible(Tab::Disassembly),
             graph_visible: visible(Tab::Graph),
@@ -3159,6 +3172,7 @@ impl SleuthreApp {
 
         let request = viewer.focus_request;
         let close_group = viewer.close_group;
+        let arrange = viewer.arrange;
         // The dock can ask to close every tab before a pinned sibling vetoes
         // removal of the pane or window. Record only actual closures.
         for tab in viewer.close_requests {
@@ -3173,6 +3187,9 @@ impl SleuthreApp {
                 self.active_tab = *tab;
             }
             self.dock_state = dock_state;
+            if let Some((tab, action)) = arrange {
+                self.arrange_tab(ui.ctx(), tab, action);
+            }
             if let Some((tab, action)) = close_group {
                 self.close_tabs(ui.ctx(), tab, action);
             }

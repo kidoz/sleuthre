@@ -13,7 +13,7 @@ const DEFAULT: &str = PRESETS[3];
 const MAX_CUSTOM: usize = 8;
 const MAX_NAME: usize = 32;
 // The dock's binary tree uses heap indices, so storage doubles with depth.
-const MAX_DEPTH: usize = 10;
+pub(crate) const MAX_DEPTH: usize = 10;
 
 pub(crate) const SHORTCUTS: [egui::KeyboardShortcut; 3] = [
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Num1),
