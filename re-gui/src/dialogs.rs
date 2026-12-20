@@ -37,8 +37,12 @@ fn show_proposal(
             function,
             base,
             type_name,
+            grouped,
         } => (
-            format!("Accept struct {base} at {function:#x}"),
+            format!(
+                "Accept {}struct {base} at {function:#x}",
+                if *grouped { "grouped " } else { "" }
+            ),
             Some(type_name.as_str()),
         ),
         ActionKind::CandidateStatus {

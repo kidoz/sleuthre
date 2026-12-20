@@ -1,3 +1,6 @@
+mod layout;
+pub use layout::MemberStep;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -283,10 +286,7 @@ pub struct TypeManager {
 
 impl TypeManager {
     pub fn size_of(&self, type_ref: &TypeRef) -> usize {
-        match type_ref {
-            TypeRef::Named(name) => self.get_type(name).map(|t| t.size(self.arch)).unwrap_or(0),
-            _ => type_ref.size(self.arch),
-        }
+        self.checked_size(type_ref, 0).unwrap_or(0)
     }
 
     pub fn add_type(&mut self, ty: CompoundType) {

@@ -784,3 +784,54 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn grouped_layout_c_preserves_packed_stride_and_union_offsets() {
+    use re_core::{
+        analysis::struct_inference::infer_struct_candidates,
+        project::{FunctionChange, Project},
+    };
+    // Two packed six-byte records, a three-element array, and overlapping
+    // dword and word accesses. No compiler alignment assumptions.
+    let bytes = [
+        0x89, 0x37, 0x66, 0x89, 0x77, 4, 0x89, 0x77, 6, 0x66, 0x89, 0x77, 10, 0x89, 0x77, 12, 0x89,
+        0x77, 16, 0x89, 0x77, 20, 0x89, 0x77, 24, 0x66, 0x89, 0x77, 24, 0x8b, 0x47, 24, 0xc3,
+    ];
+    let mut p = Project::new("fill".into(), "fixture".into());
+    p.arch = Architecture::X86_64;
+    p.memory_map = disassemble(&bytes).1;
+    p.edit_function(BASE, FunctionChange::Create(BASE + bytes.len() as u64))
+        .unwrap();
+    p.functions.functions.get_mut(&BASE).unwrap().name = "fill".into();
+    p.struct_candidates = infer_struct_candidates(&p.memory_map, &p.functions, p.arch);
+    p.accept_grouped_layout(BASE, "rdi", "Batch").unwrap();
+    let text = p
+        .decompile_at(&p.disassembler().unwrap(), BASE)
+        .unwrap()
+        .text;
+    assert!(
+        text.contains("items_0[1].field_4") && text.contains("view_18.u16"),
+        "{text}"
+    );
+    run_generated_c(
+        text + r#"
+#include <stddef.h>
+_Static_assert(sizeof(Batch_item_0) == 6, "incorrect record stride");
+_Static_assert(offsetof(Batch, items_c) == 12, "incorrect array offset");
+_Static_assert(offsetof(Batch, view_18) == 24, "incorrect union offset");
+_Static_assert(sizeof(Batch) == 28, "incorrect aggregate size");
+int main(void) {
+    for (unsigned i = 0; i < 100; ++i) {
+        uint32_t value = i * 0x10f001bu;
+        Batch b = {0};
+        if (fill(&b,value) != value || b.view_18.u32 != value) return 1;
+        for (int j = 0; j < 2; ++j)
+            if (b.items_0[j].field_0 != value || b.items_0[j].field_4 != (uint16_t)value) return 2;
+        for (int k = 0; k < 3; ++k)
+            if (b.items_c[k] != value) return 3;
+    }
+    return 0;
+}
+"#,
+    );
+}

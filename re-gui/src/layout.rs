@@ -3826,7 +3826,8 @@ fn incoming_edit(
             tag: payload["tag"].as_str()?.into(),
             present: event.kind == "add_tag",
         },
-        "accept_struct_candidate" => ActionKind::AcceptCandidate {
+        "accept_struct_candidate" | "accept_grouped_layout" => ActionKind::AcceptCandidate {
+            grouped: event.kind == "accept_grouped_layout",
             function: parse_addr("function")?,
             base: payload["base"].as_str()?.into(),
             type_name: payload["type_name"].as_str()?.into(),
@@ -3963,9 +3964,14 @@ fn undo_command_to_events(
             function,
             base,
             type_name,
+            grouped,
             ..
         } => (
-            "accept_struct_candidate",
+            if *grouped {
+                "accept_grouped_layout"
+            } else {
+                "accept_struct_candidate"
+            },
             serde_json::json!({
                 "function": format!("0x{:x}", function),
                 "base": base,
@@ -4099,6 +4105,52 @@ mod review_tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn grouped_peer_layout_is_reviewed_and_rebuilt_from_local_evidence() {
+        use re_core::analysis::struct_inference::{
+            AccessKind, AccessSite, FieldEvidence, StructCandidate,
+        };
+        let mut project = Project::new("layout".into(), "fixture".into());
+        project.struct_candidates.push(StructCandidate {
+            function: 0x1000,
+            function_name: "copy".into(),
+            base: "rdi".into(),
+            confidence: 0.7,
+            status: Default::default(),
+            accepted_type: None,
+            prior_review: None,
+            fields: vec![FieldEvidence {
+                offset: 0,
+                size: 4,
+                accesses: [2, 4]
+                    .into_iter()
+                    .map(|size| AccessSite {
+                        address: 0x1000 + u64::from(size),
+                        kind: AccessKind::Write,
+                        size,
+                    })
+                    .collect(),
+            }],
+        });
+        project
+            .accept_grouped_layout(0x1000, "rdi", "Word")
+            .unwrap();
+        let event = undo_command_to_events(project.undo_stack.last().unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(event.kind, "accept_grouped_layout");
+        project.undo().unwrap();
+        let mut app = SleuthreApp::default();
+        app.project = Some(project);
+        app.receive_collab_event(&event);
+        let p = app.project.as_mut().unwrap();
+        assert!(p.types.get_type("Word").is_none());
+        p.approve_action(p.pending_actions()[0].id).unwrap();
+        assert!(p.types.get_type("Word_view_0").is_some());
+        p.undo().unwrap();
+        assert!(p.types.get_type("Word_view_0").is_none());
     }
 
     #[test]

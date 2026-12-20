@@ -1959,6 +1959,61 @@ mod tests {
     }
 
     #[test]
+    fn grouped_layout_preview_and_edit_select_the_correct_union_view() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let entry = 0x140001000;
+        let width = 1280.;
+        let p = app.project.as_mut().unwrap();
+        let bytes = [0x89, 0x11, 0x66, 0x89, 0x11, 0xc3];
+        p.memory_map.write_data(entry, &bytes).unwrap();
+        p.edit_function(
+            entry,
+            re_core::project::FunctionChange::Resize(entry + bytes.len() as u64),
+        )
+        .unwrap();
+        p.struct_candidates = re_core::analysis::struct_inference::infer_struct_candidates(
+            &p.memory_map,
+            &p.functions,
+            p.arch,
+        );
+        p.struct_candidates.retain(|c| c.function == entry);
+        let key = (entry, "rcx".into());
+        app.inference_expanded.insert(key.clone());
+        app.inference_type_names.insert(key.clone(), "A".repeat(64));
+        app.focus_or_open_tab(Tab::InferenceEvidence);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert!(graph_text(&frame, "Suggested layout").is_some());
+        assert!(graph_text(&frame, "Accept grouped layout").is_none());
+        app.inference_type_names.insert(key, String::new());
+        draw(&mut app, &ctx, width, vec![]);
+        click_at_width(&mut app, &ctx, width, "Accept grouped layout");
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert!(graph_text(&frame, "view_0.u16").is_some());
+        assert!(graph_text(&frame, "view_0.u32").is_some());
+        click_at_width(&mut app, &ctx, width, "Edit field");
+        assert_eq!(app.active_tab, Tab::Structures);
+        draw(&mut app, &ctx, width, vec![]);
+        draw(&mut app, &ctx, width, vec![egui::Event::Text("low".into())]);
+        click_at_width(&mut app, &ctx, width, "Save field");
+        let p = app.project.as_mut().unwrap();
+        let ds = p.disassembler().unwrap();
+        let code = p.decompile_at(&ds, entry).unwrap().text;
+        assert!(
+            code.contains("->view_0.low =") && code.contains("->view_0.u32 ="),
+            "{code}"
+        );
+        p.undo().unwrap();
+        assert!(
+            p.decompile_at(&ds, entry)
+                .unwrap()
+                .text
+                .contains("->view_0.u16")
+        );
+    }
+
+    #[test]
     fn edit_a_recovered_member_from_the_evidence_panel() {
         let mut app = fixture();
         let ctx = egui::Context::default();

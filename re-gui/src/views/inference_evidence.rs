@@ -21,6 +21,7 @@ pub(crate) enum InferenceAction {
         function: u64,
         base: String,
         type_name: String,
+        grouped: bool,
     },
     SetStatus {
         function: u64,
@@ -134,7 +135,7 @@ impl SleuthreApp {
                     match cand.status {
                         EvidenceStatus::Proposed => {
                             if ui.add_enabled(cand.layout_size().is_some(),egui::Button::new("Accept").small())
-                                .on_disabled_hover_text("Resolve overlapping fields or inconsistent access widths before accepting this layout.")
+                                .on_disabled_hover_text("Expand this candidate to check for a grouped layout. Separate fields require disjoint, consistent widths.")
                                 .clicked() {
                                 let type_name = self
                                     .inference_type_names
@@ -146,6 +147,7 @@ impl SleuthreApp {
                                     function: cand.function,
                                     base: cand.base.clone(),
                                     type_name,
+                                    grouped:false,
                                 });
                             }
                             if ui.small_button("Reject").clicked() {
@@ -192,12 +194,28 @@ impl SleuthreApp {
                                     .or_insert_with(|| cand.suggested_type_name());
                                 ui.add(egui::TextEdit::singleline(name).desired_width(220.0));
                             });
+                            let typed = self.inference_type_names[&key].trim();
+                            let fallback;
+                            let name = if typed.is_empty() {
+                                fallback = cand.suggested_type_name();
+                                &fallback
+                            } else {
+                                typed
+                            };
+                            if grouped_preview(ui, cand, name, &project.types) {
+                                self.pending_inference_action = Some(InferenceAction::Accept {
+                                    function: cand.function,
+                                    base: cand.base.clone(),
+                                    type_name: name.into(),
+                                    grouped: true,
+                                });
+                            }
                         }
                         if let Some(size)=cand.layout_size(){
                             let used:usize=cand.fields.iter().map(|f|usize::from(f.size)).sum();
                             ui.weak(format!("{size} bytes observed · {} bytes without accesses",size-used));
-                        }else{
-                            ui.colored_label(INFERRED_AMBER,"No unambiguous layout for these accesses.");
+                        }else if cand.status==EvidenceStatus::Proposed{
+                            ui.colored_label(INFERRED_AMBER,"These accesses cannot be represented by separate scalar fields.");
                         }
                         if cand.status==EvidenceStatus::Accepted{
                             ui.weak("Re-analyze with type propagation to update related functions.");
@@ -232,21 +250,30 @@ impl SleuthreApp {
                                         .monospace()
                                         .size(11.0),
                                     );
-                                    if cand.status==EvidenceStatus::Accepted
-                                        && let Some(owner)=&cand.accepted_type
-                                        && let Some(re_core::types::CompoundType::Struct{fields,..})=project.types.get_type(owner)
-                                        && let Some((index,f))=fields.iter().enumerate().find(|(_,f)|f.offset as u64==field.offset){
-                                        ui.monospace(&f.name);
-                                        ui.monospace(f.type_ref.display_name());
-                                        if ui.small_button("Edit field").clicked(){
-                                            edit_field=Some((owner.clone(),index));
+                                    if cand.status==EvidenceStatus::Accepted && let Some(owner)=&cand.accepted_type {
+                                        let widths:std::collections::BTreeSet<_>=field.accesses.iter().map(|a|a.size).collect();
+                                        for (i,width) in widths.into_iter().enumerate(){
+                                            if i!=0{ui.label("");}
+                                            if let Some(path)=project.types.member_path(owner,field.offset,width)
+                                                && let Some((label,ty,member,index))=member_label(&path){
+                                                ui.monospace(label);
+                                                ui.monospace(ty);
+                                                if ui.small_button("Edit field").clicked(){
+                                                    edit_field=Some((member,index));
+                                                }
+                                            }else{
+                                                ui.weak(format!("No matching {width} B member"));
+                                                ui.label("");
+                                                ui.label("");
+                                            }
+                                            ui.end_row();
                                         }
                                     }else{
                                         ui.monospace(format!("field_{:x}",field.offset));
                                         ui.label("");
                                         ui.label("");
+                                        ui.end_row();
                                     }
-                                    ui.end_row();
 
                                     for access in &field.accesses {
                                         ui.label("");
@@ -317,8 +344,15 @@ impl SleuthreApp {
                         function,
                         base,
                         type_name,
+                        grouped,
                     },
-                ) => project.accept_struct_candidate(function, &base, &type_name),
+                ) => {
+                    if grouped {
+                        project.accept_grouped_layout(function, &base, &type_name)
+                    } else {
+                        project.accept_struct_candidate(function, &base, &type_name)
+                    }
+                }
                 (
                     Some(project),
                     InferenceAction::SetStatus {
@@ -345,6 +379,81 @@ impl SleuthreApp {
             self.jump_to(addr);
         }
     }
+}
+
+fn grouped_preview(
+    ui: &mut egui::Ui,
+    candidate: &StructCandidate,
+    name: &str,
+    types: &re_core::types::TypeManager,
+) -> bool {
+    use re_core::types::CompoundType;
+    let Some(plan) = candidate.grouped_layout(name) else {
+        return false;
+    };
+    ui.strong("Suggested layout");
+    egui::ScrollArea::vertical()
+        .id_salt("grouped_preview")
+        .max_height(136.)
+        .show(ui, |ui| {
+            for ty in &plan {
+                if let CompoundType::Struct { fields, size, name }
+                | CompoundType::Union { fields, size, name } = ty
+                {
+                    ui.weak(format!("{} {name} · {size} bytes", ty.kind_name()));
+                    for f in fields {
+                        ui.monospace(format!(
+                            "  +{:#x}  {}  {}",
+                            f.offset,
+                            f.type_ref.display_name(),
+                            f.name
+                        ));
+                    }
+                }
+            }
+        });
+    if let Some(ty) = plan.iter().find(|ty| types.get_type(ty.name()).is_some()) {
+        ui.colored_label(
+            INFERRED_AMBER,
+            format!("{} already exists. Choose another name.", ty.name()),
+        );
+        return false;
+    }
+    if plan.iter().any(|ty| ty.name().len() > 64) {
+        ui.colored_label(
+            INFERRED_AMBER,
+            "Choose a shorter name so generated type names fit in 64 characters.",
+        );
+        return false;
+    }
+    ui.button("Accept grouped layout").clicked()
+}
+
+// A scalar array is edited at its declaration. For an array of records
+// the last field belongs to the embedded type shared by all elements.
+fn member_label(
+    path: &[re_core::types::MemberStep<'_>],
+) -> Option<(String, String, String, usize)> {
+    use re_core::types::MemberStep;
+    let mut label = String::new();
+    let mut member = None;
+    for step in path {
+        match step {
+            MemberStep::Field {
+                field,
+                index,
+                owner,
+            } => {
+                if !label.is_empty() {
+                    label.push('.');
+                }
+                label.push_str(&field.name);
+                member = Some((field.type_ref.display_name(), owner.to_string(), *index));
+            }
+            MemberStep::Index { index: i, .. } => label.push_str(&format!("[{i}]")),
+        }
+    }
+    member.map(|(ty, owner, index)| (label, ty, owner, index))
 }
 
 /// Status chip text: amber Proposed (matching the decompiler badge), green

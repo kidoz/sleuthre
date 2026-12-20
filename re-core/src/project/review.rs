@@ -159,8 +159,9 @@ impl Project {
                 function,
                 base,
                 type_name,
+                grouped,
             } => self
-                .build_accept_struct_candidate(*function, base, type_name)
+                .build_layout_acceptance(*function, base, type_name, *grouped)
                 .ok_or_else(|| {
                     Error::Analysis("Candidate unavailable or already accepted".into())
                 })?,

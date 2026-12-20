@@ -556,11 +556,9 @@ pub(super) fn render_with_origins(
 
     // Type definitions, in the ordered set's order for the same reason.
     if !info.required_types.is_empty() {
+        let mut written = std::collections::HashSet::new();
         for type_name in &info.required_types {
-            if let Some(cty) = types.get_type(type_name) {
-                write_type_definition(&mut w, cty, types);
-                w.newline();
-            }
+            write_dependencies(&mut w, type_name, types, &mut written, 0);
         }
         w.newline();
     }
@@ -609,6 +607,46 @@ pub(super) fn render_with_origins(
     w.finish()
 }
 
+/// Embedded types must be complete before their enclosing declaration.
+/// A broken project can contain cycles or very deep type chains.
+fn write_dependencies<'a>(
+    w: &mut SourceWriter,
+    name: &str,
+    types: &'a crate::types::TypeManager,
+    written: &mut std::collections::HashSet<&'a str>,
+    depth: usize,
+) {
+    use crate::types::{CompoundType, TypeRef};
+    let Some(ty) = types.get_type(name) else {
+        return;
+    };
+    if depth >= 32 || !written.insert(ty.name()) {
+        return;
+    }
+    let mut visit = |mut t: &TypeRef| {
+        while let TypeRef::Array { element, .. }
+        | TypeRef::Const(element)
+        | TypeRef::Volatile(element) = t
+        {
+            t = element;
+        }
+        if let TypeRef::Named(child) = t {
+            write_dependencies(w, child, types, written, depth + 1);
+        }
+    };
+    match ty {
+        CompoundType::Struct { fields, .. } | CompoundType::Union { fields, .. } => {
+            for field in fields {
+                visit(&field.type_ref)
+            }
+        }
+        CompoundType::Typedef { target, .. } => visit(target),
+        CompoundType::Enum { .. } => {}
+    }
+    write_type_definition(w, ty, types);
+    w.newline();
+}
+
 fn write_type_definition(
     w: &mut SourceWriter,
     cty: &crate::types::CompoundType,
@@ -622,16 +660,11 @@ fn write_type_definition(
             } else {
                 "union"
             };
-            // Scalar layouts recovered from machine accesses need explicit
-            // gaps and packed offsets, even on a differently aligned host.
-            let packed = kind == "struct"
-                && fields.iter().all(|f| {
-                    f.bit_size.is_none()
-                        && matches!(
-                            f.type_ref,
-                            crate::types::TypeRef::Primitive(_) | crate::types::TypeRef::Pointer(_)
-                        )
-                });
+            // Explicit gaps preserve observed offsets and array strides even
+            // when the host compiler would align a nested record differently.
+            let packed = fields
+                .iter()
+                .all(|f| f.bit_size.is_none() && types.size_of(&f.type_ref) > 0);
             if packed {
                 w.write("#pragma pack(push, 1)\n");
             }
@@ -643,7 +676,7 @@ fn write_type_definition(
             w.indent();
             let mut end = 0;
             let gap = |w: &mut SourceWriter, at: usize, next: usize| {
-                if packed && next > at {
+                if packed && kind == "struct" && next > at {
                     w.write_indent();
                     w.write(&format!("uint8_t _gap_{at:x}[{}];\n", next - at));
                 }
@@ -654,12 +687,17 @@ fn write_type_definition(
                     end = field.offset.saturating_add(types.size_of(&field.type_ref));
                 }
                 w.write_indent();
-                w.write_annotated(
-                    &field.type_ref.display_name(),
-                    AnnotationKind::Type(field.type_ref.display_name()),
-                );
+                let mut ty = &field.type_ref;
+                let mut dimensions = String::new();
+                while let crate::types::TypeRef::Array { element, count } = ty {
+                    dimensions.push_str(&format!("[{count}]"));
+                    ty = element;
+                }
+                let display = ty.display_name();
+                w.write_annotated(&display, AnnotationKind::Type(display.clone()));
                 w.write(" ");
                 w.write(&field.name);
+                w.write(&dimensions);
                 w.write(";\n");
             }
             gap(w, end, cty.size(types.arch));

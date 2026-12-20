@@ -73,11 +73,13 @@ pattern.
 1. Open **Inference Evidence** and expand a register. Review each access, including its
    address, direction and width. A pair of distinct offsets can identify small records
    such as two adjacent 32-bit fields. A single access needs an offset of at least eight.
-   Full-width register copies can contribute evidence within one basic block.
-2. Enter a type name and select **Accept**. The layout spans byte zero through the end
-   of the last observed member. Gaps represent bytes with no recorded access. The actual
-   object may be larger. Overlaps, mixed widths and unsupported access sizes prevent
-   automatic acceptance. An existing struct with the same name keeps its definition.
+   Multiple widths at one offset also qualify for review. Full-width register copies can
+   contribute evidence within one basic block.
+2. Enter a type name. **Accept** creates separate scalar fields or uses an existing struct
+   with that name. **Accept grouped layout** creates the suggested arrays, nested records
+   and union views in one undoable edit. Review the offsets and widths first. Generated
+   names must be available. The inferred size ends at the last observed byte, so the real
+   object may be larger.
 3. Choose **Edit field** beside an accepted member. In **Structures**, adjust its name,
    type or offset and choose **Save field**. Pseudocode uses the same member name for
    reads and writes. Moving a scalar field or changing its width can leave an access
@@ -91,6 +93,23 @@ pattern.
 Accepting a candidate can retype an existing parameter. Undo reverses the acceptance.
 Reset changes the review status and keeps the materialized definition. Saving the project
 retains the evidence, review decisions, field edits and signatures.
+
+### Reading a grouped layout
+
+- Three or more adjacent cells of one width suggest a scalar array. Two or more complete
+  repetitions of a mixed-width pattern suggest an array of records. A scaled access can
+  supply a variable index when its stride matches the reviewed array. An index alone
+  cannot establish the array length.
+- Matching groups separated by unobserved bytes can share a nested type. The parent
+  keeps the gap. Renaming a member through **Edit field** updates every use of that type.
+- Multiple widths starting at the same byte suggest union views. For example, a two-byte
+  store and a four-byte load can render as `view_0.u16` and `view_0.u32`. Narrower accesses
+  entirely inside a wider one may appear in a packed `parts` member. Crossing ranges
+  and conflicting interior views stay unresolved.
+
+These groupings are hypotheses. The evidence panel keeps the original access sites for
+review. When an edit leaves multiple possible members for one offset and width, the
+decompiler falls back to a byte address.
 
 ### Types across calls
 

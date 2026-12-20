@@ -472,8 +472,8 @@ impl<'a> TypePropagator<'a> {
         self.forwards.retain(|(_, b)| reads.contains(b));
         for candidate in &project.struct_candidates {
             if candidate.status == EvidenceStatus::Accepted
-                && candidate.layout_size().is_some()
                 && let Some(owner) = &candidate.accepted_type
+                && (candidate.layout_size().is_some() || candidate.grouped_layout(owner).is_some())
                 && matches!(
                     project.types.get_type(owner),
                     Some(crate::types::CompoundType::Struct { .. })

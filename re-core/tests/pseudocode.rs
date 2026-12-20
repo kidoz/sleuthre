@@ -796,3 +796,195 @@ fn explicit_parameter_names_survive_recovery_and_moved_fields_use_byte_offsets()
     p.undo().unwrap();
     assert_eq!(code(&mut p), before);
 }
+
+fn aggregate(arch: Architecture) -> Project {
+    // Two {u32,u16,u16} records, three u32 cells and two views at +28.
+    let mut bytes = Vec::new();
+    for (offset, width) in [
+        (0, 4),
+        (4, 2),
+        (6, 2),
+        (8, 4),
+        (12, 2),
+        (14, 2),
+        (16, 4),
+        (20, 4),
+        (24, 4),
+        (28, 4),
+        (28, 2),
+    ] {
+        if arch == Architecture::X86_64 {
+            if width == 2 {
+                bytes.push(0x66);
+            }
+            bytes.extend([0x89, 0x77, offset]);
+        } else {
+            let op = if width == 4 {
+                0xb9000001u32
+            } else {
+                0x79000001
+            };
+            bytes.extend((op | (u32::from(offset / width) << 10)).to_le_bytes());
+        }
+    }
+    if arch == Architecture::X86_64 {
+        bytes.extend([0x8b, 0x47, 28, 0xc3]);
+    } else {
+        bytes.extend(
+            [0xb9401c00u32, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+    }
+    let mut p = sample(arch, bytes);
+    recover(&mut p);
+    p
+}
+
+#[test]
+fn grouped_records_arrays_and_unions_roundtrip() {
+    use re_core::types::{CompoundType, TypeRef};
+    for (arch, base) in [(Architecture::X86_64, "rdi"), (Architecture::Arm64, "x0")] {
+        let mut p = aggregate(arch);
+        let c = &p.struct_candidates[0];
+        let plan = c
+            .grouped_layout("Packet")
+            .unwrap_or_else(|| panic!("{c:?}"));
+        assert_eq!(plan.len(), 3, "{plan:?}");
+        assert!(p.accept_struct_candidate(ENTRY, base, "Packet").is_none());
+        let before = code(&mut p);
+        p.accept_grouped_layout(ENTRY, base, "Packet").unwrap();
+        let grouped = code(&mut p);
+        for fragment in [
+            "Packet_item_0 items_0[2];",
+            "uint32_t items_10[3];",
+            "typedef union Packet_view_1c",
+            "->items_0[0].field_0",
+            "->items_0[1].field_6",
+            "->items_10[2]",
+            "->view_1c.u16",
+            "->view_1c.u32",
+        ] {
+            assert!(grouped.contains(fragment), "{fragment}\n{grouped}");
+        }
+        let CompoundType::Struct { fields, size, .. } = p.types.get_type("Packet").unwrap() else {
+            panic!()
+        };
+        assert_eq!(*size, 32);
+        assert_eq!(p.types.size_of(&fields[0].type_ref), 16);
+        assert!(matches!(
+            fields[1].type_ref,
+            TypeRef::Array { count: 3, .. }
+        ));
+        assert_eq!(grouped.matches("typedef struct Packet_item_0").count(), 1);
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), before);
+        for ty in &plan {
+            assert!(p.types.get_type(ty.name()).is_none());
+        }
+        p.redo().unwrap();
+        assert_eq!(code(&mut p), grouped);
+        let CompoundType::Struct { fields, .. } = p.types.get_type("Packet_item_0").unwrap() else {
+            panic!()
+        };
+        let mut f = fields[0].clone();
+        f.name = "id".into();
+        p.edit_field("Packet_item_0", Some(0), Some((f, 4)))
+            .unwrap();
+        assert!(!p.decompilation_cache.contains_key(&ENTRY));
+        let edited = code(&mut p);
+        assert!(
+            edited.contains("items_0[0].id") && edited.contains("items_0[1].id"),
+            "{edited}"
+        );
+        let mut p = reopen(p);
+        recover(&mut p);
+        let text = code(&mut p);
+        assert!(
+            text.contains("items_0[1].id") && text.contains("view_1c.u16"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn grouped_layout_rejects_crossing_ranges_and_collisions() {
+    use re_core::types::CompoundType;
+    let mut p = aggregate(Architecture::X86_64);
+    p.create_type(CompoundType::Struct {
+        name: "Packet_view_1c".into(),
+        size: 4,
+        fields: vec![],
+    });
+    assert!(p.accept_grouped_layout(ENTRY, "rdi", "Packet").is_none());
+    assert!(p.types.get_type("Packet_item_0").is_none());
+    assert!(p.types.get_type("Packet").is_none());
+    let mut p = sample(Architecture::X86_64, vec![0x89, 7, 0x89, 0x47, 2, 0xc3]);
+    recover(&mut p);
+    assert!(p.accept_grouped_layout(ENTRY, "rdi", "Crossing").is_none());
+    let mut p = sample(
+        Architecture::X86_64,
+        vec![0x89, 0x37, 0x66, 0x89, 0x77, 2, 0xc3],
+    );
+    recover(&mut p);
+    p.accept_grouped_layout(ENTRY, "rdi", "Word").unwrap();
+    let text = code(&mut p);
+    assert!(
+        text.contains("view_0.u32") && text.contains("view_0.parts.field_2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn scaled_access_must_match_the_observed_array_stride() {
+    for scale in [0x8f, 0xcf] {
+        // Three stores at +8, +12, +16 followed by a variable-index read.
+        let mut p = sample(
+            Architecture::X86_64,
+            vec![
+                0x89, 0x77, 8, 0x89, 0x77, 12, 0x89, 0x77, 16, 0x8b, 0x44, scale, 8, 0xc3,
+            ],
+        );
+        recover(&mut p);
+        p.accept_grouped_layout(ENTRY, "rdi", "Buffer").unwrap();
+        let text = code(&mut p);
+        assert!(
+            text.contains("items_8[0]") && text.contains("items_8[2]"),
+            "{text}"
+        );
+        assert_eq!(text.contains("items_8[counter]"), scale == 0x8f, "{text}");
+    }
+}
+
+#[test]
+fn separated_records_retain_gaps_and_propagate_across_calls() {
+    // Two pairs of words at 0 and 16, with eight bytes of unknown storage in between.
+    let mut data = vec![0xe8, 11, 0, 0, 0, 0xc3];
+    data.resize(16, 0x90);
+    data.extend([
+        0x89, 0x37, 0x89, 0x77, 4, 0x89, 0x77, 16, 0x89, 0x77, 20, 0xc3,
+    ]);
+    let mut p = sample(Architecture::X86_64, data);
+    p.edit_function(ENTRY, FunctionChange::Split(ENTRY + 16))
+        .unwrap();
+    recover(&mut p);
+    p.accept_grouped_layout(ENTRY + 16, "rdi", "PairSet")
+        .unwrap();
+    recover(&mut p);
+    let caller = code(&mut p);
+    assert!(
+        caller.contains("PairSet* dst") && caller.contains("sub_1010(dst);"),
+        "{caller}"
+    );
+    let body = p
+        .decompile_at(&p.disassembler().unwrap(), ENTRY + 16)
+        .unwrap()
+        .text;
+    assert!(
+        body.contains("part_0.field_0")
+            && body.contains("part_10.field_4")
+            && body.contains("_gap_8[8]"),
+        "{body}"
+    );
+    assert_eq!(body.matches("typedef struct PairSet_item_0").count(), 1);
+}

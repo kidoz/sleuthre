@@ -2604,160 +2604,45 @@ fn expr_type(
 fn try_struct_field_access(
     base: &HlilExpr,
     offset: u64,
+    width: u8,
+    mut scaled: Option<(&HlilExpr, u64)>,
     type_info: Option<&FunctionTypeInfo>,
     inferred_types: &HashMap<String, TypeRef>,
     types: &TypeManager,
 ) -> Option<HlilExpr> {
+    use crate::types::MemberStep;
     let base_type = expr_type(base, type_info, inferred_types, types)?;
-
-    // Pointer-to-struct: base->field
-    if let TypeRef::Pointer(inner) = &base_type
-        && let Some(result) = resolve_struct_field(base, offset, true, inner, types)
-    {
-        return Some(result);
-    }
-
-    // Direct struct (e.g. stack-allocated or embedded): base.field
-    if matches!(&base_type, TypeRef::Named(_))
-        && let Some(result) = resolve_struct_field(base, offset, false, &base_type, types)
-    {
-        return Some(result);
-    }
-
-    None
-}
-
-/// Recursively resolve a struct field at a given byte offset, handling nested structs
-/// and arrays of structs.
-fn resolve_struct_field(
-    base: &HlilExpr,
-    offset: u64,
-    is_ptr: bool,
-    struct_type_ref: &TypeRef,
-    types: &TypeManager,
-) -> Option<HlilExpr> {
-    let (fields, struct_size) = resolve_to_struct_fields(struct_type_ref, types)?;
-
-    // Direct field match
-    if let Some(field) = fields.iter().find(|f| f.offset == offset as usize) {
-        return Some(HlilExpr::FieldAccess {
-            base: Box::new(base.clone()),
-            field_name: field.name.clone(),
-            is_ptr,
-        });
-    }
-
-    // Nested struct: find the containing field and recurse
-    for field in fields {
-        // Embedded struct
-        if let Some((_, nested_size)) = resolve_to_struct_info(&field.type_ref, types)
-            && offset as usize >= field.offset
-            && (offset as usize) < field.offset + nested_size
-        {
-            let inner_offset = offset - field.offset as u64;
-            let field_access = HlilExpr::FieldAccess {
-                base: Box::new(base.clone()),
-                field_name: field.name.clone(),
-                is_ptr,
-            };
-            return resolve_struct_field(
-                &field_access,
-                inner_offset,
-                false, // nested access is always direct (embedded struct)
-                &field.type_ref,
-                types,
-            );
-        }
-
-        // Array of structs
-        if let TypeRef::Array { element, count } = &field.type_ref
-            && let Some((_, elem_size)) = resolve_to_struct_info(element, types)
-            && elem_size > 0
-        {
-            let array_end = field.offset + elem_size * count;
-            if offset as usize >= field.offset && (offset as usize) < array_end {
-                let array_offset = offset as usize - field.offset;
-                let index = array_offset / elem_size;
-                let inner_offset = (array_offset % elem_size) as u64;
-
-                let field_access = HlilExpr::FieldAccess {
-                    base: Box::new(base.clone()),
-                    field_name: field.name.clone(),
-                    is_ptr,
-                };
-                let array_access = HlilExpr::ArrayAccess {
-                    base: Box::new(field_access),
-                    index: Box::new(HlilExpr::Const(index as u64)),
-                };
-
-                if inner_offset == 0 {
-                    return Some(array_access);
-                } else {
-                    return resolve_struct_field(
-                        &array_access,
-                        inner_offset,
-                        false,
-                        element,
-                        types,
-                    );
-                }
-            }
-        }
-    }
-
-    // Check if offset is still within the struct but between known fields
-    // (padding or unknown field) — don't resolve
-    if (offset as usize) < struct_size {
+    let (inner, mut ptr) = match &base_type {
+        TypeRef::Pointer(inner) => (inner.as_ref(), true),
+        other => (other, false),
+    };
+    let TypeRef::Named(owner) = inner else {
         return None;
-    }
-
-    None
-}
-
-/// Resolve a TypeRef to its struct/union fields, following typedefs.
-fn resolve_to_struct_fields<'a>(
-    type_ref: &TypeRef,
-    types: &'a TypeManager,
-) -> Option<(&'a [crate::types::StructField], usize)> {
-    match type_ref {
-        TypeRef::Named(name) => {
-            let ct = types.get_type(name)?;
-            match ct {
-                crate::types::CompoundType::Struct { fields, size, .. }
-                | crate::types::CompoundType::Union { fields, size, .. } => {
-                    Some((fields.as_slice(), *size))
+    };
+    let mut expr = base.clone();
+    for step in types.member_path(owner, offset, width)? {
+        expr = match step {
+            MemberStep::Field { field, .. } => HlilExpr::FieldAccess {
+                base: Box::new(expr),
+                field_name: field.name.clone(),
+                is_ptr: ptr,
+            },
+            MemberStep::Index { index, stride } => {
+                let subscript =
+                    if index == 0 && scaled.is_some_and(|(_, scale)| scale == stride as u64) {
+                        scaled.take()?.0.clone()
+                    } else {
+                        HlilExpr::Const(index as u64)
+                    };
+                HlilExpr::ArrayAccess {
+                    base: Box::new(expr),
+                    index: Box::new(subscript),
                 }
-                crate::types::CompoundType::Typedef { target, .. } => {
-                    resolve_to_struct_fields(target, types)
-                }
-                _ => None,
             }
-        }
-        _ => None,
+        };
+        ptr = false;
     }
-}
-
-/// Resolve a TypeRef to struct name and size, following typedefs.
-fn resolve_to_struct_info<'a>(
-    type_ref: &TypeRef,
-    types: &'a TypeManager,
-) -> Option<(&'a str, usize)> {
-    match type_ref {
-        TypeRef::Named(name) => {
-            let ct = types.get_type(name)?;
-            match ct {
-                crate::types::CompoundType::Struct { name, size, .. }
-                | crate::types::CompoundType::Union { name, size, .. } => {
-                    Some((name.as_str(), *size))
-                }
-                crate::types::CompoundType::Typedef { target, .. } => {
-                    resolve_to_struct_info(target, types)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    scaled.is_none().then_some(expr)
 }
 
 /// Try to match an array access pattern: `*(base + index * elem_size)`.
@@ -2811,7 +2696,7 @@ fn try_array_access(
         } if *op == crate::il::llil::BinOp::Shl => {
             if let HlilExpr::Const(shift) = &**shl_right
                 && expected_elem_size.is_power_of_two()
-                && (1usize << shift) == expected_elem_size
+                && *shift == u64::from(expected_elem_size.trailing_zeros())
             {
                 return Some(HlilExpr::ArrayAccess {
                     base: Box::new(base.clone()),
@@ -3547,39 +3432,60 @@ fn typed_access(
     inferred: &HashMap<String, TypeRef>,
     types: &TypeManager,
 ) -> Option<HlilExpr> {
-    let (base, offset) = match addr {
-        HlilExpr::Var(_) => (addr, 0),
+    use crate::il::llil::BinOp;
+    // A scaled access can confirm an index in a previously recovered array.
+    // The scale alone does not establish a bound or create a new array.
+    let (sum, offset) = match addr {
         HlilExpr::BinOp {
-            op: crate::il::llil::BinOp::Add,
+            op: BinOp::Add,
             left,
             right,
         } => match (left.as_ref(), right.as_ref()) {
             (b, HlilExpr::Const(k)) | (HlilExpr::Const(k), b) => (b, *k),
-            _ => return None,
+            _ => (addr, 0),
         },
-        _ => return None,
+        _ => (addr, 0),
+    };
+    let (base, scaled, term) = if let HlilExpr::BinOp {
+        op: BinOp::Add,
+        left,
+        right,
+    } = sum
+    {
+        let (index, scale) = match right.as_ref() {
+            HlilExpr::BinOp {
+                op: BinOp::Mul,
+                left,
+                right,
+            } => match (left.as_ref(), right.as_ref()) {
+                (idx, HlilExpr::Const(k)) | (HlilExpr::Const(k), idx) => (idx, *k),
+                _ => return None,
+            },
+            HlilExpr::BinOp {
+                op: BinOp::Shl,
+                left,
+                right,
+            } => {
+                let HlilExpr::Const(k) = right.as_ref() else {
+                    return None;
+                };
+                (left.as_ref(), 1u64.checked_shl(u32::try_from(*k).ok()?)?)
+            }
+            HlilExpr::Var(_) => (right.as_ref(), 1),
+            _ => return None,
+        };
+        (left.as_ref(), Some((index, scale)), Some(right.as_ref()))
+    } else {
+        (sum, None, None)
     };
     let HlilExpr::Var(reg) = base else {
         return None;
     };
     let ty = inferred.get(reg)?;
-    let fields = struct_pointer(ty, types)?;
-    if fields
-        .iter()
-        .any(|f| matches!(f.type_ref, TypeRef::Named(_) | TypeRef::Array { .. }))
+    struct_pointer(ty, types)?;
+    if let Some(access) = try_struct_field_access(base, offset, size, scaled, None, inferred, types)
     {
-        return try_struct_field_access(base, offset, None, inferred, types);
-    }
-    if let Some(f) = fields.iter().find(|f| f.offset as u64 == offset)
-        && f.bit_size.is_none()
-        && matches!(f.type_ref, TypeRef::Primitive(_) | TypeRef::Pointer(_))
-        && types.size_of(&f.type_ref) == usize::from(size)
-    {
-        return Some(HlilExpr::FieldAccess {
-            base: Box::new(base.clone()),
-            field_name: f.name.clone(),
-            is_ptr: true,
-        });
+        return Some(access);
     }
     // Preserve the byte offset and original width after a field moves or
     // changes size. Adding an offset to a struct pointer would scale it.
@@ -3587,6 +3493,15 @@ fn typed_access(
         signed: false,
         bits: 64,
         operand: Box::new(base.clone()),
+    };
+    let bytes = if let Some(term) = term {
+        HlilExpr::BinOp {
+            op: BinOp::Add,
+            left: Box::new(bytes),
+            right: Box::new(term.clone()),
+        }
+    } else {
+        bytes
     };
     let address = HlilExpr::BinOp {
         op: crate::il::llil::BinOp::Add,
@@ -3705,16 +3620,30 @@ fn fold_field_accesses_expr(
             {
                 // Pattern 1: *(base + const_offset) → struct field access
                 if let HlilExpr::Const(offset) = &**right
-                    && let Some(result) =
-                        try_struct_field_access(left, *offset, type_info, inferred_types, types)
+                    && let Some(result) = try_struct_field_access(
+                        left,
+                        *offset,
+                        *size,
+                        None,
+                        type_info,
+                        inferred_types,
+                        types,
+                    )
                 {
                     *expr = result;
                     return;
                 }
                 // Reversed operands: *(const_offset + base)
                 if let HlilExpr::Const(offset) = &**left
-                    && let Some(result) =
-                        try_struct_field_access(right, *offset, type_info, inferred_types, types)
+                    && let Some(result) = try_struct_field_access(
+                        right,
+                        *offset,
+                        *size,
+                        None,
+                        type_info,
+                        inferred_types,
+                        types,
+                    )
                 {
                     *expr = result;
                     return;

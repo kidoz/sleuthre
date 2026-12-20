@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "9";
+const DECOMPILER_CACHE_VERSION: &str = "10";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -46,6 +46,8 @@ pub enum ActionKind {
         present: bool,
     },
     AcceptCandidate {
+        #[serde(default)]
+        grouped: bool,
         function: u64,
         base: String,
         type_name: String,
@@ -161,7 +163,7 @@ pub enum UndoCommand {
     },
     /// Accept a struct-inference candidate: mark it accepted and materialize
     /// the struct type built from its evidence (unless a type with that name
-    /// already existed — then `materialized` is `None` and undo keeps it).
+    /// already existed — then `materialized` is empty and undo keeps it).
     /// When the candidate's base register is an ABI argument register with a
     /// known signature parameter, that parameter is retyped to point at the
     /// struct; `param_retype` holds the parameter index and its old type.
@@ -170,7 +172,9 @@ pub enum UndoCommand {
         base: String,
         type_name: String,
         old_status: EvidenceStatus,
-        materialized: Option<crate::types::CompoundType>,
+        previous_type: Option<String>,
+        grouped: bool,
+        materialized: Vec<crate::types::CompoundType>,
         param_retype: Option<(usize, crate::types::TypeRef)>,
     },
     /// Change a struct-inference candidate's review status (reject / reset).
@@ -743,6 +747,8 @@ impl Project {
                 base,
                 type_name,
                 old_status,
+                previous_type,
+                grouped: _,
                 materialized,
                 param_retype,
             } => {
@@ -753,15 +759,17 @@ impl Project {
                 {
                     if undo {
                         c.status = *old_status;
-                        c.accepted_type = None;
+                        c.accepted_type.clone_from(previous_type);
                     } else {
                         c.status = EvidenceStatus::Accepted;
                         c.accepted_type = Some(type_name.clone());
                     }
                 }
-                if let Some(ty) = materialized {
+                let mut to_invalidate = self.cache_deps.dependents_of_type(type_name);
+                for ty in materialized {
+                    to_invalidate.extend(self.cache_deps.dependents_of_type(ty.name()));
                     if undo {
-                        self.types.types.remove(type_name);
+                        self.types.types.remove(ty.name());
                     } else {
                         self.types.add_type(ty.clone());
                     }
@@ -778,7 +786,6 @@ impl Project {
                         )))
                     };
                 }
-                let mut to_invalidate = self.cache_deps.dependents_of_type(type_name);
                 to_invalidate.insert(*function);
                 for addr in to_invalidate {
                     self.decompilation_cache.remove(&addr);
@@ -912,6 +919,16 @@ impl Project {
         base: &str,
         type_name: &str,
     ) -> Option<UndoCommand> {
+        self.build_layout_acceptance(function, base, type_name, false)
+    }
+
+    pub(super) fn build_layout_acceptance(
+        &self,
+        function: u64,
+        base: &str,
+        type_name: &str,
+        grouped: bool,
+    ) -> Option<UndoCommand> {
         let cand = self
             .struct_candidates
             .iter()
@@ -925,11 +942,22 @@ impl Project {
         {
             return None;
         }
-        cand.layout_size()?;
-        let materialized = if self.types.get_type(type_name).is_none() {
-            Some(cand.materialize_type(type_name))
+        let materialized = if grouped {
+            let definitions = cand.grouped_layout(type_name)?;
+            if definitions.iter().any(|ty| {
+                self.types.get_type(ty.name()).is_some()
+                    || pseudocode::validate_name(ty.name()).is_err()
+            }) {
+                return None;
+            }
+            definitions
         } else {
-            None
+            cand.layout_size()?;
+            if self.types.get_type(type_name).is_none() {
+                vec![cand.materialize_type(type_name)]
+            } else {
+                vec![]
+            }
         };
         let param_retype = self.candidate_param_index(function, base).and_then(|idx| {
             self.types
@@ -943,6 +971,8 @@ impl Project {
             base: base.to_string(),
             type_name: type_name.to_string(),
             old_status: cand.status,
+            previous_type: cand.accepted_type.clone(),
+            grouped,
             materialized,
             param_retype,
         })
@@ -957,6 +987,18 @@ impl Project {
         type_name: &str,
     ) -> Option<String> {
         let cmd = self.build_accept_struct_candidate(function, base, type_name)?;
+        Some(self.execute(cmd))
+    }
+
+    /// Approve the grouped alternative as one reversible edit. All generated
+    /// definitions must have unused names. Never replace an unrelated type.
+    pub fn accept_grouped_layout(
+        &mut self,
+        function: u64,
+        base: &str,
+        type_name: &str,
+    ) -> Option<String> {
+        let cmd = self.build_layout_acceptance(function, base, type_name, true)?;
         Some(self.execute(cmd))
     }
 

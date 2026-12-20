@@ -7,6 +7,8 @@
 //! candidate materializes a concrete struct type whose `field_<offset>` names
 //! line up with the decompiler's synthetic field rendering.
 
+mod layout;
+
 use crate::Result;
 use crate::analysis::functions::FunctionManager;
 use crate::analysis::strings::StringsManager;
@@ -361,7 +363,12 @@ fn candidates_for_llil(
     let mut candidates = Vec::new();
     for (reg, fields) in accesses.fields {
         let max_offset = fields.keys().next_back().copied().unwrap_or(0);
-        if max_offset < MIN_QUALIFYING_OFFSET && fields.len() < 2 {
+        if max_offset < MIN_QUALIFYING_OFFSET
+            && fields.len() < 2
+            && fields
+                .values()
+                .all(|f| f.accesses.iter().all(|a| a.size == f.size))
+        {
             continue;
         }
         let mut fields: Vec<FieldEvidence> = fields.into_values().collect();
