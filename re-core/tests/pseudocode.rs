@@ -569,6 +569,116 @@ fn recover(p: &mut Project) {
 }
 
 #[test]
+fn reviewed_layout_follows_field_edits_across_calls_and_project_reopen() {
+    use re_core::types::{CompoundType, parse_type_str};
+    // Both functions read offset zero and write offset eight. The caller
+    // passes the same object through the first ABI argument.
+    let x86 = vec![
+        0x8b, 7, 0x89, 0x47, 8, 0xe8, 6, 0, 0, 0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 7,
+        0x89, 0x47, 8, 0xc3,
+    ];
+    let arm = [
+        0xb9400001u32,
+        0xb9000801,
+        0x94000002,
+        0xd65f03c0,
+        0xb9400001,
+        0xb9000801,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    for (arch, bytes, base) in [
+        (Architecture::X86_64, x86, "rdi"),
+        (Architecture::Arm64, arm, "x0"),
+    ] {
+        let mut p = sample(arch, bytes);
+        let callee = ENTRY + 16;
+        p.edit_function(ENTRY, FunctionChange::Split(callee))
+            .unwrap();
+        recover(&mut p);
+        let c = p
+            .struct_candidates
+            .iter()
+            .find(|c| c.function == callee && c.base == base)
+            .unwrap();
+        assert_eq!(c.layout_size(), Some(12), "{c:?}");
+        assert_eq!(c.fields[0].offset, 0);
+        assert!(
+            p.accept_struct_candidate(callee, base, "bad name")
+                .is_none()
+        );
+        p.accept_struct_candidate(callee, base, "Record").unwrap();
+        let ds = p.disassembler().unwrap();
+        let before = p.decompile_at(&ds, callee).unwrap().text;
+        assert!(
+            before.contains("Record*")
+                && before.contains("->field_0")
+                && before.contains("->field_8 ="),
+            "{before}"
+        );
+        p.undo().unwrap();
+        assert!(!p.decompile_at(&ds, callee).unwrap().text.contains("Record"));
+        p.redo().unwrap();
+        recover(&mut p);
+        let caller = code(&mut p);
+        let param = if arch == Architecture::Arm64 {
+            "arg0"
+        } else {
+            "dst"
+        };
+        assert!(
+            caller.contains(&format!("sub_1010({param});")) && caller.contains("void sub_1000("),
+            "{caller}"
+        );
+        assert!(
+            caller.contains("Record*") && caller.contains("->field_8 ="),
+            "{caller}"
+        );
+        let CompoundType::Struct { fields, .. } = p.types.get_type("Record").unwrap() else {
+            panic!()
+        };
+        let mut edited = fields[1].clone();
+        edited.name = "count".into();
+        edited.type_ref = parse_type_str("int32_t");
+        p.decompile_at(&ds, callee).unwrap();
+        p.edit_field("Record", Some(1), Some((edited, 12))).unwrap();
+        assert!(
+            !p.decompilation_cache.contains_key(&ENTRY)
+                && !p.decompilation_cache.contains_key(&callee)
+        );
+        let changed = code(&mut p);
+        assert!(
+            changed.contains("int32_t count;")
+                && changed.contains("->count =")
+                && changed.contains("_gap_4[4]"),
+            "{changed}"
+        );
+        p.undo().unwrap();
+        assert_eq!(code(&mut p), caller);
+        p.redo().unwrap();
+        let mut p = reopen(p);
+        recover(&mut p);
+        assert_eq!(code(&mut p), changed);
+        assert!(
+            p.decompile_at(&ds, callee)
+                .unwrap()
+                .text
+                .contains("->count =")
+        );
+        p.set_struct_candidate_status(
+            callee,
+            base,
+            re_core::analysis::struct_inference::EvidenceStatus::Proposed,
+        )
+        .unwrap();
+        recover(&mut p);
+        assert!(!code(&mut p).contains("Record*"));
+    }
+}
+
+#[test]
 fn reject_ambiguous_layouts_and_detect_small_pairs() {
     for (last, valid) in [(4, true), (2, false)] {
         let mut p = sample(Architecture::X86_64, vec![0x8b, 7, 0x89, 0x47, last, 0xc3]);
@@ -612,6 +722,42 @@ fn layout_tracks_full_register_copies_but_not_partial_or_clobbered_addresses() {
             assert!(
                 text.contains("dst->field_0") && text.contains("dst->field_8"),
                 "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn structure_propagation_stops_at_clobbers_and_protects_manual_types() {
+    use re_core::types::{FunctionParameter, parse_type_str};
+    for clobber in [true, false] {
+        let mut bytes = vec![0x90; 16];
+        if clobber {
+            bytes[..2].copy_from_slice(&[0x31, 0xff]);
+        }
+        bytes[2..8].copy_from_slice(&[0xe8, 9, 0, 0, 0, 0xc3]);
+        bytes.extend([0x8b, 7, 0x89, 0x47, 8, 0xc3]);
+        let mut p = sample(Architecture::X86_64, bytes);
+        p.edit_function(ENTRY, FunctionChange::Split(ENTRY + 16))
+            .unwrap();
+        recover(&mut p);
+        p.accept_struct_candidate(ENTRY + 16, "rdi", "Record")
+            .unwrap();
+        if !clobber {
+            let mut sig = signature("main", "void");
+            sig.parameters.push(FunctionParameter {
+                name: "keep".into(),
+                type_ref: parse_type_str("uint64_t"),
+            });
+            p.types.function_signatures.insert(ENTRY, sig);
+        }
+        recover(&mut p);
+        if clobber {
+            assert!(!p.types.function_signatures.contains_key(&ENTRY));
+        } else {
+            assert_eq!(
+                p.types.function_signatures[&ENTRY].parameters[0].type_ref,
+                parse_type_str("uint64_t")
             );
         }
     }

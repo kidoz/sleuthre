@@ -34,7 +34,8 @@ The pipeline runs these stages in order, skipping any disabled by the current co
     [infer return and parameter types across calls](il-and-decompiler.md#types-across-calls).
     Reanalysis replaces previous inferences when the evidence changes.
 11. **Analysis passes.** Run registered passes such as suspicious-name detection and struct
-    inference.
+    inference. When reanalysis runs both passes, field evidence is refreshed before
+    propagating [reviewed structure types](il-and-decompiler.md#recover-and-edit-a-structure).
 12. **Done.** The GUI also stores a triage report captured from the original bytes.
 
 Control-flow graphs are built on demand for the selected function rather than for every function

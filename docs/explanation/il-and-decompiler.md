@@ -82,9 +82,15 @@ pattern.
    type or offset and choose **Save field**. Pseudocode uses the same member name for
    reads and writes. Moving a scalar field or changing its width can leave an access
    unmatched. That access retains its original width and byte offset.
+4. Run **View → Re-Analyze…** with type propagation enabled. On x86-64 and AArch64,
+   Sleuthre checks direct calls in the entry block and follows incoming register copies
+   up to the first call or control transfer. The callee must access the incoming pointer
+   before overwriting it. Conflicting types and call-site overrides block propagation.
+   Rerun this step after resetting a review to refresh derived signatures.
 
 Accepting a candidate can retype an existing parameter. Undo reverses the acceptance.
-Reset changes the review status and keeps the materialized definition.
+Reset changes the review status and keeps the materialized definition. Saving the project
+retains the evidence, review decisions, field edits and signatures.
 
 ### Types across calls
 

@@ -45,7 +45,15 @@ impl FunctionIl {
         format: BinaryFormat,
         func: &Function,
     ) -> Option<FunctionIl> {
-        let (mut mlil, abi) = Self::lift(memory, disasm, arch, format, func, func.end_address)?;
+        let (mut mlil, abi) = Self::lift(
+            memory,
+            disasm,
+            arch,
+            format,
+            func,
+            func.end_address,
+            |_, _| {},
+        )?;
         apply_ssa(&mut mlil);
         let defuse = DefUse::build(&mlil);
         Some(Self {
@@ -65,6 +73,7 @@ impl FunctionIl {
         format: BinaryFormat,
         func: &Function,
         stop: Option<u64>,
+        inspect: impl FnOnce(&crate::il::llil::LlilFunction, AbiRegisters),
     ) -> Option<(MlilFunction, AbiRegisters)> {
         let abi = abi_registers(arch, func.calling_convention, format)?;
         let segment = memory.segment_at(func.start_address)?;
@@ -81,6 +90,7 @@ impl FunctionIl {
             return None;
         }
         let llil = crate::il::lift_function(arch, &func.name, func.start_address, &insns);
+        inspect(&llil, abi);
         let mut mlil = lower_to_mlil(&llil);
         if matches!(
             arch,
@@ -310,6 +320,80 @@ enum Endpoint {
     Parameter(u64, usize),
 }
 
+/// Record full-width entry-register copies before MLIL widens subregisters.
+/// A register merely holding a value at a call is not proof of an argument.
+/// Link it only if the callee actually dereferences that incoming register.
+#[derive(Default)]
+pub(super) struct LayoutFlow {
+    reads: std::collections::BTreeSet<Endpoint>,
+    forwards: Vec<(Endpoint, Endpoint)>,
+}
+
+impl LayoutFlow {
+    pub fn inspect(
+        &mut self,
+        il: &crate::il::llil::LlilFunction,
+        entry: u64,
+        abi: AbiRegisters,
+        callee_abi: impl Fn(u64, u64) -> Option<AbiRegisters>,
+    ) {
+        use crate::il::llil::{LlilExpr as E, LlilStmt as S};
+        use crate::il::mlil::canonical_register;
+        let mut origins: std::collections::HashMap<String, usize> = abi
+            .arg_regs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.to_string(), i))
+            .collect();
+        for inst in &il.instructions {
+            for stmt in &inst.stmts {
+                let mut read = |addr| {
+                    if let Some((base, _)) = super::struct_inference::base_plus_offset(il, addr)
+                        && let Some(&slot) = origins.get(base)
+                    {
+                        self.reads.insert(Endpoint::Parameter(entry, slot));
+                    }
+                };
+                match stmt {
+                    S::SetReg { dest, src } => {
+                        if let E::Load { addr, .. } = il.exprs[*src] {
+                            read(addr);
+                        }
+                        let copy = match &il.exprs[*src] {
+                            E::Reg(reg) if canonical_register(dest) == *dest => {
+                                origins.get(reg).copied()
+                            }
+                            _ => None,
+                        };
+                        origins.remove(&canonical_register(dest));
+                        if let Some(slot) = copy {
+                            origins.insert(dest.clone(), slot);
+                        }
+                    }
+                    S::Store { addr, .. } => read(*addr),
+                    S::Call { target } => {
+                        if let E::Const(callee) = il.exprs[*target]
+                            && let Some(out) = callee_abi(inst.address, callee)
+                        {
+                            for (i, &reg) in out.arg_regs.iter().enumerate() {
+                                if let Some(&slot) = origins.get(reg) {
+                                    self.forwards.push((
+                                        Endpoint::Parameter(entry, slot),
+                                        Endpoint::Parameter(callee, i),
+                                    ));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    S::Nop => {}
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
 pub struct TypePropagator<'a> {
     functions: &'a FunctionManager,
     xrefs: &'a XrefManager,
@@ -321,6 +405,8 @@ pub struct TypePropagator<'a> {
     /// Argument-passing links driving backward inference. Empty means the
     /// seed/forward passes run alone.
     facts: Vec<CallFlowFact>,
+    layouts: BTreeMap<Endpoint, TypeRef>,
+    forwards: Vec<(Endpoint, Endpoint)>,
 }
 
 impl<'a> TypePropagator<'a> {
@@ -337,6 +423,8 @@ impl<'a> TypePropagator<'a> {
             imports,
             il: None,
             facts: Vec::new(),
+            layouts: Default::default(),
+            forwards: Vec::new(),
         }
     }
 
@@ -367,6 +455,40 @@ impl<'a> TypePropagator<'a> {
     /// without the IL they came from being kept alive.
     pub fn with_call_flow_facts(mut self, facts: Vec<CallFlowFact>) -> Self {
         self.facts = facts;
+        self
+    }
+
+    pub(super) fn with_layouts(
+        mut self,
+        project: &crate::project::Project,
+        flows: Vec<LayoutFlow>,
+    ) -> Self {
+        use super::struct_inference::EvidenceStatus;
+        let mut reads = std::collections::BTreeSet::new();
+        for flow in flows {
+            reads.extend(flow.reads);
+            self.forwards.extend(flow.forwards);
+        }
+        self.forwards.retain(|(_, b)| reads.contains(b));
+        for candidate in &project.struct_candidates {
+            if candidate.status == EvidenceStatus::Accepted
+                && candidate.layout_size().is_some()
+                && let Some(owner) = &candidate.accepted_type
+                && matches!(
+                    project.types.get_type(owner),
+                    Some(crate::types::CompoundType::Struct { .. })
+                )
+                && let Some(i) = project.candidate_param_index(candidate.function, &candidate.base)
+            {
+                let endpoint = Endpoint::Parameter(candidate.function, i);
+                if reads.contains(&endpoint) {
+                    self.layouts.insert(
+                        endpoint,
+                        TypeRef::Pointer(Box::new(TypeRef::Named(owner.clone()))),
+                    );
+                }
+            }
+        }
         self
     }
 
@@ -499,6 +621,24 @@ impl<'a> TypePropagator<'a> {
             links.entry(a).or_default().push(b);
             links.entry(b).or_default().push(a);
         }
+        // Include only forwarding components connected to reviewed layouts.
+        let mut adjacency = BTreeMap::<Endpoint, Vec<Endpoint>>::new();
+        for &(a, b) in &self.forwards {
+            if [a,b].iter().any(|ep|matches!(ep,Parameter(f,i) if seeds.get(f).is_some_and(|s| *i>=s.parameters.len()))){
+                continue;
+            }
+            adjacency.entry(a).or_default().push(b);
+            adjacency.entry(b).or_default().push(a);
+        }
+        let mut pending: Vec<_> = self.layouts.keys().copied().collect();
+        let mut expanded = std::collections::BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if expanded.insert(node) {
+                let neighbors = adjacency.remove(&node).unwrap_or_default();
+                pending.extend(&neighbors);
+                links.entry(node).or_default().extend(neighbors);
+            }
+        }
         let mut resolved = BTreeMap::new();
         let mut visited = std::collections::BTreeSet::new();
         for &root in links.keys() {
@@ -518,7 +658,7 @@ impl<'a> TypePropagator<'a> {
                         .and_then(|s| s.parameters.get(i))
                         .map(|p| &p.type_ref),
                 };
-                if let Some(ty) = known {
+                for ty in known.into_iter().chain(self.layouts.get(&node)) {
                     if agreed.is_some_and(|prev| prev != ty) {
                         conflict = true;
                     }

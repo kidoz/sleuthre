@@ -139,7 +139,14 @@ impl Project {
         let mut conventions = HashMap::new();
         for func in self.functions.functions.values() {
             symbols.insert(func.start_address, func.name.clone());
-            conventions.insert(func.start_address, func.calling_convention);
+            let mut cc = func.calling_convention;
+            if cc == crate::analysis::functions::CallingConvention::Unknown
+                && self.arch == crate::arch::Architecture::X86_64
+                && self.binary_format == crate::loader::BinaryFormat::Pe
+            {
+                cc = crate::analysis::functions::CallingConvention::Win64;
+            }
+            conventions.insert(func.start_address, cc);
         }
         let name = self
             .functions
@@ -165,6 +172,17 @@ impl Project {
                     display(&c.base),
                     TypeRef::Pointer(Box::new(TypeRef::Named(name.clone()))),
                 );
+            }
+        }
+        let cc = conventions.get(&address).copied().unwrap_or_default();
+        if let Some(sig) = &info.signature
+            && let Some(abi) =
+                crate::analysis::abi::abi_registers(self.arch, cc, self.binary_format)
+        {
+            for (p, reg) in sig.parameters.iter().zip(abi.arg_regs) {
+                if crate::il::structuring::struct_pointer(&p.type_ref, &self.types).is_some() {
+                    info.var_types.insert(display(reg), p.type_ref.clone());
+                }
             }
         }
         crate::il::structuring::decompile_with_calls(

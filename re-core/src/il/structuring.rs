@@ -533,6 +533,9 @@ fn find_return_assign(
     let start = ret_idx.saturating_sub(3);
     for i in (start..=ret_idx).rev() {
         for stmt in insts[i].stmts.iter().rev() {
+            if matches!(stmt, MlilStmt::Call { .. } | MlilStmt::Unimplemented { .. }) {
+                return None;
+            }
             if let MlilStmt::Assign { dest, src } = stmt
                 && return_regs.contains(&dest.name)
             {
@@ -619,8 +622,15 @@ pub(crate) fn recover_register_call_args(
 
     // Latest version of each argument register defined in the current block.
     let mut defined = HashMap::new();
+    // Entry arguments have no defining instruction in this function.
+    // Forward a live-in only when both signatures agree on its struct type.
+    let mut incoming = types
+        .function_signatures
+        .get(&func.entry)
+        .zip(resolve_abi(arch, caller));
     for inst in &mut func.instructions {
         if targets.contains(&inst.address) {
+            incoming = None;
             defined.clear();
         }
         for stmt in &mut inst.stmts {
@@ -653,6 +663,29 @@ pub(crate) fn recover_register_call_args(
                     {
                         for &reg in abi.arg_regs.iter().take(count) {
                             let Some(&(version, site)) = defined.get(reg) else {
+                                if proto.is_none()
+                                    && let Some(sig) =
+                                        address.and_then(|a| types.function_signatures.get(&a))
+                                    && let Some(expected) = sig.parameters.get(args.len())
+                                    && let Some((caller_sig, input)) = incoming
+                                    && let Some(i) = input.arg_regs.iter().position(|&r| r == reg)
+                                    && caller_sig
+                                        .parameters
+                                        .get(i)
+                                        .is_some_and(|p| p.type_ref == expected.type_ref)
+                                    && struct_pointer(&expected.type_ref, types).is_some()
+                                {
+                                    args.push(MlilExpr::Var(SsaVar {
+                                        name: reg.into(),
+                                        version: crate::il::mlil::VER_UNKNOWN,
+                                    }));
+                                    // A forwarded entry value fills the gap only for known
+                                    // slots. Do not expose unrelated trailing temporaries.
+                                    if args.len() == sig.parameters.len() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if proto.is_some() {
                                     origins.insert(
                                         (inst.address, args.len()),
@@ -686,6 +719,7 @@ pub(crate) fn recover_register_call_args(
                             }));
                         }
                     }
+                    incoming = None;
                     defined.clear();
                 }
                 MlilStmt::Assign { dest, .. } => {
@@ -694,7 +728,10 @@ pub(crate) fn recover_register_call_args(
                 MlilStmt::Jump { .. }
                 | MlilStmt::BranchIf { .. }
                 | MlilStmt::Return
-                | MlilStmt::Unimplemented { .. } => defined.clear(),
+                | MlilStmt::Unimplemented { .. } => {
+                    incoming = None;
+                    defined.clear();
+                }
                 _ => {}
             }
         }

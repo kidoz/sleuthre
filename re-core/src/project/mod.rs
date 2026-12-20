@@ -997,7 +997,7 @@ impl Project {
 
     /// Map a candidate's base register to the function's ABI argument-register
     /// position, if it has one under the detected calling convention.
-    fn candidate_param_index(&self, function: u64, base: &str) -> Option<usize> {
+    pub(crate) fn candidate_param_index(&self, function: u64, base: &str) -> Option<usize> {
         let cc = self
             .functions
             .functions

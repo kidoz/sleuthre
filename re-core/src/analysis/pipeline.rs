@@ -9,7 +9,7 @@ use crate::Result;
 use crate::analysis::passes::{
     HeuristicNamePass, ImportThunkNamePass, SignaturePass, SuspiciousNamePass,
 };
-use crate::analysis::type_propagation::{FunctionIl, TypePropagator};
+use crate::analysis::type_propagation::{FunctionIl, LayoutFlow, TypePropagator};
 use crate::arch::Architecture;
 use crate::debuginfo;
 use crate::disasm::Disassembler;
@@ -650,6 +650,11 @@ fn propagate_types(
     // contiguous chunk; concatenating the chunk results in order reproduces
     // the sequential fact order exactly.
     let mut call_flow_facts = Vec::new();
+    let mut layouts = Vec::new();
+    let reviewed = project
+        .struct_candidates
+        .iter()
+        .any(|c| c.status == super::struct_inference::EvidenceStatus::Accepted);
     if let Some(decoder) = disasm {
         let order = decoder.endianness;
         let functions = &project.functions.functions;
@@ -686,71 +691,87 @@ fn propagate_types(
         let chunk_len = funcs.len().div_ceil(workers).max(1);
         let memory = &project.memory_map;
         let (arch, format) = (project.arch, project.binary_format);
-        let per_chunk: Vec<Vec<crate::analysis::type_propagation::CallFlowFact>> =
-            std::thread::scope(|scope| -> Result<_> {
-                let handles: Vec<_> = funcs
-                    .chunks(chunk_len)
-                    .map(|chunk| {
-                        scope.spawn(move || -> Result<_> {
-                            let mut out = Vec::new();
-                            let d = Disassembler::with_endianness(arch, order)?;
-                            for &(func, stop) in chunk {
-                                if cancellation.is_some_and(AnalysisCancellation::is_cancelled) {
-                                    break;
-                                }
-                                if let Some((il, _)) =
-                                    FunctionIl::lift(memory, &d, arch, format, func, Some(stop))
-                                {
-                                    crate::analysis::type_propagation::extract_with_abi(
-                                        &il,
-                                        &mut out,
-                                        arch.pointer_size(),
-                                        |site, target| {
-                                            if overrides.contains_key(&site)
-                                                || !(functions.contains_key(&target)
-                                                    || imports.contains(&target))
-                                            {
-                                                return None;
-                                            }
-                                            let cc = functions
-                                                .get(&target)
-                                                .map_or(func.calling_convention, |f| {
-                                                    f.calling_convention
-                                                });
-                                            super::abi::abi_registers(arch, cc, format)
-                                        },
-                                        |slot| {
-                                            if imports.contains(&slot) {
-                                                return Some(slot);
-                                            }
-                                            super::type_propagation::read_pointer(
-                                                memory,
-                                                slot,
-                                                arch.pointer_size(),
-                                                order,
-                                            )
-                                            .filter(|target| functions.contains_key(target))
-                                        },
-                                    );
-                                }
+        let per_chunk: Vec<_> = std::thread::scope(|scope| -> Result<_> {
+            let handles: Vec<_> = funcs
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    scope.spawn(move || -> Result<_> {
+                        let mut out = Vec::new();
+                        let mut layout = LayoutFlow::default();
+                        let d = Disassembler::with_endianness(arch, order)?;
+                        for &(func, stop) in chunk {
+                            if cancellation.is_some_and(AnalysisCancellation::is_cancelled) {
+                                break;
                             }
-                            Ok(out)
-                        })
+                            let callee_abi = |site, target| {
+                                if overrides.contains_key(&site)
+                                    || !(functions.contains_key(&target)
+                                        || imports.contains(&target))
+                                {
+                                    return None;
+                                }
+                                let cc = functions
+                                    .get(&target)
+                                    .map_or(func.calling_convention, |f| f.calling_convention);
+                                super::abi::abi_registers(arch, cc, format)
+                            };
+                            if let Some((il, _)) = FunctionIl::lift(
+                                memory,
+                                &d,
+                                arch,
+                                format,
+                                func,
+                                Some(stop),
+                                |il, abi| {
+                                    if reviewed
+                                        && matches!(
+                                            arch,
+                                            Architecture::X86_64 | Architecture::Arm64
+                                        )
+                                    {
+                                        layout.inspect(il, func.start_address, abi, callee_abi);
+                                    }
+                                },
+                            ) {
+                                crate::analysis::type_propagation::extract_with_abi(
+                                    &il,
+                                    &mut out,
+                                    arch.pointer_size(),
+                                    callee_abi,
+                                    |slot| {
+                                        if imports.contains(&slot) {
+                                            return Some(slot);
+                                        }
+                                        super::type_propagation::read_pointer(
+                                            memory,
+                                            slot,
+                                            arch.pointer_size(),
+                                            order,
+                                        )
+                                        .filter(|target| functions.contains_key(target))
+                                    },
+                                );
+                            }
+                        }
+                        Ok((out, layout))
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().map_err(|_| {
-                            crate::Error::Internal("Type analysis worker failed".into())
-                        })?
-                    })
-                    .collect()
-            })?;
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| crate::Error::Internal("Type analysis worker failed".into()))?
+                })
+                .collect()
+        })?;
         // A cancellation observed mid-lift leaves the facts partial; fail
         // here rather than propagating types from an incomplete picture.
         check_cancelled(cancellation)?;
-        call_flow_facts = per_chunk.into_iter().flatten().collect();
+        for (facts, flow) in per_chunk {
+            call_flow_facts.extend(facts);
+            layouts.push(flow);
+        }
     }
     let propagator = TypePropagator::new(
         &project.functions,
@@ -758,7 +779,8 @@ fn propagate_types(
         &project.type_libs,
         &project.imports,
     )
-    .with_call_flow_facts(call_flow_facts);
+    .with_call_flow_facts(call_flow_facts)
+    .with_layouts(project, layouts);
     let type_info = propagator.propagate(debug_info, &project.types);
     check_cancelled(cancellation)?;
     // Guesses from an earlier run must never become their own evidence.
@@ -896,12 +918,6 @@ fn reanalyze_inner(
         crate::analysis::vtable::auto_link_vtables_to_classes(&vt_result, &mut project.types);
     }
 
-    if config.type_propagation {
-        check_cancelled(cancellation)?;
-        on_progress(AnalysisStage::TypePropagation);
-        propagate_types(project, disasm.as_ref(), &Default::default(), cancellation)?;
-    }
-
     let mut findings = Vec::new();
     if config.run_analysis_passes {
         check_cancelled(cancellation)?;
@@ -940,6 +956,13 @@ fn reanalyze_inner(
             &candidates,
         ));
         project.struct_candidates = candidates;
+    }
+
+    // Refresh reviewed evidence before using it as a type constraint.
+    if config.type_propagation {
+        check_cancelled(cancellation)?;
+        on_progress(AnalysisStage::TypePropagation);
+        propagate_types(project, disasm.as_ref(), &Default::default(), cancellation)?;
     }
 
     check_cancelled(cancellation)?;
