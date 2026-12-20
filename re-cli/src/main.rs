@@ -64,7 +64,10 @@ enum Commands {
     },
     /// Decompile a function at an address
     Decompile {
-        /// Path to the binary file
+        /// Read a saved .slre snapshot including analyst corrections
+        #[arg(long)]
+        project: bool,
+        /// Path to the binary file or saved project
         binary: PathBuf,
         /// Address of the function (hex)
         #[arg(long, value_parser = parse_hex_address)]
@@ -245,7 +248,11 @@ fn main() -> Result<()> {
             count,
             json,
         } => cmd_disasm(&binary, address, count, json),
-        Commands::Decompile { binary, address } => cmd_decompile(&binary, address),
+        Commands::Decompile {
+            binary,
+            address,
+            project,
+        } => cmd_decompile(&binary, address, project),
         Commands::Functions { binary, json } => cmd_functions(&binary, json),
         Commands::Strings { binary, json } => cmd_strings(&binary, json),
         Commands::Exports { binary, json } => cmd_exports(&binary, json),
@@ -433,8 +440,12 @@ fn print_disassembly(
 
 // -- decompile ----------------------------------------------------------------
 
-fn cmd_decompile(path: &Path, address: u64) -> Result<()> {
-    let mut project = run_analysis(path)?.project;
+fn cmd_decompile(path: &Path, address: u64, snapshot: bool) -> Result<()> {
+    let mut project = if snapshot {
+        re_core::project::Project::read_snapshot(path)?
+    } else {
+        run_analysis(path)?.project
+    };
     if project.functions.get_function(address).is_some() {
         let disasm = project.disassembler()?;
         println!("{}", project.decompile_at(&disasm, address)?.text);

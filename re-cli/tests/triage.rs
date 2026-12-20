@@ -204,3 +204,44 @@ fn replay_verifies_a_saved_snapshot_and_rejects_another_file() {
     assert!(!wrong.status.success());
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("SHA-256 mismatch"));
 }
+
+#[test]
+fn decompile_project_reads_analyst_edits_without_modifying_snapshot() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures/triage.pe");
+    let mut p = re_core::analysis::pipeline::analyze_binary(&fixture, |_| {})
+        .unwrap()
+        .project;
+    p.set_call_prototype(
+        0x14000100b,
+        Some(re_core::project::CallPrototype {
+            convention: re_core::analysis::functions::CallingConvention::Win64,
+            parameters: vec!["const char *".into()],
+        }),
+    )
+    .unwrap();
+    let expected = p
+        .decompile_at(&p.disassembler().unwrap(), 0x140001000)
+        .unwrap()
+        .text;
+    let path = std::env::temp_dir().join(format!("cli-snapshot-{}.slre", std::process::id()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    let bytes = std::fs::read(&path).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_re-cli"))
+        .args(["decompile", "--project", "--address", "0x140001000"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        expected.trim()
+    );
+    assert!(expected.contains("OutputDebugStringA((const char *)"));
+    assert_eq!(bytes, std::fs::read(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+}

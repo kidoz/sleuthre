@@ -49,6 +49,21 @@ impl Database {
         Self::connect(path, false)
     }
 
+    pub(crate) fn read_only(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| Error::Database(e.to_string()))?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+            .map_err(|e| Error::Database(e.to_string()))?;
+        Ok(Self {
+            conn,
+            db_path: path.to_owned(),
+        })
+    }
+
     fn connect(path: &Path, create: bool) -> Result<Self> {
         use rusqlite::OpenFlags;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;

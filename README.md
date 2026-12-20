@@ -31,7 +31,7 @@ An open-source reverse engineering desktop application built in Rust.
 - **Live broadcast collab** — A loopback TCP listener publishes local edits as line-delimited JSON. Viewer edits require review. Switching projects stops the session.
 - **Git-friendly project format** — `Project::export_jsonl` emits deterministic JSON-Lines for renames/comments/bookmarks/tags/overlays/types; `merge_jsonl_3way` performs a semantic 3-way merge with conflict markers for async PR-based RE.
 - **Three-way JSONL merge** — open **File → Review JSONL merge…** and select the common ancestor and incoming exports. The open project is the current branch. Inspect automatic changes, choose a branch for each conflict, then apply or cancel. Save the project to keep the merged edits.
-- **MCP server** — first-party Model Context Protocol implementation with 26 typed tools (triage reports, disasm, decomp, MLIL/SSA dumps, IL rewrite, recompile-diff, JSONL merge, signature scans, …) and 7 resources for AI agent integration.
+- **MCP server** — first-party Model Context Protocol implementation with typed tools (triage reports, disasm, decomp, MLIL/SSA dumps, IL rewrite, recompile-diff, JSONL merge, signature scans, …) and 7 resources for AI agent integration.
 - **Plugins** — Rhai scripts hot-reloaded from `~/.sleuthre/plugins/`; async worker thread runs scripts without blocking the UI; FLIRT PAT importer for community signature corpora.
 - **GDB Remote Serial Protocol debugger** — connects to gdbserver / QEMU-gdbstub / LLDB platform via `GdbRemoteDebugger`; attach / step / continue / read registers + memory.
 - **Review changes** — review incoming peer renames, comments, and local type suggestions alongside proposals from MCP and local analysis. The project retains accepted and rejected decisions.
@@ -76,6 +76,9 @@ cargo run -p re-mcp
 
 # CLI batch analysis
 cargo run -p re-cli -- --help
+
+# Use the function boundaries and call prototypes saved in a project
+cargo run -p re-cli -- decompile --project sample.slre --address 0x140001000
 
 # Export a repeatable JSON report for an executable
 cargo run -p re-cli -- triage path/to/binary > report.json
@@ -138,6 +141,7 @@ See [MCP configuration and limits](docs/reference/mcp-server.md) for import perm
 
 | Tool | Description |
 |------|-------------|
+| `open_project` | Read a saved `.slre` snapshot within the MCP workspace. Use `get_decompilation` for corrected pseudocode or `get_ssa_form` for register versions and phi inputs. |
 | `open_binary` | Open an ELF, PE, or Mach-O file by path. Supply `raw` to map a raw image. |
 | `get_triage_report` | Return the opened binary’s report as text. The optional `format` accepts `json` (default) or `markdown`. The MCP response supports reports up to 8 MiB. |
 | `get_disasm` | Get disassembly listing at an address |

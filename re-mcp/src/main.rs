@@ -419,6 +419,11 @@ impl McpServer {
                 "result": {
                     "tools": [
                         {
+                            "name":"open_project",
+                            "description":"Read a saved .slre project snapshot from the workspace with analyst corrections",
+                            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+                        },
+                        {
                             "name": "open_binary",
                             "description": "Load a binary file (ELF/PE/Mach-O/raw) for analysis",
                             "inputSchema": {
@@ -765,6 +770,27 @@ impl McpServer {
             Page::default()
         };
         match name {
+            "open_project" => {
+                let Some(path) = args.get("path").and_then(Value::as_str) else {
+                    return missing_param_error(&id, "path");
+                };
+                let Some(path) = self
+                    .input_path(path)
+                    .filter(|p| p.extension().is_some_and(|x| x == "slre"))
+                else {
+                    return invalid_path(&id);
+                };
+                match Project::read_snapshot(&path) {
+                    Ok(p) => {
+                        self.disasm = p.disassembler().ok();
+                        self.project = Some(p);
+                        tool_text_result(&id, "Project snapshot loaded")
+                    }
+                    Err(e) => {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":e.to_string()}})
+                    }
+                }
+            }
             "open_binary" => {
                 let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
                     return missing_param_error(&id, "path");
@@ -1585,6 +1611,41 @@ mod tests {
     }
     use super::*;
     use re_core::analysis::triage::TriageReport;
+
+    #[test]
+    fn snapshot_keeps_overrides_and_workspace_confinement() {
+        let mut server = test_server();
+        server.call_tool("open_binary", json!({"path":"triage.pe"}), json!(1));
+        let mut p = server.project.take().unwrap();
+        p.set_call_prototype(
+            0x14000100b,
+            Some(re_core::project::CallPrototype {
+                convention: re_core::analysis::functions::CallingConvention::Win64,
+                parameters: vec!["const char *".into()],
+            }),
+        )
+        .unwrap();
+        let expected = p
+            .decompile_at(&p.disassembler().unwrap(), 0x140001000)
+            .unwrap()
+            .text;
+        let path = std::env::temp_dir().join(format!("{}.slre", Uuid::new_v4()));
+        p.save_new(&path).unwrap();
+        drop(p);
+        let denied = server.call_tool("open_project", json!({"path":path}), json!(2));
+        assert_eq!(denied["error"]["code"], -32602);
+        let mut server = McpServer::new(&std::env::temp_dir()).unwrap();
+        let open = server.call_tool("open_project", json!({"path":path}), json!(3));
+        assert!(open["result"].is_object(), "{open}");
+        let reply = server.call_tool(
+            "get_decompilation",
+            json!({"address":0x140001000u64}),
+            json!(4),
+        );
+        assert_eq!(reply["result"]["content"][0]["text"], expected);
+        assert!(expected.contains("OutputDebugStringA((const char *)"));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn workspace_covers_binary_and_pdb_reads_and_preserves_previous_project() {

@@ -1320,8 +1320,26 @@ impl Project {
     }
 
     pub fn load(db_path: &std::path::Path) -> Result<Self> {
-        let db = Database::open_existing(db_path)?;
+        Self::load_database(db_path, Database::open_existing(db_path)?, true)
+    }
+
+    /// Detached snapshot for headless readers. Never migrate or create tables.
+    pub fn read_snapshot(db_path: &std::path::Path) -> Result<Self> {
+        Self::load_database(db_path, Database::read_only(db_path)?, false)
+    }
+
+    fn load_database(db_path: &std::path::Path, db: Database, attached: bool) -> Result<Self> {
         db.begin_read_transaction()?;
+        if !attached
+            && db
+                .get_metadata("schema_version")?
+                .and_then(|v| v.parse().ok())
+                != Some(Database::SCHEMA_VERSION)
+        {
+            return Err(Error::Database(
+                "Open and save this project in the desktop app before reading a snapshot".into(),
+            ));
+        }
 
         let mut project = Project::new(
             db_path
@@ -1488,7 +1506,9 @@ impl Project {
             project.restore_proposals(&actions)?;
         }
         db.commit_transaction()?;
-        project.db = Some(db);
+        if attached {
+            project.db = Some(db);
+        }
         Ok(project)
     }
 
