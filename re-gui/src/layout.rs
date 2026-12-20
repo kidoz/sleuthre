@@ -1,3 +1,5 @@
+mod focus;
+
 use eframe::egui;
 use egui_dock::TabViewer;
 
@@ -59,6 +61,7 @@ struct SleuthreTabViewer<'a> {
     graph_visible: bool,
     pseudo_visible: bool,
     app: &'a mut SleuthreApp,
+    focus_request: Option<Tab>,
 }
 
 impl TabViewer for SleuthreTabViewer<'_> {
@@ -66,6 +69,26 @@ impl TabViewer for SleuthreTabViewer<'_> {
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
         egui::Id::unique(*tab)
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if response.double_clicked() {
+            self.focus_request = Some(*tab);
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _: egui_dock::NodePath) {
+        if ui
+            .add_enabled(
+                self.app.project.is_some() && !self.app.any_modal_active(),
+                egui::Button::new("Focus this view")
+                    .shortcut_text(ui.ctx().format_shortcut(&focus::SHORTCUT)),
+            )
+            .clicked()
+        {
+            self.focus_request = Some(*tab);
+            ui.close();
+        }
     }
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
@@ -249,6 +272,23 @@ impl eframe::App for SleuthreApp {
                 || self.command_bar_active
                 || egui::Popup::is_any_open(&ctx);
             if !editing_text && self.project.is_some() {
+                if ctx.input_mut(|i| {
+                    i.modifiers.is_none()
+                        && i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: egui::Key::F11,
+                                    pressed: true,
+                                    repeat: false,
+                                    ..
+                                }
+                            )
+                        })
+                        && i.consume_shortcut(&focus::SHORTCUT)
+                }) {
+                    self.toggle_focus(&ctx);
+                }
                 for (shortcut, name) in SHORTCUTS.iter().zip(PRESETS) {
                     if ctx.input_mut(|i| i.consume_shortcut(shortcut)) {
                         self.switch_layout(name, &ctx);
@@ -371,12 +411,25 @@ impl eframe::App for SleuthreApp {
         }
 
         // Panels reserve space from the root `ui`, in order.
-        self.show_top_panel(ui);
-        self.show_status_bar(ui);
-        if self.output_panel_visible {
+        if self.workspace.focus_origin.is_some()
+            && self.compare_requested.is_some()
+            && self.can_compare_code()
+        {
+            self.leave_focus();
+        }
+        let focused = self.workspace.focus_origin.is_some();
+        if focused {
+            self.show_focus_bar(ui);
+            // The Functions panel normally flushes pending workspace preferences.
+            self.update_workspace_preferences(&ctx, false);
+        } else {
+            self.show_top_panel(ui);
+            self.show_status_bar(ui);
+        }
+        if !focused && self.output_panel_visible {
             self.show_bottom_panel(ui);
         }
-        if self.project.is_some() {
+        if !focused && self.project.is_some() {
             self.show_left_panel(ui);
             let fits = ui.available_width() >= 640.0;
             if self.workspace.inspector_fits != fits {
@@ -439,10 +492,15 @@ impl SleuthreApp {
                 (first.expires_at - now).max(0.0),
             ));
         }
-        // Render toasts in the top right corner
+        // In Focus Mode the view's own controls occupy the top-right corner.
+        let (anchor, offset) = if self.workspace.focus_origin.is_some() {
+            (egui::Align2::RIGHT_BOTTOM, egui::vec2(-10.0, -10.0))
+        } else {
+            (egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 40.0))
+        };
         egui::Area::new(egui::Id::unique("toast_area"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 40.0))
+            .anchor(anchor, offset)
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &self.toasts {
@@ -732,7 +790,10 @@ impl SleuthreApp {
 
     fn show_command_bar(&mut self, ui: &mut egui::Ui) {
         let width = (ui.available_width()
-            - if self.project.is_some() && ui.available_width() > 230.0 {
+            - if self.workspace.focus_origin.is_none()
+                && self.project.is_some()
+                && ui.available_width() > 230.0
+            {
                 90.0
             } else {
                 10.0
@@ -765,17 +826,19 @@ impl SleuthreApp {
         let mut accept = false;
         let mut close = false;
         let mut scroll_to_selection = response.changed();
-        ui.input(|input| {
+        // A selected view can also bind Enter or Escape. Handle each key
+        // once, before the destination is drawn in the same frame.
+        ui.input_mut(|input| {
             let previous = self.command_bar_selected;
-            if input.key_pressed(egui::Key::ArrowDown) {
+            if input.consume_key(input.modifiers, egui::Key::ArrowDown) {
                 self.command_bar_selected =
                     (previous + 1).min(self.command_bar_results.len().saturating_sub(1));
-            } else if input.key_pressed(egui::Key::ArrowUp) {
+            } else if input.consume_key(input.modifiers, egui::Key::ArrowUp) {
                 self.command_bar_selected = previous.saturating_sub(1);
             }
             scroll_to_selection |= previous != self.command_bar_selected;
-            accept = input.key_pressed(egui::Key::Enter);
-            close = input.key_pressed(egui::Key::Escape);
+            accept = input.consume_key(input.modifiers, egui::Key::Enter);
+            close = input.consume_key(input.modifiers, egui::Key::Escape);
         });
         if !close && !accept {
             let popup = egui::Popup::from_response(&response)
@@ -1061,8 +1124,11 @@ impl SleuthreApp {
             CommandAction::CompareWithGraph => {
                 self.compare_requested = Some(CodeComparison::WithGraph)
             }
+            CommandAction::ToggleFocus => self.toggle_focus(ctx),
             CommandAction::ToggleOutput => {
-                self.output_panel_visible = !self.output_panel_visible;
+                self.output_panel_visible =
+                    self.workspace.focus_origin.is_some() || !self.output_panel_visible;
+                self.leave_focus();
             }
             CommandAction::Findings => {
                 self.show_findings_window = true;
@@ -1099,10 +1165,12 @@ impl SleuthreApp {
             ("Decompile Current Function", CommandAction::Decompile, true),
             (COMPARE_LABEL, CommandAction::CompareCode, true),
             (GRAPH_COMPARE_LABEL, CommandAction::CompareWithGraph, true),
+            ("Toggle Focus Mode", CommandAction::ToggleFocus, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
             ("Show Analysis Findings", CommandAction::Findings, true),
         ] {
             if (requires_project && self.project.is_none())
+                || (action == CommandAction::ToggleFocus && !self.can_focus_view())
                 || (matches!(
                     action,
                     CommandAction::CompareCode | CommandAction::CompareWithGraph
@@ -1367,6 +1435,19 @@ impl SleuthreApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                if ui
+                    .add_enabled(
+                        self.can_focus_view(),
+                        egui::Button::new("Focus Mode")
+                            .shortcut_text(ctx.format_shortcut(&focus::SHORTCUT)),
+                    )
+                    .on_hover_text("Maximize the active view. You can also double-click a tab.")
+                    .on_disabled_hover_text("Open a project and select a view.")
+                    .clicked()
+                {
+                    self.toggle_focus(ctx);
+                    ui.close();
+                }
                 let inspector = ui
                     .add_enabled(
                         self.project.is_some() && self.workspace.inspector_fits,
@@ -1632,42 +1713,51 @@ impl SleuthreApp {
         let response = egui::Modal::new(egui::Id::unique("shortcuts")).show(ctx, |ui| {
             ui.heading("Keyboard shortcuts");
             ui.separator();
-            egui::Grid::new("shortcut_list")
-                .spacing([32.0, 6.0])
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 112.0).max(80.0))
                 .show(ui, |ui| {
-                    for (shortcut, label) in [
-                        (OPEN_SHORTCUT, "Open binary"),
-                        (SAVE_SHORTCUT, "Save project"),
-                        (SAVE_AS_SHORTCUT, "Save project as"),
-                        (GOTO_SHORTCUT, "Go to address or symbol"),
-                        (PALETTE_SHORTCUT, "Command palette"),
-                        (BOOKMARK_SHORTCUT, "Bookmark"),
-                        (ANNOTATIONS_SHORTCUT, "Browse annotations"),
-                        (BOOKMARKS_SHORTCUT, "Browse bookmarks"),
-                        (HISTORY_SHORTCUT, "Navigation history"),
-                        (SEARCH_SHORTCUT, "Search"),
-                        (COMPARE_SHORTCUT, COMPARE_LABEL),
-                        (UNDO_SHORTCUT, "Undo"),
-                        (REDO_SHORTCUT, "Redo"),
-                    ] {
-                        ui.monospace(ctx.format_shortcut(&shortcut));
-                        ui.label(label);
-                        ui.end_row();
-                    }
-                    for (key, label) in [
-                        ("F5", "Pseudocode"),
-                        ("Space", "Switch disassembly / graph"),
-                        ("G", "Go to address or symbol"),
-                        ("Enter", "Follow instruction target"),
-                        ("N", "Rename function"),
-                        (";", "Comment"),
-                        ("X", "Cross references"),
-                        ("Alt+← / →", "Back / Forward"),
-                    ] {
-                        ui.monospace(key);
-                        ui.label(label);
-                        ui.end_row();
-                    }
+                    egui::Grid::new("shortcut_list")
+                        .spacing([32.0, 6.0])
+                        .show(ui, |ui| {
+                            for (shortcut, label) in [
+                                (OPEN_SHORTCUT, "Open binary"),
+                                (SAVE_SHORTCUT, "Save project"),
+                                (SAVE_AS_SHORTCUT, "Save project as"),
+                                (GOTO_SHORTCUT, "Go to address or symbol"),
+                                (PALETTE_SHORTCUT, "Command palette"),
+                                (BOOKMARK_SHORTCUT, "Bookmark"),
+                                (ANNOTATIONS_SHORTCUT, "Browse annotations"),
+                                (BOOKMARKS_SHORTCUT, "Browse bookmarks"),
+                                (HISTORY_SHORTCUT, "Navigation history"),
+                                (SEARCH_SHORTCUT, "Search"),
+                                (COMPARE_SHORTCUT, COMPARE_LABEL),
+                                (focus::SHORTCUT, "Toggle Focus Mode"),
+                                (EDIT_HISTORY_SHORTCUT, "Edit history"),
+                                (SHORTCUTS[0], "Analysis layout"),
+                                (SHORTCUTS[1], "Debugging layout"),
+                                (SHORTCUTS[2], "Data inspection layout"),
+                                (UNDO_SHORTCUT, "Undo"),
+                                (REDO_SHORTCUT, "Redo"),
+                            ] {
+                                ui.monospace(ctx.format_shortcut(&shortcut));
+                                ui.label(label);
+                                ui.end_row();
+                            }
+                            for (key, label) in [
+                                ("F5", "Pseudocode"),
+                                ("Space", "Switch disassembly / graph"),
+                                ("G", "Go to address or symbol"),
+                                ("Enter", "Follow instruction target"),
+                                ("N", "Rename function"),
+                                (";", "Comment"),
+                                ("X", "Cross references"),
+                                ("Alt+← / →", "Back / Forward"),
+                            ] {
+                                ui.monospace(key);
+                                ui.label(label);
+                                ui.end_row();
+                            }
+                        });
                 });
             if ui.button("Close").clicked() {
                 ui.close();
@@ -2849,16 +2939,26 @@ impl SleuthreApp {
         if let Some(mode) = self.compare_requested.take()
             && self.can_compare_code()
         {
+            self.leave_focus();
             self.compare_code_views(ui.available_width(), mode);
         }
 
-        // Use std::mem::take to temporarily extract dock_state for the viewer
-        let mut dock_state = std::mem::replace(
-            &mut self.dock_state,
-            egui_dock::DockState::new(vec![Tab::Disassembly]),
-        );
-
+        let focused = self.workspace.focus_origin.is_some();
+        let mut dock_state = egui_dock::DockState::new(vec![self.active_tab]);
         let mut style = egui_dock::Style::from_egui(ui.style());
+        if focused {
+            // A single temporary leaf keeps the normal tab body's scroll and
+            // widget IDs without mutating the real dock or its window surfaces.
+            if let Some(egui_dock::Node::Leaf(leaf)) = dock_state.main_surface_mut().root_node_mut()
+            {
+                leaf.tab_bar_hidden = true;
+            }
+            style.tab.tab_body.hidden_tab_bar_drag_height = Some(0.0);
+            style.buttons.show_tab_bar_size = 0.0;
+            style.buttons.show_tab_bar_hover_expand = 0.0;
+        } else {
+            std::mem::swap(&mut self.dock_state, &mut dock_state);
+        }
         style.tab_bar.height = 27.0;
         style.tab.focused.text_color = self.syntax.link;
         style.tab.active.text_color = self.syntax.text;
@@ -2873,20 +2973,30 @@ impl SleuthreApp {
         };
         let mut viewer = SleuthreTabViewer {
             app: self,
+            focus_request: None,
             listing_visible: visible(Tab::Disassembly),
             graph_visible: visible(Tab::Graph),
             pseudo_visible: visible(Tab::Decompiler),
         };
 
         egui_dock::DockArea::new(&mut dock_state)
+            .hidable_tab_bars(focused)
+            .draggable_tabs(!focused)
+            .tab_context_menus(!focused)
             .style(style)
             .show_inside(ui, &mut viewer);
 
-        // Several leaves may be visible. Shortcuts belong to the focused one.
-        if let Some((_, tab)) = dock_state.find_active_focused() {
-            self.active_tab = *tab;
+        let request = viewer.focus_request;
+        if !focused {
+            // Several leaves may be visible. Shortcuts belong to the focused one.
+            if let Some((_, tab)) = dock_state.find_active_focused() {
+                self.active_tab = *tab;
+            }
+            self.dock_state = dock_state;
+            if let Some(tab) = request {
+                self.enter_focus(tab, ui.ctx());
+            }
         }
-        self.dock_state = dock_state;
         if self.compare_requested.is_some() {
             ui.ctx().request_repaint();
         }

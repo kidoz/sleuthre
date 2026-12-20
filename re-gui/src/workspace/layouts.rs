@@ -390,6 +390,7 @@ impl SleuthreApp {
         {
             return;
         }
+        self.leave_focus();
         ctx.request_repaint();
         if self.workspace.layouts.active == name {
             return;

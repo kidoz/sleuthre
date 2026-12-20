@@ -488,6 +488,7 @@ pub(crate) enum CommandAction {
     Decompile,
     CompareCode,
     CompareWithGraph,
+    ToggleFocus,
     ToggleOutput,
     Findings,
 }
@@ -872,6 +873,7 @@ impl SleuthreApp {
             return;
         }
 
+        self.leave_focus();
         let Some(mut project) = self.project.take() else {
             return;
         };
@@ -1077,6 +1079,7 @@ impl SleuthreApp {
     }
 
     fn set_project(&mut self, mut project: Project) {
+        self.leave_focus();
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
@@ -1450,6 +1453,10 @@ impl SleuthreApp {
     }
 
     pub(crate) fn focus_or_open_tab(&mut self, tab: Tab) {
+        if self.workspace.focus_origin.is_some() {
+            self.active_tab = tab;
+            return;
+        }
         if let Some(path) = self.dock_state.find_tab(&tab) {
             self.dock_state
                 .set_focused_node_and_surface(path.node_path());
@@ -3638,6 +3645,178 @@ mod tests {
             *modifiers = egui::Modifiers::COMMAND;
         }
         event
+    }
+
+    fn focus_key(app: &mut SleuthreApp, ctx: &egui::Context, width: f32) -> egui::FullOutput {
+        let mut release = press(egui::Key::F11);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        draw(app, ctx, width, vec![press(egui::Key::F11)]);
+        draw(app, ctx, width, vec![release])
+    }
+
+    #[test]
+    fn focus_mode_temporarily_maximizes_one_view_and_preserves_saved_dock() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let project_file = dir.path().join("focus.slre");
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.restore_workspace(file.clone());
+        draw(&mut app, &ctx, 1440.0, vec![layout_key(egui::Key::Num1)]);
+        app.workspace.inspector = true;
+        app.output_panel_visible = true;
+        app.focus_or_open_tab(Tab::Decompiler);
+        app.dock_state.add_window(vec![Tab::EditHistory]);
+        for _ in 0..3 {
+            draw(&mut app, &ctx, 1440.0, vec![]);
+        }
+        let cursor = app.cursor();
+        let arrangement = serde_json::to_value(&app.workspace.layouts).unwrap();
+        let focused = focus_key(&mut app, &ctx, 1440.0);
+        assert!(graph_text(&focused, "Restore layout").is_some());
+        for hidden in [
+            "Functions",
+            "Inspector",
+            "Output",
+            "Edit History",
+            "Layout  ·  Analysis",
+        ] {
+            assert!(graph_text(&focused, hidden).is_none(), "{hidden}");
+        }
+        assert_eq!(app.workspace.focus_origin, Some(Tab::Decompiler));
+        assert_eq!(app.active_tab, Tab::Decompiler);
+        assert_eq!(app.dock_state.surfaces_count(), 2);
+        draw(
+            &mut app,
+            &ctx,
+            1440.0,
+            vec![location_shortcut(egui::Key::U)],
+        );
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        app.focus_or_open_tab(Tab::HexView);
+        draw(&mut app, &ctx, 1440.0, vec![]);
+        assert!(app.dock_state.find_tab(&Tab::HexView).is_none());
+        assert_eq!(app.cursor(), cursor);
+        assert!(app.save_to(&project_file));
+        assert_eq!(
+            serde_json::to_value(&app.workspace.layouts).unwrap(),
+            arrangement
+        );
+        let mut restored = SleuthreApp::default();
+        restored.restore_workspace(file);
+        restored.load_project_from_path(&project_file);
+        draw(&mut restored, &egui::Context::default(), 1440.0, vec![]);
+        assert!(restored.workspace.focus_origin.is_none());
+        assert_eq!(restored.active_tab, Tab::Decompiler);
+        assert_eq!(restored.dock_state.surfaces_count(), 2);
+        assert!(restored.workspace.inspector && restored.output_panel_visible);
+        let full = focus_key(&mut app, &ctx, 1440.0);
+        assert!(graph_text(&full, "Functions").is_some());
+        assert!(graph_text(&full, "Restore layout").is_none());
+        assert_eq!(app.active_tab, Tab::Decompiler);
+        assert!(app.workspace.inspector && app.output_panel_visible);
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.dock_state.surfaces_count(), 2);
+    }
+
+    #[test]
+    fn focus_mode_double_click_and_restore_button_keep_navigation_and_edits() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let origin = app.cursor();
+        click(&mut app, &ctx, "Disassembly");
+        click(&mut app, &ctx, "Disassembly");
+        assert_eq!(app.workspace.focus_origin, Some(Tab::Disassembly));
+        click(&mut app, &ctx, "Hex");
+        assert_eq!(app.active_tab, Tab::HexView);
+        app.jump_to(0x140002000);
+        app.project
+            .as_mut()
+            .unwrap()
+            .execute(re_core::project::UndoCommand::Comment {
+                address: 0x140002000,
+                old_comment: None,
+                new_comment: Some("keep".into()),
+            });
+        click(&mut app, &ctx, "Restore layout");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.workspace.focus_origin.is_none());
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 1);
+        assert_eq!(app.cursor(), 0x140002000);
+        let p = app.project.as_mut().unwrap();
+        assert_eq!(p.comments[&0x140002000], "keep");
+        assert_eq!(p.navigate_back(), Some(origin));
+        assert!(p.can_undo());
+    }
+
+    #[test]
+    fn focus_mode_respects_editors_popups_and_layout_actions() {
+        let ctx = egui::Context::default();
+        let mut app = SleuthreApp::default();
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_none());
+        app = fixture();
+        click(&mut app, &ctx, "View");
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_none());
+        click(&mut app, &ctx, "Focus Mode");
+        assert!(app.workspace.focus_origin.is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::G)]);
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_some() && app.command_bar_active);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert!(app.workspace.focus_origin.is_some());
+        app.open_comment(app.cursor());
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_some() && app.comment_address.is_some());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::Num3)]);
+        assert!(app.workspace.focus_origin.is_none());
+        assert_eq!(app.workspace.layouts.active, "Data inspection");
+        assert_eq!(app.active_tab, Tab::HexView);
+        focus_key(&mut app, &ctx, 800.0);
+        draw(&mut app, &ctx, 800.0, vec![compare_key()]);
+        assert!(app.workspace.focus_origin.is_none());
+        assert!(app.dock_state.find_tab(&Tab::Decompiler).is_some());
+    }
+
+    #[test]
+    fn focus_mode_picker_and_palette_visit_temporary_views_without_adding_tabs() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        app.focus_or_open_tab(Tab::EditHistory);
+        focus_key(&mut app, &ctx, 800.0);
+        click(&mut app, &ctx, "Edit History");
+        click(&mut app, &ctx, "Disassembly");
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        click(&mut app, &ctx, "Disassembly");
+        click(&mut app, &ctx, "More views…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.command_bar_active);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("strings".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert!(app.dock_state.find_tab(&Tab::Strings).is_none());
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("focus mode".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert!(app.workspace.focus_origin.is_none());
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
     }
 
     #[test]
