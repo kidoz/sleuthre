@@ -2,23 +2,68 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
 ### Added
 
 - User documentation under `docs/` organized into tutorials, how-to guides, reference, and explanation sections, covering the GUI, CLI, MCP server, project formats, and analysis design
 - Exact function ranges recovered from PE x64 `.pdata` exception tables, so functions are bounded precisely even without prologue patterns
 - Jump-table dispatches recover `Switch` case targets instead of dropping computed jumps
+- Raw binary mapping across the GUI, CLI, and MCP: one or more named file-backed regions with gaps, per-region source offsets, explicit byte order, overlap and bounds validation, and persistence in saved projects; triage reports include the mappings and whole-file SHA-256 and entropy
+- Reproducible load-time triage reports in JSON and Markdown for the GUI, `re-cli triage`, and the MCP server, captured from the original file bytes, saved with projects, and restored on reopen
+- **Review changes** and **Review JSONL merge…** workflows: peer and agent edits carry origins, confidence, before/applied values, and persisted decisions, and three-way JSONL merges are prepared for per-conflict review before applying
+- Persistent workspace state in `~/.sleuthre/workspace.json` remembers recent projects, recovery copies, theme, Inspector and Compact rows, and per-project function filters and column widths; reopening restores the last viewed address, the empty workspace offers open and load actions, edited projects are autosaved and closing or switching prompts to save, discard, or cancel, with **Save Project As** and revision-checked writes
+- Linked Disassembly, Pseudocode, and Graph navigation: shared instruction selection, compare layouts via Shift+F5 or **Compare with graph**, pseudocode statement mapping from HLIL instruction origins, selectable graph instructions with Enter or double-click follow, **Back/Forward** history, **Locate**, and a three-pane compare layout
+- Disassembly previews and editing: jump-target previews in the command bar and inspector, followable branch references, clickable incoming/outgoing reference counts with a searchable **X** reference dialog, inline instruction comments with undo, selectable and copyable instruction rows, and address labels and previews for strings, imports, exports, globals, and comments
+- Interactive graph controls: pan and zoom around the pointer, a minimap with click, drag, and automatic placement, foldable blocks with **Locate** and **Expand all**, block overview zoom, layered longest-path layout with side-routed back and bypass edges, and selectable taken/fallthrough branch labels
+- Color-coded instruction operands shared by Disassembly and Graph, covering registers, immediates, memory operands, and branch targets per semantic role
+- Reworked **Functions** panel with ranked search over names and addresses, combined category, tag, and bookmark filters, sortable columns, a bookmark ribbon with bookmark and tag actions, undoable bookmark note edits, reveal-in-list behavior, and per-project saved options
+- Searchable data browsers: **Strings** with sorting, encoding, length, and reference columns, filters, match highlighting, previews, and first-reference navigation; **Imports** and **Exports** with library and section grouping, previews, and pinned groups; **Cross References** with address scopes, direction and kind filters, and source-instruction previews; and project-wide paginated search across functions, imports, exports, strings, hex patterns, and addresses
+- **Annotations** browser for comments, tags, and bookmarks with address ordering, filtering, inline edit and remove, undoable single-address tag renames shared with collaboration, and a **Bookmarks/History** browser with previews, filtered navigation history, forward-history preservation, and editable bookmark notes
+- Reworked **Structures** into a searchable type browser with field, variant, value, and offset filtering, layout previews including overlay bytes, inline field/variant/enum editing with offset and type validation, new struct and enum dialogs, and type renames that update nested references and class base metadata
+- Reworked **Data Inspector** into an expandable field browser showing live values, pointer following, and overlay editing for adding, editing, removing, and reopening overlays
+- Undoable type and overlay edits with a dockable **Edit History** view showing applied and undone edits in order, searchable and filterable, with before/after values, single and confirmed range undo/redo, invocation via Ctrl+Shift+U, and cache invalidation after each edit
+- Expanded **Hex View** with hex and ASCII range selection, copy as hex or text, endian-aware numeric interpretation, segment-local text and wildcard hex search, validated inline byte editing, and responsive 4, 8, and 16-byte row layouts
+- Persistent **Workspace Layouts** with **Analysis**, **Debugging**, **Data inspection**, and **Default** presets on Ctrl+1/2/3, save, rename, delete, and reset dialogs, capture and restoration of dock splits, floating windows, panel sizes, Inspector, Output, and pinned tabs, plus bounded 32-step layout undo and redo (`Undo Layout Change`, `Redo Layout Change`)
+- Menu and command-palette layout previews summarizing panes, tabs, floating windows, pinned tabs, Inspector, and Output, with the active pane highlighted and live previews for split, move, dock-in-main, swap-pane, and equalize actions
+- **Focus Mode** on F11 or **Focus this view** temporarily maximizes the active view while preserving its dock placement, with a view picker, command bar, restore action, and automatic exit on compare or layout changes
+- Workspace tab management: a most-recently-used view switcher on Ctrl+Tab with tap-toggle and hold-to-cycle behavior, **Recently Closed** views restored with address, listing position, hex selection, evidence, and dock placement, per-layout pinned tabs protected from closing, close-other/right/unpinned actions, split-right/below, move-to-pane, pane swapping, and pane equalization, plus recovery when a dock becomes empty
 
 ### Changed
 
 - RIP-relative memory operands resolve to their absolute targets, producing data and call xrefs and folded operands in the x86 lifter instead of opaque `rip`-relative expressions
 - String scan skips executable segments by default, keeping code bytes out of the strings view
 - Signature matching: generic prologue shapes dropped from the built-in signature databases, and prologue patterns only match at decoded instruction starts
-- Dependencies upgraded to their latest releases: rusqlite 0.44, `egui`/`eframe` 0.38, egui_dock 0.23, object 0.41, rfd 0.18, rhai 1.27, uuid 1.29, bitflags 2.13, and flate2 1.1, plus compatible patch updates throughout; benchmarks moved to criterion 0.8
+- Dependencies upgraded to their latest releases: rusqlite 0.44, `egui`/`eframe` 0.38, egui_dock 0.23, object 0.41, rfd 0.18, rhai 1.27, uuid 1.29, bitflags 2.13, and flate2 1.1, plus compatible patch updates throughout; benchmarks moved to criterion 0.8; PDB parsing uses `pdb2`, Capstone is built only with supported architectures, and unused workspace dependencies are removed
+- Decompilation now runs in the project layer so the GUI, CLI, and MCP server share the same decompiled output and caches
+- Interface readability and responsiveness: stronger light, dark, and Solarized contrast for controls, links, selection, and instruction mnemonics; grouped view menus; compact inspector rows; and toolbars, data tables, and inspector panels that adapt to narrow window widths
+- Project edit tracking now increments an edit generation counter used to invalidate derived caches and refresh dependent views, distinguishes persistent edits made outside undo history, and reports only signature renames that actually changed
+- GUI editing shortcuts act on the selected address and are suppressed while a text field has focus
+- Raw images honor their recorded byte order consistently across loading, analysis, CLI commands, scripting, and recompilation diffing
+- Peer and agent edits now enter through the proposal review queue with origin and decision tracking instead of being applied directly to the open project
+- `cargo-deny` checks licenses, advisories, and sources in CI, and release jobs require the audit to pass
 
 ### Fixed
 
 - Recursive descent no longer stalls or stops early on nop padding, so all direct call targets are discovered
 - Segment bases no longer leak into struct-pointer folding and parameter detection
+- The decompiler no longer inverts branch conditions or mis-structures shared-return if/else branches
+- Mach-O cstring literals stored beside code are discovered by the string scanner
+- Malformed hex search patterns are rejected instead of being parsed partially
+- Plugin findings stay in sync with the latest analysis run instead of retaining stale results
+- Recompile-diff validation checks compiler output before reporting divergence from the original binary
+- Cancelling reanalysis invalidates cached decompilation so stale pseudocode is not shown
+- Merging changes into the project clears undo history when the merge modifies project state
+- Switching projects discards pending plugin results and stops active live sharing
+- Debug information and debug profile updates are applied through a shared, revision-checked project path so stale edits cannot overwrite newer state
+
+### Security
+
+- Binary reads from the loader, analysis pipeline, scripting, CLI, and GUI accept only regular files and are capped at 1 GiB
+- PE, DWARF, archive, and raw-image parsers validate lengths, offsets, overlap, and allocation bounds against hostile inputs, and PDB lookup and archive extraction reject unsafe file names
+- MCP tools confine file access to the workspace, enforce output size budgets, cap memory-search results, reject out-of-range limits, and route project mutations through reviewable edits
+- Live collaboration listens only on loopback and enforces strict frame-size and queue limits
+- Project loading validates untrusted stored data, saves verify the loaded revision before writing, and peer and agent edits are staged for review before they reach the project
 
 ## [0.7.1] - 2026-08-14
 
