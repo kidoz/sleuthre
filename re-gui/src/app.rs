@@ -486,6 +486,8 @@ pub(crate) enum CloseTabs {
 pub(crate) enum PaneAction {
     Split(egui_dock::Split),
     MoveTo(Tab),
+    SwapWith(Tab),
+    Equalize,
     DockInMain,
 }
 
@@ -1564,8 +1566,12 @@ mod tests {
     }
 
     fn click(app: &mut SleuthreApp, ctx: &egui::Context, text: &str) {
-        draw(app, ctx, 800.0, vec![]);
-        let frame = draw(app, ctx, 800.0, vec![]);
+        click_at_width(app, ctx, 800.0, text);
+    }
+
+    fn click_at_width(app: &mut SleuthreApp, ctx: &egui::Context, width: f32, text: &str) {
+        draw(app, ctx, width, vec![]);
+        let frame = draw(app, ctx, width, vec![]);
         let pos = frame
             .shapes
             .iter()
@@ -1576,7 +1582,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {text}"));
-        click_at(app, ctx, 800.0, pos);
+        click_at(app, ctx, width, pos);
     }
 
     fn click_at(app: &mut SleuthreApp, ctx: &egui::Context, width: f32, pos: egui::Pos2) {
@@ -3746,6 +3752,207 @@ mod tests {
             "{query}"
         );
         draw(app, ctx, 800.0, vec![press(egui::Key::Enter)]);
+    }
+
+    #[test]
+    fn arrange_tab_swap_keeps_whole_groups_and_focus_without_closing_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        close_view(&mut app, &ctx, Tab::HexView);
+        app.workspace.layouts.toggle_pin(Tab::Strings);
+        let root = egui_dock::NodeIndex::root();
+        app.dock_state
+            .main_surface_mut()
+            .split_below(root, 0.62, vec![Tab::Imports, Tab::Exports]);
+        app.focus_or_open_tab(Tab::Exports);
+        app.focus_or_open_tab(Tab::EditHistory);
+        let cursor = app.cursor();
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        let groups = |app: &SleuthreApp| {
+            app.dock_state
+                .iter_leaves()
+                .map(|(_, leaf)| (leaf.tabs.clone(), leaf.active))
+                .collect::<Vec<_>>()
+        };
+        let before = groups(&app);
+        let ratio = |app: &SleuthreApp| match &app.dock_state.main_surface()[root] {
+            egui_dock::Node::Vertical(split) => split.fraction,
+            _ => panic!("missing split"),
+        };
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        let fraction = ratio(&app);
+        click(&mut app, &ctx, "Swap Panes");
+        click(&mut app, &ctx, "Docked");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert_eq!(groups(&app), [before[1].clone(), before[0].clone()]);
+        assert_eq!(ratio(&app), fraction);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        assert!(app.workspace.layouts.is_pinned(Tab::Strings));
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::HexView);
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    }
+
+    #[test]
+    fn arrange_tab_swap_between_windows_round_trips_with_layout() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        app.restore_workspace(file.clone());
+        app.focus_or_open_tab(Tab::Strings);
+        let window = app.dock_state.add_window(vec![Tab::Imports, Tab::HexView]);
+        app.dock_state
+            .get_window_state_mut(window)
+            .unwrap()
+            .set_position(egui::pos2(230.0, 170.0))
+            .set_size(egui::vec2(440.0, 300.0));
+        draw(&mut app, &ctx, 800.0, vec![]);
+        pane_command(&mut app, &ctx, "swap imports");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let check = |app: &SleuthreApp| {
+            assert!(
+                app.dock_state
+                    .find_tab(&Tab::Imports)
+                    .unwrap()
+                    .surface
+                    .is_main()
+            );
+            assert!(
+                app.dock_state
+                    .find_tab(&Tab::HexView)
+                    .unwrap()
+                    .surface
+                    .is_main()
+            );
+            assert_eq!(
+                app.dock_state.find_tab(&Tab::Strings).unwrap().surface,
+                window
+            );
+            assert_eq!(
+                app.dock_state.find_tab(&Tab::Disassembly).unwrap().surface,
+                window
+            );
+            assert_eq!(app.active_tab, Tab::Strings);
+            assert!(app.workspace.closed_views.is_empty());
+        };
+        check(&app);
+        app.store_workspace();
+        let mut restored = fixture();
+        restored.restore_workspace(file);
+        draw(&mut restored, &egui::Context::default(), 800.0, vec![]);
+        check(&restored);
+    }
+
+    #[test]
+    fn arrange_tab_equalize_weights_nested_panes_independently_per_window() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let root = egui_dock::NodeIndex::root();
+        let tree = app.dock_state.main_surface_mut();
+        tree.split_right(root, 0.55, vec![Tab::Strings, Tab::Imports]);
+        tree.split_right(root.right(), 0.65, vec![Tab::HexView]);
+        let surface = app.dock_state.add_window(vec![Tab::EditHistory]);
+        app.dock_state[surface].split_below(root, 0.7, vec![Tab::Exports]);
+        app.dock_state
+            .get_window_state_mut(surface)
+            .unwrap()
+            .set_position(egui::pos2(360.0, 170.0))
+            .set_size(egui::vec2(390.0, 340.0));
+        app.focus_or_open_tab(Tab::Disassembly);
+        let floating_ratio = |app: &SleuthreApp| match &app.dock_state[surface][root] {
+            egui_dock::Node::Vertical(split) => split.fraction,
+            _ => panic!("missing floating split"),
+        };
+        click_at_width(&mut app, &ctx, 1320.0, "Windows");
+        let initial = floating_ratio(&app);
+        click_at_width(&mut app, &ctx, 1320.0, "Equalize Pane Sizes");
+        draw(&mut app, &ctx, 1320.0, vec![]);
+        let widths: Vec<_> = app
+            .dock_state
+            .iter_leaves()
+            .filter(|(p, _)| p.surface.is_main())
+            .map(|(_, leaf)| leaf.rect().width())
+            .collect();
+        assert_eq!(widths.len(), 3);
+        assert!(
+            widths.iter().all(|w| (w - widths[0]).abs() < 5.0),
+            "{widths:?}"
+        );
+        assert_eq!(floating_ratio(&app), initial);
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        app.focus_or_open_tab(Tab::EditHistory);
+        pane_command(&mut app, &ctx, "equalize");
+        assert_eq!(floating_ratio(&app), 0.5);
+        assert_eq!(app.active_tab, Tab::EditHistory);
+    }
+
+    #[test]
+    fn arrange_tab_equalize_preview_can_be_canceled() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let root = egui_dock::NodeIndex::root();
+        app.dock_state
+            .main_surface_mut()
+            .split_below(root, 0.67, vec![Tab::Strings]);
+        app.focus_or_open_tab(Tab::Strings);
+        let ratio = |app: &SleuthreApp| match &app.dock_state.main_surface()[root] {
+            egui_dock::Node::Vertical(split) => split.fraction,
+            _ => panic!("missing vertical split"),
+        };
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let before = ratio(&app);
+        assert_ne!(before, 0.5);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("equalize".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        let rect = app.dock_state.main_surface()[root].rect().unwrap();
+        let (top, bottom) = rect.split_top_bottom_at_fraction(0.5);
+        for expected in [top, bottom] {
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.stroke.color == app.syntax.link && r.rect == expected.shrink(2.0))));
+        }
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        assert_eq!(ratio(&app), before);
+        assert_eq!(app.active_tab, Tab::Strings);
+    }
+
+    #[test]
+    fn arrange_tab_equalize_compact_preview_matches_final_panes() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let root = egui_dock::NodeIndex::root();
+        let tree = app.dock_state.main_surface_mut();
+        tree.split_right(root, 0.55, vec![Tab::Strings]);
+        tree.split_right(root.right(), 0.65, vec![Tab::HexView]);
+        app.focus_or_open_tab(Tab::Disassembly);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("equalize".into())],
+        );
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        for (_, leaf) in app.dock_state.iter_leaves() {
+            let expected = leaf.rect().shrink(2.0);
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.stroke.color == app.syntax.link
+                    && r.rect.min.distance(expected.min) < 4.0
+                    && r.rect.max.distance(expected.max) < 4.0)),
+                "{expected:?}"
+            );
+        }
     }
 
     #[test]
