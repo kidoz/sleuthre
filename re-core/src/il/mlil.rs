@@ -867,6 +867,122 @@ pub fn propagate_values(func: &mut MlilFunction) {
     }
 }
 
+/// A read-only experiment on a single register definition. Report only uses
+/// reached in this block. Imported code, memory and calls are never executed.
+#[derive(Debug)]
+pub struct ValuePreview {
+    pub register: String,
+    pub uses: Vec<(u64, String)>,
+    pub stop: &'static str,
+}
+
+pub(crate) fn preview_value(
+    mut func: MlilFunction,
+    address: u64,
+    value: u64,
+) -> crate::Result<ValuePreview> {
+    use crate::il::hlil::mlil_to_hlil_expr;
+    let invalid =
+        || crate::Error::Analysis("Select an instruction defining one general register".into());
+    let index = func
+        .instructions
+        .iter()
+        .position(|i| i.address == address)
+        .ok_or_else(invalid)?;
+    let mut defs = func.instructions[index]
+        .stmts
+        .iter()
+        .filter_map(|s| match s {
+            MlilStmt::Assign { dest, .. }
+                if !dest.name.starts_with("__")
+                    && !dest.name.starts_with("flag_")
+                    && !is_stack_or_frame_pointer(&dest.name) =>
+            {
+                Some(dest.clone())
+            }
+            _ => None,
+        });
+    let def = defs.next().ok_or_else(invalid)?;
+    if defs.next().is_some() {
+        return Err(invalid());
+    }
+    let mut result = ValuePreview {
+        register: def.name.clone(),
+        uses: Vec::new(),
+        stop: "End of preview range",
+    };
+    let mut known = HashMap::from([(def, MlilExpr::Const(value))]);
+    let targets: std::collections::HashSet<_> = func
+        .instructions
+        .iter()
+        .flat_map(|i| &i.stmts)
+        .filter_map(|s| match s {
+            MlilStmt::Jump {
+                target: MlilExpr::Const(a),
+            }
+            | MlilStmt::BranchIf {
+                target: MlilExpr::Const(a),
+                ..
+            } => Some(*a),
+            _ => None,
+        })
+        .collect();
+    for inst in &mut func.instructions[index + 1..] {
+        if targets.contains(&inst.address) {
+            result.stop = "Branch target · incoming value uncertain";
+            break;
+        }
+        for stmt in &mut inst.stmts {
+            let mut used = false;
+            for_each_use_expr_mut(stmt, |expr| {
+                substitute_values(expr, &known, &mut used);
+                if used {
+                    *expr = fold_constants(expr);
+                }
+            });
+            if used {
+                let show = |expr: &MlilExpr| mlil_to_hlil_expr(expr).to_string();
+                let text = match stmt {
+                    MlilStmt::Assign { dest, src } => {
+                        if matches!(src, MlilExpr::Const(_)) {
+                            known.insert(dest.clone(), src.clone());
+                        }
+                        format!("{} = {}", dest.name, show(src))
+                    }
+                    MlilStmt::Store { addr, value, .. } => {
+                        format!("*[{}] = {}", show(addr), show(value))
+                    }
+                    MlilStmt::BranchIf { cond, .. } => format!("if ({})", show(cond)),
+                    MlilStmt::Jump { target } => format!("jump {}", show(target)),
+                    MlilStmt::Call { target, args } => format!(
+                        "call {}({})",
+                        show(target),
+                        args.iter().map(show).collect::<Vec<_>>().join(", ")
+                    ),
+                    _ => continue,
+                };
+                result.uses.push((inst.address, text));
+            }
+            if result.uses.len() == 16 {
+                result.stop = "Preview limited to 16 uses";
+                return Ok(result);
+            }
+            if matches!(
+                stmt,
+                MlilStmt::Call { .. }
+                    | MlilStmt::Jump { .. }
+                    | MlilStmt::BranchIf { .. }
+                    | MlilStmt::Return
+                    | MlilStmt::Unimplemented { .. }
+            ) {
+                result.stop = "Control transfer or unknown effects";
+                return Ok(result);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Merge an initializer and a loop-carried update after propagation. Restrict
 /// this to one straight-line loop with a single exit directly to a return.
 /// Multiple predecessors, calls and opaque effects need a real phi analysis.

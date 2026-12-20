@@ -148,6 +148,14 @@ pub struct SourceAnnotation {
 pub enum AnnotationKind {
     /// Instruction that produced this statement, distinct from a link destination.
     Instruction(u64),
+    /// A recovered register argument and the instruction that defined it.
+    Argument {
+        call: u64,
+        definition: u64,
+        target: Option<u64>,
+        register: String,
+        index: usize,
+    },
     /// Jump to a function address.
     Function(u64),
     /// Jump to a global variable address.
@@ -215,10 +223,14 @@ fn is_primitive_type_name(name: &str) -> bool {
     )
 }
 
+pub(super) type CallOrigins = std::collections::HashMap<(u64, usize), AnnotationKind>;
+
 /// Internal helper for building annotated source code.
 struct SourceWriter {
     code: DecompiledCode,
     current_indent: usize,
+    call_origins: CallOrigins,
+    call_site: Option<u64>,
 }
 
 impl SourceWriter {
@@ -226,6 +238,8 @@ impl SourceWriter {
         Self {
             code: DecompiledCode::default(),
             current_indent: 0,
+            call_origins: Default::default(),
+            call_site: None,
         }
     }
 
@@ -442,7 +456,18 @@ pub fn render_pseudocode_with_info(
     info: &crate::il::structuring::DecompileInfo,
     types: &crate::types::TypeManager,
 ) -> DecompiledCode {
+    render_with_origins(name, stmts, info, types, Default::default())
+}
+
+pub(super) fn render_with_origins(
+    name: &str,
+    stmts: &[HlilStmt],
+    info: &crate::il::structuring::DecompileInfo,
+    types: &crate::types::TypeManager,
+    origins: CallOrigins,
+) -> DecompiledCode {
     let mut w = SourceWriter::new();
+    w.call_origins = origins;
     w.write("// Decompiled with Sleuthre\n\n");
 
     // Includes. Entries prefixed with `<GUARDED>` are wrapped in a
@@ -622,7 +647,10 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             statement,
         } => {
             let start = w.code.text.len();
+            let previous = w.call_site;
+            w.call_site = addresses.first().copied();
             write_stmt(w, statement);
+            w.call_site = previous;
             // Highlight just the condition line of a control structure, never its body.
             let rendered = w.code.text[start..].trim_end_matches('\n');
             let offset = if matches!(statement.as_ref(), HlilStmt::DoWhile { .. }) {
@@ -941,7 +969,17 @@ fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
                 if i > 0 {
                     w.write(", ");
                 }
+                let start = w.code.text.len();
                 write_expr(w, arg);
+                if let Some(call) = w.call_site
+                    && let Some(kind) = w.call_origins.remove(&(call, i))
+                {
+                    w.code.annotations.push(SourceAnnotation {
+                        start,
+                        end: w.code.text.len(),
+                        kind,
+                    });
+                }
             }
             w.write(")");
         }

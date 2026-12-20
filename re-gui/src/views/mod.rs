@@ -5,7 +5,7 @@ mod bytecode;
 mod callgraph;
 pub(crate) mod data_inspector;
 pub(crate) mod debugger;
-mod decompiler;
+pub(crate) mod decompiler;
 mod diff;
 mod disassembly;
 pub(crate) mod edit_history;

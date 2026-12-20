@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Replay saved analysis snapshots in Triage or with `re-cli replay`, checking the original input and comparing reports without applying changes.
+- Trace recovered register arguments to their definitions and preview hypothetical register values within one block.
 - Reopen struct candidates for review when their access evidence changes, retaining the previous evidence and materialized types.
 - Improve pseudocode for Windows x64 calls, unreachable trailing instructions and simple loops returning an accumulator.
 

@@ -549,6 +549,18 @@ it places Pseudocode beside Disassembly or below it if space is limited.
   reference. Press **Alt+Left** to return. When Pseudocode is shown alone, a single click
   still follows the link.
 
+### Checking an argument or register value
+
+Click a recovered register argument in Pseudocode to select the instruction that supplied it.
+**Arguments** links the call site and register definition when either is selected. A call may
+have other arguments the decompiler could not recover.
+
+Select an instruction that assigns one register and choose **Value preview**. Enter a hexadecimal
+value without the `0x` prefix, then click **Preview**. The temporary view lists up to 16 local
+uses, including call arguments, with instruction links. **Clear** discards the assumption.
+The preview uses the intermediate representation's register widths and stops at control transfers,
+branch targets or unknown effects. It leaves the project and canonical pseudocode unchanged.
+
 ### Reviewing changed fields
 
 In **Inference Evidence**, expand a candidate marked **Evidence changed**. Compare the previous

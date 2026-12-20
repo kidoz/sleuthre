@@ -559,18 +559,19 @@ fn retain_reachable(func: &mut MlilFunction) {
     func.instructions.retain(|_| live.next().unwrap_or(false));
 }
 
-/// Recover the register prefix defined in this block using the caller's or
-/// callee's calling convention and a non-variadic prototype's arity.
+/// Recover the register prefix defined in this block and retain each argument's
+/// instruction even when propagation replaces the register with a literal.
 pub(crate) fn recover_register_call_args(
     func: &mut MlilFunction,
     arch: crate::arch::Architecture,
     caller: CallingConvention,
     convention: impl Fn(u64) -> Option<CallingConvention>,
     types: &TypeManager,
-) {
+) -> hlil::CallOrigins {
     use crate::arch::Architecture;
+    let mut origins = HashMap::new();
     if !matches!(arch, Architecture::X86_64 | Architecture::Arm64) {
-        return;
+        return origins;
     }
     let mut targets: HashSet<u64> = HashSet::new();
     for inst in &func.instructions {
@@ -615,9 +616,19 @@ pub(crate) fn recover_register_call_args(
                         && let Some(abi) = resolve_abi(arch, cc)
                     {
                         for &reg in abi.arg_regs.iter().take(count) {
-                            let Some(&(version, _)) = defined.get(reg) else {
+                            let Some(&(version, site)) = defined.get(reg) else {
                                 break;
                             };
+                            origins.insert(
+                                (inst.address, args.len()),
+                                hlil::AnnotationKind::Argument {
+                                    call: inst.address,
+                                    definition: site,
+                                    target: address,
+                                    register: reg.into(),
+                                    index: args.len(),
+                                },
+                            );
                             args.push(MlilExpr::Var(SsaVar {
                                 name: reg.into(),
                                 version,
@@ -637,6 +648,7 @@ pub(crate) fn recover_register_call_args(
             }
         }
     }
+    origins
 }
 
 /// Recover the implicit register arguments of x86 `thiscall`/`fastcall` calls.
@@ -2861,7 +2873,8 @@ pub fn decompile(
     // version defs and uses together so each use names its reaching definition.
     crate::il::mlil::reconstruct_stack_operations(&mut mlil);
     crate::il::mlil::version_defs_and_uses(&mut mlil);
-    recover_register_call_args(&mut mlil, arch, cc, |a| conventions.get(&a).copied(), types);
+    let origins =
+        recover_register_call_args(&mut mlil, arch, cc, |a| conventions.get(&a).copied(), types);
     recover_x86_this_arguments(&mut mlil, arch, conventions);
     crate::il::mlil::propagate_values(&mut mlil);
     crate::il::mlil::eliminate_dead_stores_ssa(&mut mlil);
@@ -2970,7 +2983,7 @@ pub fn decompile(
     }
     info.locals.extend(ssa_locals);
 
-    hlil::render_pseudocode_with_info(name, &hlil_stmts, &info, types)
+    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins)
 }
 
 /// Walk HLIL statements looking for indirect calls through a vtable pointer.
@@ -3859,6 +3872,59 @@ mod tests {
     }
 
     use crate::disasm::Instruction;
+
+    #[test]
+    fn argument_origins_are_utf8_spans_and_do_not_leak_across_calls() {
+        use crate::arch::Architecture;
+        use hlil::AnnotationKind;
+        for (arch, register, operand, call) in [
+            (Architecture::X86_64, "rdi", "edi, 5", "call"),
+            (Architecture::Arm64, "x0", "w0, #5", "bl"),
+        ] {
+            let insns = [
+                make_insn(0x1000, "mov", operand),
+                make_insn(0x1004, call, "0x2000"),
+                make_insn(0x1008, call, "0x2000"),
+                make_insn(0x100c, "ret", ""),
+            ];
+            let code = decompile(
+                "entry",
+                &insns,
+                arch,
+                &HashMap::from([(0x2000, "écrire".to_string())]),
+                None,
+                &TypeManager::default(),
+                &crate::memory::MemoryMap::default(),
+                &HashMap::new(),
+            );
+            let args: Vec<_> = code
+                .annotations
+                .iter()
+                .filter_map(|ann| {
+                    if let AnnotationKind::Argument {
+                        definition,
+                        call,
+                        register,
+                        index,
+                        ..
+                    } = &ann.kind
+                    {
+                        Some((
+                            *definition,
+                            *call,
+                            register.as_str(),
+                            *index,
+                            &code.text[ann.start..ann.end],
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(args, [(0x1000, 0x1004, register, 0, "5")], "{}", code.text);
+            assert!(code.text.contains("écrire();"));
+        }
+    }
 
     #[test]
     fn recovers_args_staged_in_32bit_registers() {

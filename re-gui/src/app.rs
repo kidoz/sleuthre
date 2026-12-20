@@ -39,6 +39,7 @@ pub(crate) struct SleuthreApp {
 
     pub(crate) approval_queue_open: bool,
     pub(crate) decompiled_code: re_core::il::hlil::DecompiledCode,
+    pub(crate) value_probe: crate::views::decompiler::ValueProbe,
     pub(crate) trigger_decompile: bool,
     pub(crate) compare_requested: Option<CodeComparison>,
     pub(crate) revealed_graph: Option<u64>,
@@ -581,6 +582,7 @@ impl Default for SleuthreApp {
                 text: "// Press F5 to decompile".to_string(),
                 annotations: vec![],
             },
+            value_probe: Default::default(),
             trigger_decompile: false,
             compare_requested: None,
             revealed_graph: None,
@@ -1110,6 +1112,7 @@ impl SleuthreApp {
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
+        self.value_probe = Default::default();
         self.replay = Default::default();
         self.triage.clone_from(&project.triage_report);
         self.plugin_jobs.clear();
@@ -1353,7 +1356,8 @@ impl SleuthreApp {
             && self.function_at_cursor().is_none()
             && self.decompiled_code.annotations.iter().any(|a| {
                 matches!(a.kind,
-                re_core::il::hlil::AnnotationKind::Instruction(origin) if origin == address)
+                re_core::il::hlil::AnnotationKind::Instruction(origin)
+                | re_core::il::hlil::AnnotationKind::Argument { definition: origin, .. } if origin == address)
             })
         {
             return;
@@ -5927,6 +5931,76 @@ mod tests {
             app.project.as_mut().unwrap().navigate_back(),
             Some(0x14000100b)
         );
+    }
+
+    #[test]
+    fn clicking_a_folded_argument_selects_the_defining_instruction() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let width = 1280.0;
+        app.compare_requested = Some(CodeComparison::Pair);
+        draw(&mut app, &ctx, width, vec![]);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("// Decompiled") => {
+                    let row = &t.galley.rows[6];
+                    Some(t.pos + egui::vec2(row.rect().right() - 42.0, row.rect().center().y))
+                }
+                _ => None,
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, width, pos);
+        let frame = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.cursor(), 0x140001004);
+        for label in ["Line 7", "Arguments"] {
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains(label))),
+                "{label}"
+            );
+        }
+        click_at_width(&mut app, &ctx, width, "Arguments");
+        let args = draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            args.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains("lpOutputString")))
+        );
+        click_at_width(&mut app, &ctx, width, "Call 14000100B");
+        assert_eq!(app.cursor(), 0x14000100b);
+    }
+
+    #[test]
+    fn value_preview_displays_hypothetical_call_use_and_clears() {
+        let mut app = fixture();
+        let ctx = egui::Context::default();
+        let width = 1280.0;
+        app.select_instruction(0x140001004);
+        app.compare_requested = Some(CodeComparison::Pair);
+        draw(&mut app, &ctx, width, vec![]);
+        click_at_width(&mut app, &ctx, width, "Value preview");
+        draw(&mut app, &ctx, width, vec![]);
+        app.value_probe.input = "1234".into();
+        click_at_width(&mut app, &ctx, width, "Preview");
+        let preview = draw(&mut app, &ctx, width, vec![]);
+        assert!(
+            preview
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains("14000100B") && t.galley.text().contains("0x1234")))
+        );
+        assert!(
+            app.decompiled_code
+                .text
+                .contains("OutputDebugStringA(0x140002000LL)")
+        );
+        click_at_width(&mut app, &ctx, width, "Clear");
+        assert!(app.value_probe.input.is_empty());
     }
 
     #[test]

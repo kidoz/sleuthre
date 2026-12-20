@@ -43,6 +43,32 @@ impl Project {
         disasm.disassemble_range(&self.memory_map, address, size as usize)
     }
 
+    /// Propagate a hypothetical value locally without modifying the project or its caches.
+    pub fn preview_register_value(
+        &self,
+        disasm: &Disassembler,
+        entry: u64,
+        address: u64,
+        value: u64,
+    ) -> Result<crate::il::mlil::ValuePreview> {
+        use crate::il::{lift_function, mlil, structuring};
+        let instructions = self.function_instructions(disasm, entry)?;
+        let llil = lift_function(self.arch, "preview", entry, &instructions);
+        let mut func = mlil::lower_to_mlil(&llil);
+        mlil::reconstruct_stack_operations(&mut func);
+        mlil::version_defs_and_uses(&mut func);
+        let convention = |a| self.functions.get_function(a).map(|f| f.calling_convention);
+        let caller = convention(entry).unwrap_or_default();
+        structuring::recover_register_call_args(
+            &mut func,
+            self.arch,
+            caller,
+            convention,
+            &self.types,
+        );
+        mlil::preview_value(func, address, value)
+    }
+
     pub fn decompile_instructions(
         &self,
         address: u64,
@@ -100,6 +126,33 @@ mod tests {
     use crate::analysis::functions::{CallingConvention, Function};
     use crate::memory::{MemorySegment, Permissions};
     use crate::types::{VariableInfo, VariableLocation, parse_type_str};
+
+    #[test]
+    fn assumed_register_value_stops_at_joins_and_does_not_change_the_cache() {
+        let mut p = Project::new("preview".into(), "fixture".into());
+        // je join / mov eax, 1 / add eax, 2 / join: add eax, 4 / ret
+        let data = vec![
+            0x74, 8, 0xb8, 1, 0, 0, 0, 0x83, 0xc0, 2, 0x83, 0xc0, 4, 0xc3,
+        ];
+        p.memory_map
+            .add_segment(MemorySegment {
+                name: "text".into(),
+                start: 0x1000,
+                size: data.len() as u64,
+                data,
+                permissions: Permissions::EXECUTE,
+            })
+            .unwrap();
+        let ds = p.disassembler().unwrap();
+        let original = p.decompile_at(&ds, 0x1000).unwrap();
+        let preview = p.preview_register_value(&ds, 0x1000, 0x1002, 5).unwrap();
+        assert_eq!(preview.register, "rax");
+        assert_eq!(preview.uses, [(0x1007, "rax = 7".to_string())]);
+        assert!(preview.stop.contains("uncertain"));
+        assert!(p.preview_register_value(&ds, 0x1000, 0x1000, 1).is_err());
+        assert_eq!(original.text, p.decompilation_cache[&0x1000].text);
+        assert!(p.undo_stack.is_empty());
+    }
 
     #[test]
     fn function_extent_and_project_types_reach_the_decompiler() {

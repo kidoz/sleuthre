@@ -5,6 +5,88 @@ use re_core::il::hlil::{AnnotationKind, DecompiledCode, SourceAnnotation};
 use crate::app::{CodeComparison, SleuthreApp, Tab};
 use crate::theme::SyntaxColors;
 
+#[derive(Default)]
+pub(crate) struct ValueProbe {
+    target: Option<(u64, u64, u64)>,
+    pub(crate) input: String,
+    result: Option<re_core::Result<re_core::il::mlil::ValuePreview>>,
+}
+
+impl ValueProbe {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &re_core::project::Project,
+        disasm: &re_core::disasm::Disassembler,
+        entry: u64,
+        cursor: u64,
+    ) -> Option<u64> {
+        let target = (entry, cursor, project.edit_generation());
+        if self.target != Some(target) {
+            *self = Self {
+                target: Some(target),
+                ..Default::default()
+            };
+        }
+        let mut selected = None;
+        let button = ui.button("Value preview");
+        egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(360.0)
+            .show(|ui| {
+                ui.set_max_width(360.0);
+                ui.label(format!("Assume a register value after {cursor:08X}"));
+                ui.weak("Local estimate · stops at control flow · no project edits");
+                ui.horizontal(|ui| {
+                    ui.label("0x");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.input)
+                                .char_limit(16)
+                                .desired_width(145.0),
+                        )
+                        .changed()
+                    {
+                        self.result = None;
+                    }
+                    let value = u64::from_str_radix(self.input.trim(), 16).ok();
+                    if ui
+                        .add_enabled(value.is_some(), egui::Button::new("Preview"))
+                        .clicked()
+                        && let Some(value) = value
+                    {
+                        self.result =
+                            Some(project.preview_register_value(disasm, entry, cursor, value));
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.input.clear();
+                        self.result = None;
+                    }
+                });
+                match &self.result {
+                    Some(Ok(preview)) => {
+                        ui.monospace(format!("{} = 0x{}", preview.register, self.input.trim()));
+                        if preview.uses.is_empty() {
+                            ui.label("No local uses found.");
+                        }
+                        for (addr, text) in &preview.uses {
+                            if ui.link(format!("{addr:08X}  {text}")).clicked() {
+                                selected = Some(*addr);
+                                ui.close();
+                            }
+                        }
+                        ui.weak(preview.stop);
+                    }
+                    Some(Err(e)) => {
+                        ui.label(e.to_string());
+                    }
+                    None => {}
+                }
+            });
+        selected
+    }
+}
+
 impl SleuthreApp {
     pub(crate) fn show_decompiler(
         &mut self,
@@ -138,17 +220,23 @@ impl SleuthreApp {
             .annotations
             .iter()
             .filter_map(|ann| {
-                if matches!(ann.kind, AnnotationKind::Instruction(a) if a == cursor)
-                    && valid_span(code, ann)
-                {
-                    starts.binary_search(&ann.start).ok()
-                } else {
-                    None
+                if !valid_span(code, ann) {
+                    return None;
+                }
+                match ann.kind {
+                    AnnotationKind::Instruction(a) if a == cursor => {
+                        starts.binary_search(&ann.start).ok()
+                    }
+                    AnnotationKind::Argument { definition, .. } if definition == cursor => starts
+                        .partition_point(|&start| start <= ann.start)
+                        .checked_sub(1),
+                    _ => None,
                 }
             })
             .collect();
         let reveal = self.revealed_pseudocode != Some(cursor);
         self.revealed_pseudocode = Some(cursor);
+        let mut argument_jump = None;
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!("{cursor:08X}"))
@@ -162,10 +250,70 @@ impl SleuthreApp {
             } else {
                 ui.label(format!("Line {}", selected[0] + 1));
             }
+            if let (Some(project), Some(disasm)) = (&self.project, &self.disasm) {
+                argument_jump = self.value_probe.show(ui, project, disasm, entry, cursor);
+            }
+            let mut args = code
+                .annotations
+                .iter()
+                .filter(|ann| {
+                    matches!(ann.kind, AnnotationKind::Argument { call, definition, .. }
+                    if call == cursor || definition == cursor)
+                        && valid_span(code, ann)
+                })
+                .peekable();
+            if args.peek().is_some() {
+                ui.menu_button("Arguments", |ui| {
+                    for ann in args {
+                        if let AnnotationKind::Argument {
+                            call,
+                            definition,
+                            target,
+                            register,
+                            index,
+                        } = &ann.kind
+                        {
+                            ui.label(format!(
+                                "Argument {} · {}",
+                                index.saturating_add(1),
+                                register
+                            ));
+                            if let Some(project) = &self.project
+                                && let Some(target) = target
+                            {
+                                let sig =
+                                    project.types.function_signatures.get(target).or_else(|| {
+                                        let import = project
+                                            .imports
+                                            .iter()
+                                            .find(|imp| imp.address == *target)?;
+                                        project.type_libs.resolve_symbol(&import.name)
+                                    });
+                                if let Some(sig) = sig
+                                    && let Some(param) = sig.parameters.get(*index)
+                                {
+                                    ui.monospace(format!(
+                                        "{} · {} {}",
+                                        sig.name,
+                                        param.type_ref.display_name(),
+                                        param.name
+                                    ));
+                                }
+                            }
+                            for (label, addr) in [("Defined at", *definition), ("Call", *call)] {
+                                if ui.link(format!("{label} {addr:08X}")).clicked() {
+                                    argument_jump = Some(addr);
+                                    ui.close();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         });
 
         let mut pending_run_to = None;
-        let mut selection = None;
+        let mut selection = argument_jump;
         let mut jump = None;
         egui::ScrollArea::both()
             .id_salt(("pseudocode", entry))
@@ -334,6 +482,7 @@ fn source_hit(
         .take(row.glyphs.len())
         .nth(column)
         .map(|(i, _)| start + i);
+    let mut argument = None;
     let mut origin = None;
     let mut destination = None;
     for ann in &code.annotations {
@@ -348,6 +497,11 @@ fn source_hit(
                     origin = Some(a);
                 }
             }
+            AnnotationKind::Argument { definition, .. }
+                if byte.is_some_and(|i| (ann.start..ann.end).contains(&i)) =>
+            {
+                argument = Some(definition);
+            }
             AnnotationKind::Function(a) | AnnotationKind::Global(a)
                 if byte.is_some_and(|i| (ann.start..ann.end).contains(&i)) =>
             {
@@ -356,7 +510,7 @@ fn source_hit(
             _ => {}
         }
     }
-    Some((origin, destination))
+    Some((argument.or(origin), destination))
 }
 
 fn highlight_pseudocode(code: &str, syntax: &SyntaxColors) -> egui::text::LayoutJob {
