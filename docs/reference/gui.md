@@ -47,11 +47,19 @@ reduces the function row height. Sleuthre remembers both choices and your theme.
 
 ### Workspace layouts
 
-With a project open, use **Layout** beside **Help** to switch arrangements.
-The menu shows the active layout. You can also enter `>layout` followed by a
-name in the command bar. Switching keeps the selected address and edit history.
+With a project open, choose **Layout** beside **Help**. Hover over a
+built-in or saved layout to preview it. The blue border marks the pane
+that will have focus. Smaller labels show the other tabs in each pane.
+The summary counts panes, tabs, floating windows and pins. It also shows
+whether the layout includes Inspector or Output.
 
-![The Layout menu above Disassembly and Pseudocode in the Analysis layout](../screenshots/workspace-layouts.png)
+![Preview of Debugging beside the Layout menu while Analysis remains active](../screenshots/layout-preview.png)
+
+For a [keyboard preview](../screenshots/palette-preview.png), type `>layout` in
+the command bar and optionally add a name. Use **↑** and **↓** to browse
+arrangements. Press **Enter** to switch or **Escape** to keep your current
+layout and its undo history. This also works when there is too little space
+beside the menu. Switching keeps the selected address and project edit history.
 
 | Layout | Shortcut | Starting arrangement |
 |---|---|---|
