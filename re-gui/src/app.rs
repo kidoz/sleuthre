@@ -476,6 +476,13 @@ pub(crate) enum CommandBarResultKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseTabs {
+    Others,
+    Right,
+    Unpinned,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandAction {
     OpenBinary,
     OpenRawImage,
@@ -492,6 +499,7 @@ pub(crate) enum CommandAction {
     SwitchView,
     ReopenView,
     TogglePin,
+    CloseTabs(CloseTabs),
     ToggleOutput,
     Findings,
 }
@@ -3717,6 +3725,138 @@ mod tests {
     fn close_view(app: &mut SleuthreApp, ctx: &egui::Context, tab: Tab) {
         tab_click(app, ctx, tab, egui::PointerButton::Middle);
         assert!(app.dock_state.find_tab(&tab).is_none(), "{tab} still open");
+    }
+
+    #[test]
+    fn close_tabs_other_uses_clicked_tab_preserves_pins_and_reopens_in_order() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let cursor = app.cursor();
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        let order = |app: &SleuthreApp| {
+            app.dock_state
+                .iter_all_tabs()
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+        };
+        let original = order(&app);
+        app.workspace.layouts.toggle_pin(Tab::HexView);
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Close Other Tabs");
+        assert_eq!(order(&app), [Tab::Strings, Tab::HexView]);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert_eq!(app.workspace.closed_views.len(), 2);
+        for tab in [Tab::Disassembly, Tab::EditHistory] {
+            reopen_key(&mut app, &ctx);
+            assert_eq!(app.active_tab, tab);
+        }
+        assert_eq!(order(&app), original);
+        assert!(app.workspace.layouts.is_pinned(Tab::HexView));
+        assert_eq!(app.cursor(), cursor);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    }
+
+    #[test]
+    fn close_tabs_to_right_skips_pins_and_other_panes() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        app.dock_state.main_surface_mut().split_below(
+            egui_dock::NodeIndex::root(),
+            0.55,
+            vec![Tab::Imports, Tab::Exports],
+        );
+        app.focus_or_open_tab(Tab::Disassembly);
+        app.workspace.layouts.toggle_pin(Tab::HexView);
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Close Tabs to the Right");
+        assert_eq!(app.active_tab, Tab::Disassembly);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::EditHistory);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 5);
+        assert!(app.dock_state.find_tab(&Tab::HexView).is_some());
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Close Tabs to the Right");
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::EditHistory);
+        assert!(app.workspace.layouts.is_pinned(Tab::HexView));
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 5);
+    }
+
+    #[test]
+    fn close_tabs_windows_menu_only_closes_unpinned_tabs_in_the_active_window() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let surface = app
+            .dock_state
+            .add_window(vec![Tab::Strings, Tab::HexView, Tab::EditHistory]);
+        app.dock_state
+            .get_window_state_mut(surface)
+            .unwrap()
+            .set_position(egui::pos2(230.0, 170.0))
+            .set_size(egui::vec2(440.0, 300.0));
+        app.workspace.layouts.toggle_pin(Tab::HexView);
+        app.focus_or_open_tab(Tab::Strings);
+        click(&mut app, &ctx, "Windows");
+        click(&mut app, &ctx, "Close Tabs");
+        click(&mut app, &ctx, "Close Unpinned Tabs");
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 2);
+        assert!(app.dock_state.find_tab(&Tab::Disassembly).is_some());
+        for tab in [Tab::Strings, Tab::EditHistory] {
+            reopen_key(&mut app, &ctx);
+            assert_eq!(app.dock_state.find_tab(&tab).unwrap().surface, surface);
+        }
+    }
+
+    #[test]
+    fn close_tabs_palette_recovers_from_an_empty_workspace() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("close unpinned".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.workspace.closed_views.len(), 4);
+        assert!(app.dock_state.iter_all_tabs().next().is_none());
+        click(&mut app, &ctx, "Reopen Disassembly");
+        assert!(app.dock_state.find_tab(&Tab::Disassembly).is_some());
+        close_view(&mut app, &ctx, Tab::Disassembly);
+        click(&mut app, &ctx, "Browse Views…");
+        draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(app.command_bar_active);
+        assert_eq!(app.command_bar_input, "@");
+    }
+
+    #[test]
+    fn close_tabs_palette_omits_unavailable_actions_and_focus_mode() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let commands = |app: &mut SleuthreApp| {
+            draw(app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+            draw(app, &ctx, 800.0, vec![egui::Event::Text("close".into())]);
+            let result = app
+                .command_bar_results
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.kind,
+                        CommandBarResultKind::Action(CommandAction::CloseTabs(_))
+                    )
+                })
+                .count();
+            draw(app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+            result
+        };
+        assert_eq!(commands(&mut app), 2);
+        app.focus_or_open_tab(Tab::Disassembly);
+        assert_eq!(commands(&mut app), 3);
+        focus_key(&mut app, &ctx, 800.0);
+        assert_eq!(commands(&mut app), 0);
+        assert!(app.workspace.closed_views.is_empty());
     }
 
     #[test]
