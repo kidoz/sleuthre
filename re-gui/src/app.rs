@@ -491,6 +491,7 @@ pub(crate) enum CommandAction {
     ToggleFocus,
     SwitchView,
     ReopenView,
+    TogglePin,
     ToggleOutput,
     Findings,
 }
@@ -547,7 +548,7 @@ impl Default for SleuthreApp {
             revealed_function: None,
             string_browser: Default::default(),
             active_tab: Tab::Disassembly,
-            dock_state: egui_dock::DockState::new(vec![Tab::Disassembly]),
+            dock_state: crate::workspace::layouts::new_dock(Tab::Disassembly),
             current_address: 0,
             rename_address: None,
             rename_input: String::new(),
@@ -3682,7 +3683,7 @@ mod tests {
         tab: Tab,
         button: egui::PointerButton,
     ) {
-        let title = tab.to_string();
+        let title = app.workspace.layouts.tab_title(tab);
         draw(app, ctx, 800.0, vec![]);
         let frame = draw(app, ctx, 800.0, vec![]);
         let pos = frame
@@ -3716,6 +3717,91 @@ mod tests {
     fn close_view(app: &mut SleuthreApp, ctx: &egui::Context, tab: Tab) {
         tab_click(app, ctx, tab, egui::PointerButton::Middle);
         assert!(app.dock_state.find_tab(&tab).is_none(), "{tab} still open");
+    }
+
+    #[test]
+    fn pinned_tab_context_menu_protects_a_background_tab_without_changing_focus() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let cursor = app.cursor();
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Pin Tab");
+        assert!(app.workspace.layouts.is_pinned(Tab::Strings));
+        assert_eq!(app.active_tab, Tab::EditHistory);
+        let frame = draw(&mut app, &ctx, 800.0, vec![]);
+        assert!(graph_text(&frame, "📌 Strings").is_some());
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Middle);
+        assert!(app.dock_state.find_tab(&Tab::Strings).is_some());
+        assert!(app.workspace.closed_views.is_empty());
+        tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
+        click(&mut app, &ctx, "Unpin Tab");
+        close_view(&mut app, &ctx, Tab::Strings);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.cursor(), cursor);
+    }
+
+    #[test]
+    fn pinned_tabs_block_group_close_in_docked_and_floating_panes() {
+        for floating in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = fixture();
+            if floating {
+                let surface = app.dock_state.add_window(vec![Tab::Strings, Tab::HexView]);
+                app.dock_state
+                    .get_window_state_mut(surface)
+                    .unwrap()
+                    .set_position(egui::pos2(230.0, 130.0))
+                    .set_size(egui::vec2(440.0, 300.0));
+            } else {
+                app.focus_or_open_tab(Tab::Strings);
+            }
+            app.focus_or_open_tab(Tab::HexView);
+            click(&mut app, &ctx, "Windows");
+            click(&mut app, &ctx, "Pin Active Tab");
+            assert!(app.workspace.layouts.is_pinned(Tab::HexView));
+            app.focus_or_open_tab(Tab::Strings);
+            draw(&mut app, &ctx, 800.0, vec![]);
+            let path = app.dock_state.find_tab(&Tab::HexView).unwrap();
+            let rect = app.dock_state.leaf(path.node_path()).unwrap().rect();
+            let close = rect.right_top() + egui::vec2(-12.0, 13.0);
+            click_at(&mut app, &ctx, 800.0, close);
+            assert!(app.dock_state.find_tab(&Tab::HexView).is_some());
+            assert!(app.dock_state.find_tab(&Tab::Strings).is_some());
+            assert!(app.workspace.closed_views.is_empty());
+            app.workspace.layouts.toggle_pin(Tab::HexView);
+            draw(&mut app, &ctx, 800.0, vec![]);
+            click_at(&mut app, &ctx, 800.0, close);
+            assert!(
+                app.dock_state.find_tab(&Tab::HexView).is_none(),
+                "floating = {floating}"
+            );
+            assert!(app.dock_state.find_tab(&Tab::Strings).is_none());
+        }
+    }
+
+    #[test]
+    fn pinned_tab_palette_and_layout_restoration_keep_pins_local_to_each_layout() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let file = dir.path().join("workspace.json");
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        app.restore_workspace(file.clone());
+        let run = |app: &mut SleuthreApp, query: &str| {
+            draw(app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+            draw(app, &ctx, 800.0, vec![egui::Event::Text(query.into())]);
+            draw(app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        };
+        run(&mut app, "pin active tab");
+        assert!(app.workspace.layouts.is_pinned(Tab::Disassembly));
+        app.switch_layout("Analysis", &ctx);
+        assert!(!app.workspace.layouts.is_pinned(Tab::Disassembly));
+        app.switch_layout("Default", &ctx);
+        let mut restored = fixture();
+        restored.restore_workspace(file);
+        draw(&mut restored, &ctx, 800.0, vec![]);
+        assert!(restored.workspace.layouts.is_pinned(Tab::Disassembly));
+        run(&mut restored, "unpin active tab");
+        assert!(!restored.workspace.layouts.is_pinned(Tab::Disassembly));
     }
 
     fn reopen_key(app: &mut SleuthreApp, ctx: &egui::Context) {

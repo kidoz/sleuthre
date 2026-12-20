@@ -77,6 +77,38 @@ impl Pane {
         }
     }
 
+    fn placement(&self, tab: Tab) -> Option<ViewPlacement> {
+        match self {
+            Self::Tabs { tabs, .. } => tabs.contains(&tab).then(|| ViewPlacement {
+                group: tabs.clone(),
+                ..Default::default()
+            }),
+            Self::Split {
+                horizontal,
+                fraction,
+                children,
+            } => {
+                for (i, child) in children.iter().enumerate() {
+                    if let Some(mut place) = child.placement(tab) {
+                        if matches!(child, Self::Tabs { .. })
+                            && let Self::Tabs { tabs, .. } = &children[1 - i]
+                        {
+                            let side = match (*horizontal, i == 0) {
+                                (true, true) => Split::Left,
+                                (true, false) => Split::Right,
+                                (false, true) => Split::Above,
+                                (false, false) => Split::Below,
+                            };
+                            place.split = Some((tabs.clone(), side, *fraction));
+                        }
+                        return Some(place);
+                    }
+                }
+                None
+            }
+        }
+    }
+
     fn first(&self) -> Tab {
         match self {
             Self::Tabs { tabs, active } => tabs[*active],
@@ -121,6 +153,8 @@ struct Arrangement {
     main: Option<Pane>,
     windows: Vec<Window>,
     focused: Tab,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned: Vec<Tab>,
     inspector: bool,
     output: bool,
     sizes: [f32; 3],
@@ -147,6 +181,7 @@ impl Arrangement {
         };
         Self {
             focused: pane.first(),
+            pinned: Vec::new(),
             main: Some(pane),
             windows: Vec::new(),
             inspector: false,
@@ -171,10 +206,11 @@ impl Arrangement {
                     && window.pane.valid(&mut seen, 0)
             })
             && seen.contains(&self.focused)
+            && self.pinned.iter().all(|tab| seen.remove(tab))
     }
 
     fn rebuild(&self, screen: egui::Rect) -> DockState<Tab> {
-        let mut dock = DockState::new(vec![self.focused]);
+        let mut dock = new_dock(self.focused);
         if let Some(main) = &self.main {
             main.install(dock.main_surface_mut(), NodeIndex::root());
         } else {
@@ -191,6 +227,16 @@ impl Arrangement {
         }
         dock
     }
+}
+
+pub(crate) fn new_dock(tab: Tab) -> DockState<Tab> {
+    let mut dock = DockState::new(vec![tab]);
+    let leaf = &mut dock.translations.leaf;
+    leaf.close_button_disabled_tooltip =
+        "This pane has pinned tabs. Right-click each pinned tab to unpin it.".into();
+    leaf.close_all_button_disabled_tooltip =
+        "This window has pinned tabs. Right-click each pinned tab to unpin it.".into();
+    dock
 }
 
 fn position_window(
@@ -260,6 +306,8 @@ pub(crate) struct Layouts {
     pub active: String,
     saved: BTreeMap<String, Arrangement>,
     #[serde(skip)]
+    pinned: Vec<Tab>,
+    #[serde(skip)]
     pub dialog: Option<Dialog>,
     #[serde(skip)]
     pub sizes: [f32; 3],
@@ -274,6 +322,7 @@ impl Default for Layouts {
         Self {
             active: DEFAULT.into(),
             saved: BTreeMap::new(),
+            pinned: Vec::new(),
             dialog: None,
             sizes: [350.0, 245.0, 150.0],
             revision: 0,
@@ -313,6 +362,26 @@ impl Layouts {
         layouts
     }
 
+    pub(crate) fn is_pinned(&self, tab: Tab) -> bool {
+        self.pinned.contains(&tab)
+    }
+
+    pub(crate) fn toggle_pin(&mut self, tab: Tab) {
+        if let Some(index) = self.pinned.iter().position(|&t| t == tab) {
+            self.pinned.remove(index);
+        } else {
+            self.pinned.push(tab);
+        }
+    }
+
+    pub(crate) fn tab_title(&self, tab: Tab) -> String {
+        if self.is_pinned(tab) {
+            format!("📌 {tab}")
+        } else {
+            tab.to_string()
+        }
+    }
+
     fn can_add(&self) -> bool {
         self.saved
             .keys()
@@ -328,6 +397,20 @@ impl Layouts {
                 .map(String::as_str)
                 .filter(|n| !PRESETS.contains(n)),
         )
+    }
+
+    // During DockArea::show the live tree is borrowed by egui_dock. The
+    // last tracked layout still has the tab's neighbors and window bounds.
+    pub(crate) fn placement(&self, tab: Tab) -> Option<ViewPlacement> {
+        let layout = self.saved.get(&self.active)?;
+        if let Some(place) = layout.main.as_ref().and_then(|pane| pane.placement(tab)) {
+            return Some(place);
+        }
+        layout.windows.iter().find_map(|window| {
+            let mut place = window.pane.placement(tab)?;
+            place.window = Some(window.bounds);
+            Some(place)
+        })
     }
 
     fn name_error(&self, name: &str) -> Option<&'static str> {
@@ -384,6 +467,7 @@ impl SleuthreApp {
             main,
             windows,
             focused,
+            pinned: self.workspace.layouts.pinned.clone(),
             inspector: self.workspace.inspector,
             output: self.output_panel_visible,
             sizes: self.workspace.layouts.sizes,
@@ -415,6 +499,7 @@ impl SleuthreApp {
             .or_insert_with(|| Arrangement::preset(name, screen.width() >= 1110.0));
         self.dock_state = layout.rebuild(screen);
         self.active_tab = layout.focused;
+        layouts.pinned.clone_from(&layout.pinned);
         self.workspace.switcher = Default::default();
         self.workspace.closed_views.clear();
         self.workspace.inspector = layout.inspector;
@@ -627,6 +712,21 @@ impl SleuthreApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_tabs_require_unique_open_views_and_support_older_layouts() {
+        let layout = Arrangement::preset("Analysis", true);
+        let old = serde_json::to_value(&layout).unwrap();
+        assert!(old.get("pinned").is_none());
+        let mut loaded: Arrangement = serde_json::from_value(old).unwrap();
+        assert_eq!(loaded, layout);
+        loaded.pinned.push(Tab::Graph);
+        assert!(loaded.valid());
+        loaded.pinned.push(Tab::Graph);
+        assert!(!loaded.valid());
+        loaded.pinned = vec![Tab::HexView];
+        assert!(!loaded.valid());
+    }
 
     #[test]
     fn workspace_layout_rejects_bad_entries_independently() {

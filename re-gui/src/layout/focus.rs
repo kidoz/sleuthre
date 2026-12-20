@@ -68,10 +68,14 @@ impl SleuthreApp {
                     ui.add_enabled_ui(enabled, |ui| {
                         egui::ComboBox::from_id_salt("focus_view")
                             .width(if width < 480.0 { 110.0 } else { 154.0 })
-                            .selected_text(self.active_tab.to_string())
+                            .selected_text(self.workspace.layouts.tab_title(self.active_tab))
                             .show_ui(ui, |ui| {
                                 for (_, &tab) in self.dock_state.iter_all_tabs() {
-                                    ui.selectable_value(&mut self.active_tab, tab, tab.to_string());
+                                    ui.selectable_value(
+                                        &mut self.active_tab,
+                                        tab,
+                                        self.workspace.layouts.tab_title(tab),
+                                    );
                                 }
                                 ui.separator();
                                 if ui.button("More views…").clicked() {

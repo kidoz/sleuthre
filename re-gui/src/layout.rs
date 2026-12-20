@@ -74,21 +74,50 @@ impl TabViewer for SleuthreTabViewer<'_> {
         egui::Id::unique(*tab)
     }
 
+    fn is_closeable(&self, tab: &Tab) -> bool {
+        !self.app.workspace.layouts.is_pinned(*tab)
+    }
+
     fn on_close(&mut self, tab: &mut Tab) -> OnCloseResponse {
+        if !self.is_closeable(tab) {
+            return OnCloseResponse::Ignore;
+        }
         self.close_requests.push(*tab);
         OnCloseResponse::Close
     }
 
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if self.app.workspace.layouts.is_pinned(*tab) {
+            response
+                .clone()
+                .on_hover_text("Pinned. Right-click to unpin this tab.");
+        }
         if response.double_clicked() {
             self.focus_request = Some(*tab);
         }
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _: egui_dock::NodePath) {
+        let enabled = self.app.project.is_some() && !self.app.any_modal_active();
+        let pinned = self.app.workspace.layouts.is_pinned(*tab);
         if ui
             .add_enabled(
-                self.app.project.is_some() && !self.app.any_modal_active(),
+                enabled,
+                egui::Button::new(if pinned { "Unpin Tab" } else { "Pin Tab" }),
+            )
+            .on_hover_text(if pinned {
+                "Allow this tab to close"
+            } else {
+                "Protect this tab from closing"
+            })
+            .clicked()
+        {
+            self.app.workspace.layouts.toggle_pin(*tab);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                enabled,
                 egui::Button::new("Focus this view")
                     .shortcut_text(ui.ctx().format_shortcut(&focus::SHORTCUT)),
             )
@@ -118,7 +147,7 @@ impl TabViewer for SleuthreTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        tab.to_string().into()
+        self.app.workspace.layouts.tab_title(*tab).into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
@@ -1115,6 +1144,21 @@ impl SleuthreApp {
         }
     }
 
+    fn can_pin_active_tab(&self) -> bool {
+        self.project.is_some()
+            && !self.any_modal_active()
+            && self.workspace.focus_origin.is_none()
+            && self.dock_state.find_tab(&self.active_tab).is_some()
+    }
+
+    fn pin_action_label(&self) -> &'static str {
+        if self.workspace.layouts.is_pinned(self.active_tab) {
+            "Unpin Active Tab"
+        } else {
+            "Pin Active Tab"
+        }
+    }
+
     fn execute_command_action(&mut self, action: CommandAction, ctx: &egui::Context) {
         match action {
             CommandAction::OpenBinary => {
@@ -1145,6 +1189,11 @@ impl SleuthreApp {
             CommandAction::ToggleFocus => self.toggle_focus(ctx),
             CommandAction::SwitchView => self.open_view_switcher(false),
             CommandAction::ReopenView => self.reopen_last_view(ctx),
+            CommandAction::TogglePin => {
+                if self.can_pin_active_tab() {
+                    self.workspace.layouts.toggle_pin(self.active_tab);
+                }
+            }
             CommandAction::ToggleOutput => {
                 self.output_panel_visible =
                     self.workspace.focus_origin.is_some() || !self.output_panel_visible;
@@ -1187,6 +1236,7 @@ impl SleuthreApp {
             (GRAPH_COMPARE_LABEL, CommandAction::CompareWithGraph, true),
             ("Switch View", CommandAction::SwitchView, true),
             (reopen::LABEL, CommandAction::ReopenView, true),
+            (self.pin_action_label(), CommandAction::TogglePin, true),
             ("Toggle Focus Mode", CommandAction::ToggleFocus, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
             ("Show Analysis Findings", CommandAction::Findings, true),
@@ -1195,6 +1245,7 @@ impl SleuthreApp {
                 || (action == CommandAction::ToggleFocus && !self.can_focus_view())
                 || (action == CommandAction::SwitchView && !self.can_switch_views())
                 || (action == CommandAction::ReopenView && !self.can_reopen_view())
+                || (action == CommandAction::TogglePin && !self.can_pin_active_tab())
                 || (matches!(
                     action,
                     CommandAction::CompareCode | CommandAction::CompareWithGraph
@@ -1675,6 +1726,19 @@ impl SleuthreApp {
                     ui.close();
                 }
                 self.reopen_menu(ui);
+                if ui
+                    .add_enabled(
+                        self.can_pin_active_tab(),
+                        egui::Button::new(self.pin_action_label()),
+                    )
+                    .on_disabled_hover_text("Open a tab to pin it.")
+                    .on_hover_text(self.active_tab.to_string())
+                    .clicked()
+                {
+                    self.execute_command_action(CommandAction::TogglePin, ctx);
+                    ui.close();
+                }
+                ui.separator();
                 for (group, tabs) in [
                     (
                         "Code",

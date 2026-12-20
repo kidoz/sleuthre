@@ -221,7 +221,11 @@ impl SleuthreApp {
                                 [ui.available_width(), 29.0],
                                 egui::Button::selectable(
                                     selected,
-                                    (tab.to_string(), egui::Atom::grow(), hint),
+                                    (
+                                        self.workspace.layouts.tab_title(tab),
+                                        egui::Atom::grow(),
+                                        hint,
+                                    ),
                                 )
                                 .truncate(),
                             );
