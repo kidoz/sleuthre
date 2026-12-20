@@ -1,8 +1,9 @@
 mod focus;
+pub(crate) mod reopen;
 pub(crate) mod switcher;
 
 use eframe::egui;
-use egui_dock::TabViewer;
+use egui_dock::{TabViewer, tab_viewer::OnCloseResponse};
 
 use crate::app::{
     CodeComparison, CommandAction, CommandBarResult, CommandBarResultKind, NavBandLayer,
@@ -63,6 +64,7 @@ struct SleuthreTabViewer<'a> {
     pseudo_visible: bool,
     app: &'a mut SleuthreApp,
     focus_request: Option<Tab>,
+    close_requests: Vec<Tab>,
 }
 
 impl TabViewer for SleuthreTabViewer<'_> {
@@ -70,6 +72,11 @@ impl TabViewer for SleuthreTabViewer<'_> {
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
         egui::Id::unique(*tab)
+    }
+
+    fn on_close(&mut self, tab: &mut Tab) -> OnCloseResponse {
+        self.close_requests.push(*tab);
+        OnCloseResponse::Close
     }
 
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
@@ -276,6 +283,9 @@ impl eframe::App for SleuthreApp {
                 || self.command_bar_active
                 || egui::Popup::is_any_open(&ctx);
             if !editing_text && self.project.is_some() {
+                if self.can_reopen_view() && reopen::shortcut_pressed(&ctx) {
+                    self.reopen_last_view(&ctx);
+                }
                 if ctx.input_mut(|i| {
                     i.modifiers.is_none()
                         && i.events.iter().any(|e| {
@@ -1134,6 +1144,7 @@ impl SleuthreApp {
             }
             CommandAction::ToggleFocus => self.toggle_focus(ctx),
             CommandAction::SwitchView => self.open_view_switcher(false),
+            CommandAction::ReopenView => self.reopen_last_view(ctx),
             CommandAction::ToggleOutput => {
                 self.output_panel_visible =
                     self.workspace.focus_origin.is_some() || !self.output_panel_visible;
@@ -1175,6 +1186,7 @@ impl SleuthreApp {
             (COMPARE_LABEL, CommandAction::CompareCode, true),
             (GRAPH_COMPARE_LABEL, CommandAction::CompareWithGraph, true),
             ("Switch View", CommandAction::SwitchView, true),
+            (reopen::LABEL, CommandAction::ReopenView, true),
             ("Toggle Focus Mode", CommandAction::ToggleFocus, true),
             ("Toggle Output Panel", CommandAction::ToggleOutput, false),
             ("Show Analysis Findings", CommandAction::Findings, true),
@@ -1182,6 +1194,7 @@ impl SleuthreApp {
             if (requires_project && self.project.is_none())
                 || (action == CommandAction::ToggleFocus && !self.can_focus_view())
                 || (action == CommandAction::SwitchView && !self.can_switch_views())
+                || (action == CommandAction::ReopenView && !self.can_reopen_view())
                 || (matches!(
                     action,
                     CommandAction::CompareCode | CommandAction::CompareWithGraph
@@ -1661,6 +1674,7 @@ impl SleuthreApp {
                     self.open_view_switcher(false);
                     ui.close();
                 }
+                self.reopen_menu(ui);
                 for (group, tabs) in [
                     (
                         "Code",
@@ -1756,6 +1770,9 @@ impl SleuthreApp {
                                 (HISTORY_SHORTCUT, "Navigation history"),
                                 (SEARCH_SHORTCUT, "Search"),
                                 (COMPARE_SHORTCUT, COMPARE_LABEL),
+                                (switcher::SHORTCUT, "Switch to recent view"),
+                                (switcher::REVERSE, "Cycle views backward"),
+                                (reopen::SHORTCUT, reopen::LABEL),
                                 (focus::SHORTCUT, "Toggle Focus Mode"),
                                 (EDIT_HISTORY_SHORTCUT, "Edit history"),
                                 (SHORTCUTS[0], "Analysis layout"),
@@ -2999,6 +3016,7 @@ impl SleuthreApp {
         let mut viewer = SleuthreTabViewer {
             app: self,
             focus_request: None,
+            close_requests: Vec::new(),
             listing_visible: visible(Tab::Disassembly),
             graph_visible: visible(Tab::Graph),
             pseudo_visible: visible(Tab::Decompiler),
@@ -3012,6 +3030,13 @@ impl SleuthreApp {
             .show_inside(ui, &mut viewer);
 
         let request = viewer.focus_request;
+        // The dock can ask to close every tab before a pinned sibling vetoes
+        // removal of the pane or window. Record only actual closures.
+        for tab in viewer.close_requests {
+            if dock_state.find_tab(&tab).is_none() {
+                self.remember_closed_view(tab);
+            }
+        }
         self.workspace.switcher.raise = None;
         if !focused {
             // Several leaves may be visible. Shortcuts belong to the focused one.

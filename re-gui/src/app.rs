@@ -490,6 +490,7 @@ pub(crate) enum CommandAction {
     CompareWithGraph,
     ToggleFocus,
     SwitchView,
+    ReopenView,
     ToggleOutput,
     Findings,
 }
@@ -1082,6 +1083,7 @@ impl SleuthreApp {
     fn set_project(&mut self, mut project: Project) {
         self.leave_focus();
         self.workspace.switcher = Default::default();
+        self.workspace.closed_views.clear();
         if project.memory_map.contains_address(self.current_address) {
             project.navigate_to(self.current_address);
         }
@@ -1460,6 +1462,7 @@ impl SleuthreApp {
             self.active_tab = tab;
             return;
         }
+        self.workspace.closed_views.retain(|view| view.tab != tab);
         if let Some(path) = self.dock_state.find_tab(&tab) {
             self.dock_state
                 .set_focused_node_and_surface(path.node_path());
@@ -3671,6 +3674,209 @@ mod tests {
             draw(&mut app, ctx, 800.0, vec![]);
         }
         app
+    }
+
+    fn tab_click(
+        app: &mut SleuthreApp,
+        ctx: &egui::Context,
+        tab: Tab,
+        button: egui::PointerButton,
+    ) {
+        let title = tab.to_string();
+        draw(app, ctx, 800.0, vec![]);
+        let frame = draw(app, ctx, 800.0, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == title => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {tab} tab"));
+        for pressed in [true, false] {
+            draw(
+                app,
+                ctx,
+                800.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn close_view(app: &mut SleuthreApp, ctx: &egui::Context, tab: Tab) {
+        tab_click(app, ctx, tab, egui::PointerButton::Middle);
+        assert!(app.dock_state.find_tab(&tab).is_none(), "{tab} still open");
+    }
+
+    fn reopen_key(app: &mut SleuthreApp, ctx: &egui::Context) {
+        let key = switch_key(egui::Key::T, true);
+        let mut release = key.clone();
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        draw(app, ctx, 800.0, vec![key, release]);
+    }
+
+    #[test]
+    fn reopen_view_recovers_the_last_tab_selected_instruction_and_back_destination() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let base = app.current_address;
+        app.select_instruction(base + 4);
+        close_view(&mut app, &ctx, Tab::Disassembly);
+        app.jump_to(base + 11);
+        reopen_key(&mut app, &ctx);
+        assert!(app.dock_state.find_tab(&Tab::Disassembly).is_some());
+        assert_eq!(app.current_address, base);
+        assert_eq!(app.cursor(), base + 4);
+        assert_eq!(
+            app.project.as_mut().unwrap().navigate_back(),
+            Some(base + 11)
+        );
+        assert!(app.workspace.closed_views.is_empty());
+    }
+
+    #[test]
+    fn reopen_view_preserves_tab_order_hex_selection_and_list_navigation() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        let tabs = |app: &SleuthreApp| {
+            app.dock_state
+                .iter_all_tabs()
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+        };
+        let before = tabs(&app);
+        let addr = app.cursor();
+        app.focus_or_open_tab(Tab::HexView);
+        app.hex_view.anchor = Some(addr + 3);
+        close_view(&mut app, &ctx, Tab::HexView);
+        close_view(&mut app, &ctx, Tab::Strings);
+        app.jump_to(addr + 11);
+        let history = app.project.as_ref().unwrap().nav_history.clone();
+        reopen_key(&mut app, &ctx);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert_eq!(app.cursor(), addr + 11);
+        assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+        reopen_key(&mut app, &ctx);
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(app.cursor(), addr);
+        assert_eq!(app.hex_view.anchor, Some(addr + 3));
+        assert_eq!(tabs(&app), before);
+    }
+
+    #[test]
+    fn reopen_view_menu_restores_floating_window_and_palette_skips_open_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        app.focus_or_open_tab(Tab::Strings);
+        close_view(&mut app, &ctx, Tab::Strings);
+        app.dock_state.add_window(vec![Tab::Structures]);
+        close_view(&mut app, &ctx, Tab::Structures);
+        click(&mut app, &ctx, "Windows");
+        click(&mut app, &ctx, "Reopen Closed View");
+        assert_eq!(app.active_tab, Tab::Structures);
+        assert!(
+            !app.dock_state
+                .find_tab(&Tab::Structures)
+                .unwrap()
+                .surface
+                .is_main()
+        );
+        app.focus_or_open_tab(Tab::Disassembly);
+        app.focus_or_open_tab(Tab::HexView);
+        close_view(&mut app, &ctx, Tab::HexView);
+        app.focus_or_open_tab(Tab::HexView);
+        draw(&mut app, &ctx, 800.0, vec![layout_key(egui::Key::P)]);
+        draw(
+            &mut app,
+            &ctx,
+            800.0,
+            vec![egui::Event::Text("reopen".into())],
+        );
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert!(app.workspace.closed_views.is_empty());
+        assert_eq!(app.dock_state.iter_all_tabs().count(), 4);
+    }
+
+    #[test]
+    fn reopen_view_rebuilds_an_intact_split_from_focus_mode() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        app.dock_state.main_surface_mut().split_left(
+            egui_dock::NodeIndex::root(),
+            0.35,
+            vec![Tab::HexView],
+        );
+        app.focus_or_open_tab(Tab::Disassembly);
+        let ratio = |app: &SleuthreApp| match app.dock_state.main_surface().root_node() {
+            Some(egui_dock::Node::Horizontal(split)) => split.fraction,
+            _ => panic!("expected horizontal split"),
+        };
+        // The dock constrains the requested size to fit the available width.
+        draw(&mut app, &ctx, 800.0, vec![]);
+        draw(&mut app, &ctx, 800.0, vec![]);
+        let before = ratio(&app);
+        close_view(&mut app, &ctx, Tab::HexView);
+        focus_key(&mut app, &ctx, 800.0);
+        assert!(app.workspace.focus_origin.is_some());
+        reopen_key(&mut app, &ctx);
+        assert!(app.workspace.focus_origin.is_none());
+        assert_eq!(app.active_tab, Tab::HexView);
+        assert_eq!(
+            app.dock_state.find_tab(&Tab::HexView).unwrap().node,
+            egui_dock::NodeIndex::root().left()
+        );
+        let after = ratio(&app);
+        assert!((after - before).abs() < 0.01, "{before} vs {after}");
+    }
+
+    #[test]
+    fn reopen_view_recently_closed_selects_an_older_entry() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        close_view(&mut app, &ctx, Tab::Strings);
+        close_view(&mut app, &ctx, Tab::HexView);
+        click(&mut app, &ctx, "Windows");
+        click(&mut app, &ctx, "Recently Closed");
+        click(&mut app, &ctx, "Strings");
+        assert_eq!(app.active_tab, Tab::Strings);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        assert_eq!(app.workspace.closed_views[0].tab, Tab::HexView);
+        reopen_key(&mut app, &ctx);
+        assert_eq!(app.active_tab, Tab::HexView);
+    }
+
+    #[test]
+    fn reopen_view_guards_input_and_clears_on_layout_and_project_changes() {
+        let ctx = egui::Context::default();
+        let mut app = switcher_fixture(&ctx);
+        close_view(&mut app, &ctx, Tab::Strings);
+        click(&mut app, &ctx, "Find edit, name, address or value…");
+        reopen_key(&mut app, &ctx);
+        assert!(app.dock_state.find_tab(&Tab::Strings).is_none());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        app.open_comment(app.cursor());
+        reopen_key(&mut app, &ctx);
+        assert!(app.dock_state.find_tab(&Tab::Strings).is_none());
+        draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
+        app.switch_layout("Analysis", &ctx);
+        assert!(app.workspace.closed_views.is_empty());
+        close_view(&mut app, &ctx, Tab::Graph);
+        assert_eq!(app.workspace.closed_views.len(), 1);
+        app.set_project(Project::new("other".into(), "other.bin".into()));
+        assert!(app.workspace.closed_views.is_empty());
     }
 
     #[test]

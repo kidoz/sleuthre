@@ -20,6 +20,7 @@ pub(crate) enum Transition {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub layouts: layouts::Layouts,
+    pub closed_views: Vec<crate::layout::reopen::ClosedView>,
     pub switcher: crate::layout::switcher::ViewSwitcher,
     /// Original active tab while temporarily displaying one view. Never persisted.
     pub focus_origin: Option<Tab>,

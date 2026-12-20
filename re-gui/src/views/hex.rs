@@ -80,7 +80,7 @@ fn overlay_field_ranges(
 #[derive(Default)]
 pub(crate) struct State {
     search: search::Search,
-    anchor: Option<u64>,
+    pub(crate) anchor: Option<u64>,
     drag: Option<(u64, u64)>,
     pub(super) order: Option<Endianness>,
 }

@@ -183,18 +183,68 @@ impl Arrangement {
         for window in &self.windows {
             let surface = dock.add_window(vec![window.pane.first()]);
             window.pane.install(&mut dock[surface], NodeIndex::root());
-            if let Some(state) = dock.get_window_state_mut(surface) {
-                let [x, y, w, h] = window.bounds;
-                let size = egui::vec2(w, h).min(screen.size());
-                let pos = egui::pos2(x, y).max(screen.min).min(screen.max - size);
-                state.set_position(pos).set_size(size);
-            }
+            position_window(&mut dock, surface, window.bounds, screen);
         }
         if let Some(path) = dock.find_tab(&self.focused) {
             dock.set_focused_node_and_surface(path.node_path());
             let _ = dock.set_active_tab(path);
         }
         dock
+    }
+}
+
+fn position_window(
+    dock: &mut DockState<Tab>,
+    surface: egui_dock::SurfaceIndex,
+    [x, y, w, h]: [f32; 4],
+    screen: egui::Rect,
+) {
+    if let Some(state) = dock.get_window_state_mut(surface) {
+        let size = egui::vec2(w, h).min(screen.size());
+        let pos = egui::pos2(x, y).max(screen.min).min(screen.max - size);
+        state.set_position(pos).set_size(size);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ViewPlacement {
+    group: Vec<Tab>,
+    split: Option<(Vec<Tab>, Split, f32)>,
+    window: Option<[f32; 4]>,
+}
+
+impl ViewPlacement {
+    pub(crate) fn insert(self, tab: Tab, dock: &mut DockState<Tab>, screen: egui::Rect) {
+        // Node indices change after splits and merges. Anchor to a surviving
+        // neighbor instead, including when restoring a group one tab at a time.
+        if let Some(index) = self.group.iter().position(|&t| t == tab) {
+            let (left, right) = self.group.split_at(index);
+            for &neighbor in right[1..].iter().chain(left.iter().rev()) {
+                if let Some(path) = dock.find_tab(&neighbor)
+                    && let Ok(leaf) = dock.leaf_mut(path.node_path())
+                {
+                    leaf.tabs
+                        .insert(path.tab.0 + usize::from(left.contains(&neighbor)), tab);
+                    return;
+                }
+            }
+        }
+        // Only recreate a removed split if the sibling pane is still intact.
+        if let Some((siblings, side, fraction)) = self.split
+            && let Some(path) = siblings.first().and_then(|t| dock.find_tab(t))
+            && path.surface.is_main() == self.window.is_none()
+            && path.node.level() <= MAX_DEPTH
+            && dock
+                .leaf(path.node_path())
+                .is_ok_and(|leaf| leaf.tabs == siblings)
+        {
+            dock.split(path.node_path(), side, fraction, Node::leaf(tab));
+        } else if let Some(bounds) = self.window {
+            let surface = dock.add_window(vec![tab]);
+            position_window(dock, surface, bounds, screen);
+        } else {
+            dock.push_to_focused_leaf(tab);
+        }
     }
 }
 
@@ -366,6 +416,7 @@ impl SleuthreApp {
         self.dock_state = layout.rebuild(screen);
         self.active_tab = layout.focused;
         self.workspace.switcher = Default::default();
+        self.workspace.closed_views.clear();
         self.workspace.inspector = layout.inspector;
         self.output_panel_visible = layout.output;
         layouts.sizes = layout.sizes;
