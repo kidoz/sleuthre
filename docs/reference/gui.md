@@ -90,6 +90,28 @@ switcher and Focus Mode. Leave Focus Mode to change them.
 Pins belong to the layout and survive restarts. **Save layout as…** copies
 them into the new layout. **Reset layout…** clears them from the active preset.
 
+### Close multiple tabs
+
+Right-click a tab to manage its pane. Each command shows how many tabs it
+will close. Hover to preview their names. Pinned tabs and other panes stay open,
+including panes in floating windows.
+
+| Command | Tabs closed in this pane |
+|---|---|
+| **Close Other Tabs** | All unpinned tabs except the one you right-clicked |
+| **Close Tabs to the Right** | Unpinned tabs after the one you right-clicked |
+| **Close Unpinned Tabs** | Every unpinned tab, including the one you right-clicked if it is unpinned |
+
+![Preview of Edit History and Hex View before closing tabs to the right of Graph](../screenshots/close-tabs.png)
+
+For the active tab, use **Windows → Close Tabs** or type `>close` in the
+command bar. Leave Focus Mode to use these commands.
+
+Press **Ctrl+Shift+T** (**Cmd+Shift+T** on macOS) repeatedly to
+[reopen the closed tabs](#reopen-a-closed-view) from left to right.
+If you close the last view, you can reopen it or choose **Browse Views…**
+without leaving the project.
+
 ### Quick view switcher
 
 With two or more views open, tap **Ctrl+Tab** to return to the last view you
@@ -580,6 +602,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 **Switch View…** opens the [quick view switcher](#quick-view-switcher).
 **Reopen Closed View** [restores the last closed tab](#reopen-a-closed-view).
 **Pin Active Tab** [protects the active tab from closing](#pinned-tabs).
+**Close Tabs** [closes several tabs in the active pane](#close-multiple-tabs).
 Views are grouped under **Code**, **Data**, **Analysis**, **Files** and **Debugging**.
 For example, choose **Windows → Code → Graph** or **Windows → Analysis → Triage**.
 
