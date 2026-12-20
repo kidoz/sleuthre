@@ -102,6 +102,26 @@ apply it, or **Escape** to cancel. Pins and the selected address stay intact.
 Moving the last tab out of a pane removes that pane and keeps Recently Closed
 unchanged.
 
+### Swap and resize panes
+
+Right-click any tab in a pane and choose **Swap Panes**. Hover over a
+destination to highlight both panes, then select it to exchange their
+entire tab groups. This works across docked and floating windows. Each
+group keeps its tab order, pins and visible tab. The dividers stay in
+place and focus follows the current view.
+
+![Swap Panes highlights the Disassembly and Pseudocode panes while Hex View stays in place](../screenshots/swap-panes.png)
+
+Choose **Equalize Pane Sizes** to give each pane in that window roughly
+the same area. Hover to preview the new dividers. Expand any collapsed
+panes in the window first. In tight spaces, minimum pane sizes can limit
+how evenly the space is divided.
+
+Both commands are also in **Windows** for the active pane. In the command
+palette, type `>swap` followed by the destination's visible tab name
+(for example, `>swap pseudocode`) or type `>equalize`. Use the arrow keys
+to preview a choice, **Enter** to apply it or **Escape** to cancel.
+
 ### Pinned tabs
 
 Right-click a tab and choose **Pin Tab** to protect it from accidental closure.
@@ -632,6 +652,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 **Reopen Closed View** [restores the last closed tab](#reopen-a-closed-view).
 **Pin Active Tab** [protects the active tab from closing](#pinned-tabs).
 **Split Right**, **Split Below** and **Move to Another Pane** [rearrange the active tab](#split-and-move-tabs).
+**Swap Panes** and **Equalize Pane Sizes** [rearrange whole panes](#swap-and-resize-panes).
 **Close Tabs** [closes several tabs in the active pane](#close-multiple-tabs).
 Views are grouped under **Code**, **Data**, **Analysis**, **Files** and **Debugging**.
 For example, choose **Windows → Code → Graph** or **Windows → Analysis → Triage**.
