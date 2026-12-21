@@ -373,7 +373,7 @@ fn mem_size_from_mnemonic(mn: &str) -> u8 {
     }
 }
 
-fn scalar_bits(reg: &str) -> Option<u8> {
+pub(super) fn scalar_bits(reg: &str) -> Option<u8> {
     let bits = match reg.as_bytes().first()? {
         b's' => 32,
         b'd' => 64,
@@ -382,16 +382,22 @@ fn scalar_bits(reg: &str) -> Option<u8> {
     (reg.get(1..)?.parse::<u8>().ok()? < 32).then_some(bits)
 }
 
-/// Width of a general purpose or scalar floating-point register.
-fn reg_size(name: &str) -> u8 {
-    let name = name.trim();
-    if let Some(bits) = scalar_bits(name) {
-        return bits / 8;
+/// Keep the same scalar precision for individual and paired transfers.
+fn transfer_value(func: &mut LlilFunction, reg: &str, operand: ExprId) -> ExprId {
+    match scalar_bits(reg) {
+        Some(bits) => func.add_expr(LlilExpr::Float { bits, operand }),
+        None => operand,
     }
-    if name.starts_with('w') || name == "wzr" {
-        4
-    } else {
-        8
+}
+
+/// Non-scalar stores must also invalidate the full overlapping range.
+fn reg_size(name: &str) -> u8 {
+    match name.trim().as_bytes().first() {
+        Some(b'b') => 1,
+        Some(b'h') => 2,
+        Some(b'w' | b's') => 4,
+        Some(b'q') => 16,
+        _ => 8,
     }
 }
 
@@ -1139,13 +1145,8 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
             mem_str.to_string()
         };
         let access = parse_mem_access(func, &full_mem);
-        let mut loaded = func.load(access.addr, size);
-        if let Some(bits) = scalar_bits(dest) {
-            loaded = func.add_expr(LlilExpr::Float {
-                bits,
-                operand: loaded,
-            });
-        }
+        let loaded = func.load(access.addr, size);
+        let mut loaded = transfer_value(func, dest, loaded);
         if matches!(mn, "ldrsb" | "ldrsh" | "ldrsw") {
             loaded = func.add_expr(LlilExpr::Sx {
                 bits: size * 8,
@@ -1190,13 +1191,8 @@ fn lift_str(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
             mem_str.to_string()
         };
         let access = parse_mem_access(func, &full_mem);
-        let mut value = parse_operand(func, src_reg);
-        if let Some(bits) = scalar_bits(src_reg) {
-            value = func.add_expr(LlilExpr::Float {
-                bits,
-                operand: value,
-            });
-        }
+        let operand = parse_operand(func, src_reg);
+        let value = transfer_value(func, src_reg, operand);
         let mut stmts = vec![LlilStmt::Store {
             addr: access.addr,
             value,
@@ -1216,6 +1212,10 @@ fn lift_ldp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     }
     let dest1 = ops[0].trim();
     let dest2 = ops[1].trim();
+    // LDP with coincident targets has no reliable scalar result.
+    if dest1 == dest2 && scalar_bits(dest1).is_some() {
+        return Vec::new();
+    }
     let mem_str = ops[2].trim();
     let size = reg_size(dest1);
 
@@ -1239,11 +1239,11 @@ fn lift_ldp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
         let mut stmts = vec![
             LlilStmt::SetReg {
                 dest: dest1.to_string(),
-                src: load1,
+                src: transfer_value(func, dest1, load1),
             },
             LlilStmt::SetReg {
                 dest: dest2.to_string(),
-                src: load2,
+                src: transfer_value(func, dest2, load2),
             },
         ];
         stmts.extend(writeback_stmt(access.writeback));
@@ -1282,12 +1282,12 @@ fn lift_stp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
         let mut stmts = vec![
             LlilStmt::Store {
                 addr,
-                value: val1,
+                value: transfer_value(func, src1, val1),
                 size,
             },
             LlilStmt::Store {
                 addr: addr2,
-                value: val2,
+                value: transfer_value(func, src2, val2),
                 size,
             },
         ];
@@ -1388,6 +1388,16 @@ mod tests {
         let stmts = &func.instructions[0].stmts;
         assert_eq!(stmts.len(), 3, "two loads + writeback, got {:?}", stmts);
         assert!(matches!(&stmts[2], LlilStmt::SetReg { dest, .. } if dest == "sp"));
+    }
+
+    #[test]
+    fn scalar_pair_with_duplicate_load_targets_is_a_barrier() {
+        let insns = [make_insn(0x1000, "ldp", "d0, d0, [sp], #16")];
+        let func = lift_function("t", 0x1000, &insns);
+        assert!(matches!(
+            func.instructions[0].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
     }
 
     #[test]
