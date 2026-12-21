@@ -181,8 +181,17 @@ read needs evidence for the entire preceding floating-point register bank.
 
 A private scalar spill must reload exactly the bytes written on every path.
 An overlapping write, an unknown alias or an intervening call can invalidate
-that evidence. Recovery covers single-register transfers and skips paired
-transfers, variadic lists, packed vectors and aggregate layouts.
+that evidence. On AArch64, `STP` and `LDP` transfer two adjacent values.
+The second value starts four bytes after the first for S registers and
+eight bytes after it for D registers. Each value is tracked independently.
+For example, after `stp d0, d1, [sp, #-16]!`, an eight-byte write at
+`[sp]` leaves the saved `d1` intact at `[sp, #8]`. A post-indexed
+`ldp d2, d3, [sp], #16` reads both values before releasing the space.
+
+A pair of single-precision spills occupies eight bytes in total. Two
+separate floating-point arguments on the AAPCS64 stack occupy two
+eight-byte slots. The analysis skips variadic lists, packed vectors and
+aggregate layouts.
 
 When an integer argument reaches a typed call through a sign or zero extension,
 Sleuthre can recover the narrower input type. For example, sign-extending a byte

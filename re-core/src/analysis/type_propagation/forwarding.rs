@@ -11,6 +11,10 @@ mod stack;
 
 pub(crate) const MAX_ARGUMENTS: usize = 16;
 
+/// Instruction address and statement index. AArch64 pair instructions
+/// transfer two independent values at a single instruction address.
+pub(crate) type Transfer = (u64, usize);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Value {
     Input(usize),
@@ -39,9 +43,11 @@ pub(crate) struct Forwarding {
     pub paired_call: Option<u64>,
     pub halves: BTreeMap<u64, bool>,
     pub stack_address_taken: bool,
+    pub private_stores: BTreeSet<Transfer>,
+    pub restores: BTreeMap<Transfer, Transfer>,
     pub stack_loads: BTreeMap<u64, Values>,
     /// The originating store, if unique and separate from a push.
-    pub stack_arguments: BTreeMap<(u64, usize), Option<u64>>,
+    pub stack_arguments: BTreeMap<(u64, usize), Option<Transfer>>,
     pub stack_stores: BTreeMap<u64, Values>,
     pub results: Values,
     pub call_exits: BTreeSet<u64>,
@@ -140,7 +146,8 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
             if let (Some(report), Some(values)) = (record.as_deref_mut(), &pushed) {
                 report.note_stack_inputs(values, layout);
             }
-            for stmt in &inst.stmts {
+            for (index, stmt) in inst.stmts.iter().enumerate() {
+                let transfer = (inst.address, index);
                 if let Some(report) = record.as_deref_mut() {
                     let load = match stmt {
                         S::SetReg { src, .. } => match self.il.exprs.get(*src)? {
@@ -168,11 +175,17 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                             state.floats.assign(
                                 self.abi,
                                 self.il,
-                                (inst.address, &state.stack),
+                                (transfer, &state.stack),
                                 dest,
                                 *src,
                                 record.as_deref_mut().map(|r| &mut r.floats),
                             );
+                        }
+                        if self.abi.ret_reg == "x0"
+                            && let Some(report) = record.as_deref_mut()
+                            && let Some(saved) = state.stack.saved(self.il, *src)
+                        {
+                            report.restores.insert(transfer, saved);
                         }
                         let reg = layout.canonical(dest);
                         let copy = state.assignment(layout, self.il, dest, &reg, *src);
@@ -332,19 +345,30 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                                     self.il,
                                     *operand,
                                     *bits,
-                                    inst.address,
+                                    transfer,
                                     record.as_deref_mut().map(|r| &mut r.floats),
                                 )
                                 .map(Stored::Float),
                             _ => values.map(Stored::Integer),
                         };
+                        let paired = self.abi.ret_reg == "x0"
+                            && matches!(
+                                inst.stmts.as_slice(),
+                                [S::Store { .. }, S::Store { .. }, ..]
+                            )
+                            && state.stack.private(self.il, *addr, *size);
+                        if paired && let Some(report) = record.as_deref_mut() {
+                            report.private_stores.insert(transfer);
+                        }
+                        let stored =
+                            stored.or_else(|| (paired && *size == 8).then_some(Stored::Saved));
                         state.stack.store(
                             layout,
                             self.il,
                             *addr,
                             *size,
                             stored,
-                            (!push).then_some(inst.address),
+                            (!push).then_some(transfer),
                         );
                     }
                     S::Nop => {}

@@ -2,7 +2,7 @@
 //! An unbound frame pointer can identify local spills but cannot establish
 //! an incoming argument or prove disjointness with SP.
 use super::floating::Lane;
-use super::{AbiRegisters, E, LlilFunction, MAX_ARGUMENTS, MAX_VALUES, Value, Values};
+use super::{AbiRegisters, E, LlilFunction, MAX_ARGUMENTS, MAX_VALUES, Transfer, Value, Values};
 use crate::il::llil::BinOp;
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashMap};
 pub(super) enum Stored {
     Integer(Values),
     Float(Lane),
+    /// Untyped member of a saved register pair, tracked only for an
+    /// exact-width restore. It cannot provide argument or type evidence.
+    Saved,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,7 +108,7 @@ impl Layout {
 #[derive(Clone, Default)]
 pub(super) struct Stack<'a> {
     bases: HashMap<&'a str, Address>,
-    cells: BTreeMap<Address, (Stored, Option<u64>, u8)>,
+    cells: BTreeMap<Address, (Stored, Option<Transfer>, u8)>,
     // Bits for untouched incoming argument words. A later unknown store
     // must not allow a missing cell to turn back into an entry argument.
     pristine: u16,
@@ -191,6 +194,25 @@ impl<'a> Stack<'a> {
         self.address(il, id).is_some()
     }
 
+    pub fn private(&self, il: &LlilFunction, addr: usize, size: u8) -> bool {
+        self.address(il, addr)
+            .is_some_and(|a| a.entry && a.offset <= -i64::from(size))
+    }
+
+    pub fn saved(&self, il: &LlilFunction, src: usize) -> Option<Transfer> {
+        let operand = match *il.exprs.get(src)? {
+            E::Float { operand, bits: 64 } => operand,
+            _ => src,
+        };
+        let E::Load { addr, size: 8 } = *il.exprs.get(operand)? else {
+            return None;
+        };
+        let (Stored::Saved, site, 8) = self.cells.get(&self.address(il, addr)?)? else {
+            return None;
+        };
+        *site
+    }
+
     fn clear(&mut self) {
         self.cells.clear();
         self.pristine = 0;
@@ -263,7 +285,7 @@ impl<'a> Stack<'a> {
         il: &LlilFunction,
         addr: usize,
         bits: u8,
-    ) -> Option<(Lane, Option<u64>)> {
+    ) -> Option<(Lane, Option<Transfer>)> {
         let address = self.address(il, addr)?;
         if let Some((stored, site, _)) = self.cells.get(&address) {
             let Stored::Float(lane) = stored else {
@@ -283,7 +305,7 @@ impl<'a> Stack<'a> {
         addr: usize,
         size: u8,
         values: Option<Stored>,
-        site: Option<u64>,
+        site: Option<Transfer>,
     ) {
         // The x86 lifter uses the same SP decrement expression in both
         // statements of a push. SP has already been updated here.
@@ -321,7 +343,7 @@ impl<'a> Stack<'a> {
         }
     }
 
-    pub fn outgoing(&self, layout: Layout, slot: usize) -> Option<&(Stored, Option<u64>, u8)> {
+    pub fn outgoing(&self, layout: Layout, slot: usize) -> Option<&(Stored, Option<Transfer>, u8)> {
         let sp = self.bases.get(layout.sp)?;
         let addr = sp.add(layout.home + (slot - layout.first) as i64 * i64::from(layout.word))?;
         // Never reinterpret the saved return address or untouched entry

@@ -1,7 +1,7 @@
 //! Scalar register provenance. Packed writes, other widths and unknown
 //! calls kill the lane, including writes through a wider vector alias.
 use super::stack::{Layout, Stack, Stored};
-use super::{AbiRegisters, E, LlilFunction, Value, Values};
+use super::{AbiRegisters, E, LlilFunction, Transfer, Value, Values};
 use crate::analysis::abi::{ScalarLocation as Location, float_bits};
 use crate::il::llil::UnaryOp;
 use crate::types::FunctionSignature;
@@ -62,11 +62,11 @@ pub(super) struct Registers {
 
 #[derive(Default)]
 pub(crate) struct Evidence {
-    pub operands: BTreeMap<u64, BTreeMap<String, Value>>,
+    pub operands: BTreeMap<Transfer, BTreeMap<String, Value>>,
     pub reads: BTreeSet<(Location, u8)>,
-    pub loads: BTreeMap<u64, (Lane, Option<u64>)>,
-    pub stores: BTreeMap<u64, Lane>,
-    pub outgoing: BTreeMap<(u64, usize), u64>,
+    pub loads: BTreeMap<Transfer, (Lane, Option<Transfer>)>,
+    pub stores: BTreeMap<Transfer, Lane>,
+    pub outgoing: BTreeMap<(u64, usize), Transfer>,
     pub calls: BTreeMap<u64, (u64, Vec<Option<Value>>)>,
     pub exits: BTreeMap<u64, Lane>,
     pub bad_exit: bool,
@@ -147,7 +147,7 @@ impl Registers {
         abi: AbiRegisters,
         name: &str,
         bits: u8,
-        site: u64,
+        site: Transfer,
         report: Option<&mut Evidence>,
     ) -> Option<Lane> {
         let lane = self.read(abi, index(name)?, bits)?;
@@ -171,7 +171,7 @@ impl Registers {
         il: &LlilFunction,
         id: usize,
         bits: u8,
-        site: u64,
+        site: Transfer,
         mut report: Option<&mut Evidence>,
     ) -> Option<Lane> {
         let E::Reg(name) = il.exprs.get(id)? else {
@@ -188,7 +188,7 @@ impl Registers {
         &mut self,
         abi: AbiRegisters,
         il: &LlilFunction,
-        instruction: (u64, &Stack<'_>),
+        instruction: (Transfer, &Stack<'_>),
         dest: &str,
         src: usize,
         mut report: Option<&mut Evidence>,

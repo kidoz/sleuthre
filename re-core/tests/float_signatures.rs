@@ -571,3 +571,191 @@ fn mixed_arguments_keep_registers_after_a_stack_slot() {
         "{text}"
     );
 }
+
+#[test]
+fn arm64_pair_spills_preserve_precision_and_lane_order() {
+    // Use subtraction so that swapping or duplicating the two inputs changes the result.
+    for (words, ty, expr) in [
+        // stp d0,d1,[sp,#-16]!; ldp d2,d3,[sp],#16; fsub d0,d2,d3
+        (
+            vec![0x6dbf07e0, 0x6cc10fe2, 0x1e633840],
+            "double",
+            "d0 - d1",
+        ),
+        (vec![0x2dbe07e0, 0x2cc20fe2, 0x1e233840], "float", "s0 - s1"),
+        // Positive offsets, reversed destination order.
+        (
+            vec![0xd10083ff, 0x6d0107e0, 0x6d410be3, 0x910083ff, 0x1e633840],
+            "double",
+            "d1 - d0",
+        ),
+        (
+            vec![0xd10083ff, 0x2d0107e0, 0x2d410be3, 0x910083ff, 0x1e233840],
+            "float",
+            "s1 - s0",
+        ),
+        // Post-index store and pre-index load within an allocated frame.
+        (
+            vec![0xd10083ff, 0x6cbf07e0, 0x6dc10fe2, 0x910083ff, 0x1e633840],
+            "double",
+            "d0 - d1",
+        ),
+        // Swapping the argument registers must preserve both original values.
+        (
+            vec![0x6dbf07e0, 0x6cc103e1, 0x1e613800],
+            "double",
+            "d1 - d0",
+        ),
+        (vec![0x2dbe07e0, 0x2cc203e1, 0x1e213800], "float", "s1 - s0"),
+        // Nested frames with a callee-saved pair or a frame record.
+        (
+            vec![0x6dbf27e8, 0x6dbf07e0, 0x6cc10fe2, 0x1e633840, 0x6cc127e8],
+            "double",
+            "d0 - d1",
+        ),
+        (
+            vec![
+                0xa9bf7bfd, 0x910003fd, 0x6dbf07e0, 0x6cc10fe2, 0x1e633840, 0xa8c17bfd,
+            ],
+            "double",
+            "d0 - d1",
+        ),
+        // Two independent pairs followed by two pops, then a single live lane.
+        (
+            vec![0x6dbf07e0, 0x6dbf03e1, 0x6cc10fe2, 0x6cc117e4, 0x1e643840],
+            "double",
+            "d1 - d0",
+        ),
+        (vec![0x6dbf07e0, 0xfd4007e0, 0x910043ff], "double", "d1"),
+        // Two separate stores followed by a pair load.
+        (
+            vec![
+                0xd10083ff, 0xfd0003e0, 0xfd0007e1, 0x6d400fe2, 0x910083ff, 0x1e633840,
+            ],
+            "double",
+            "d0 - d1",
+        ),
+    ] {
+        let mut bytes = arm(&words);
+        bytes.extend(arm(&[0xd65f03c0]));
+        let mut p = leaf(Arm64, bytes);
+        assert_signature(&p, &[ty, ty], ty);
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("return {expr};"))
+                && !text.contains("int64_t")
+                && !text.contains("sp")
+                && !text.contains("var_s")
+                && !text.contains(" = "),
+            "{words:x?} {text}"
+        );
+        let report = p.signature_evidence.clone();
+        propagate(&mut p);
+        assert_eq!(report, p.signature_evidence);
+        assert_eq!(text, code(&mut p));
+    }
+}
+
+#[test]
+fn arm64_pair_writeback_tracks_two_stack_arguments() {
+    // ldp d16,d17,[sp]; stp d16,d17,[sp,#-16]!; bl target; add sp,sp,#16
+    for words in [
+        vec![0x6d4047f0, 0x6dbf47f0, 0x9400000e, 0x910043ff, 0xd65f03c0],
+        vec![
+            0xd10043ff, 0x6d4147f0, 0x6d0047f0, 0x9400000d, 0x910043ff, 0xd65f03c0,
+        ],
+    ] {
+        let mut p = leaf(Arm64, arm(&words));
+        p.types
+            .function_signatures
+            .insert(LEAF, signature(10, "double"));
+        propagate(&mut p);
+        assert_signature(&p, &["double"; 10], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains("sub_1040(d0, d1, d2, d3, d4, d5, d6, d7, arg8, arg9);")
+                && !text.contains("sp")
+                && !text.contains("var_s"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn arm64_pair_spill_invalidation_is_byte_accurate() {
+    for (store, change, reload, ret) in [
+        // Overwriting the last four bytes of d0 leaves d1 intact, and vice versa.
+        (0x6dbf07e0, 0xb90007e8, 0xfd4007e0, "double"),
+        (0x6dbf07e0, 0xb90007e8, 0xfd4003e0, "void"),
+        (0x6dbf07e0, 0xb9000be8, 0xfd4007e0, "void"),
+        (0x6dbf07e0, 0xb9000be8, 0xfd4003e0, "double"),
+        // S registers occupy adjacent four-byte cells.
+        (0x2dbe07e0, 0xb9000be8, 0xbd4007e0, "float"),
+        (0x2dbe07e0, 0xb90007e8, 0xbd4007e0, "void"),
+        (0x6dbf07e0, 0xb9000fe8, 0xbd4007e0, "void"),
+        // A post-index pop invalidates the frame before the following LDUR.
+        (0x6dbf07e0, 0x6cc10fe2, 0xfc5f03e0, "void"),
+    ] {
+        let p = leaf(Arm64, arm(&[store, change, reload, 0xd65f03c0]));
+        assert_eq!(
+            p.types.function_signatures[&ENTRY].return_type,
+            parse_type_str(ret),
+            "{store:x} {change:x} {reload:x}"
+        );
+    }
+}
+
+#[test]
+fn arm64_pair_preserves_a_single_call_and_computed_operands() {
+    // bl target; stp d0,d0,[sp,#-16]!; ldp d2,d3,[sp],#16; fadd d0,d2,d3
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x6dbf03e0, 0x6cc10fe2, 0x1e632840, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "double"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "double");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("return call_value_1000 + call_value_1000;"),
+        "{text}"
+    );
+
+    let mut p = leaf(
+        Arm64,
+        arm(&[
+            0x1e612802, 0x1e613803, 0x6dbf0fe2, 0x6cc117e4, 0x1e653880, 0xd65f03c0,
+        ]),
+    );
+    assert_signature(&p, &["double", "double"], "double");
+    let text = code(&mut p);
+    assert!(
+        text.contains("d2 = d0 + d1;")
+            && text.contains("d3 = d0 - d1;")
+            && text.contains("return d2 - d3;")
+            && !text.contains("int64_t"),
+        "{text}"
+    );
+}
+
+#[test]
+fn arm64_pair_rejects_overlaps_and_unknown_writes() {
+    for words in [
+        // The second Q register overlaps a pair at sp+16.
+        vec![0xd10083ff, 0x6d0107e0, 0xad000fe2, 0xfd400be0, 0x910083ff],
+        // A store through an unknown pointer may alias both cells.
+        vec![0x6dbf07e0, 0xf9000008, 0x6cc10fe2, 0x1e633840],
+        // An intervening call invalidates both cells.
+        vec![0x6dbf07e0, 0x9400000f, 0x6cc10fe2, 0x1e633840],
+    ] {
+        let mut bytes = arm(&words);
+        bytes.extend(arm(&[0xd65f03c0]));
+        let p = leaf(Arm64, bytes);
+        if let Some(sig) = p.types.function_signatures.get(&ENTRY) {
+            assert_ne!(sig.return_type, parse_type_str("double"), "{words:x?}");
+        }
+    }
+}
