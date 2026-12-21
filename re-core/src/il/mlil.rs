@@ -319,8 +319,8 @@ pub fn lower_to_mlil(llil_func: &LlilFunction) -> MlilFunction {
 
     // Tracks the source expression of the most recent `__flags` assignment so a
     // following conditional branch can be folded into a relational expression.
-    // This is a straight-line approximation: the lifter only sets `__flags` for
-    // `cmp`/`test`, which compilers place immediately before the branch.
+    // Only keep sources understood by synthesize_condition. Floating-point
+    // predicates have already been resolved by the architecture lifter.
     let mut last_flag: Option<MlilExpr> = None;
 
     for inst in &llil_func.instructions {
@@ -331,7 +331,14 @@ pub fn lower_to_mlil(llil_func: &LlilFunction) -> MlilFunction {
                     let src = lower_expr(llil_func, *src);
                     let canonical = canonical_register(dest);
                     if dest == "__flags" {
-                        last_flag = Some(src.clone());
+                        last_flag = matches!(
+                            src,
+                            MlilExpr::BinOp {
+                                op: BinOp::Sub | BinOp::And,
+                                ..
+                            }
+                        )
+                        .then(|| src.clone());
                     } else if let Some(flag) = &last_flag {
                         // A pending flag source that reads this register
                         // would fold a stale value into a later branch
@@ -380,6 +387,7 @@ pub fn lower_to_mlil(llil_func: &LlilFunction) -> MlilFunction {
                     });
                 }
                 LlilStmt::Call { target } => {
+                    last_flag = None;
                     stmts.push(MlilStmt::Call {
                         target: lower_expr(llil_func, *target),
                         args: Vec::new(),
@@ -388,6 +396,9 @@ pub fn lower_to_mlil(llil_func: &LlilFunction) -> MlilFunction {
                 LlilStmt::Return => stmts.push(MlilStmt::Return),
                 LlilStmt::Nop => stmts.push(MlilStmt::Nop),
                 LlilStmt::Unimplemented { mnemonic, op_str } => {
+                    // An unresolved conditional comparison can overwrite
+                    // NZCV even when the guarded comparison is skipped.
+                    last_flag = None;
                     stmts.push(MlilStmt::Unimplemented {
                         text: format!("{} {}", mnemonic, op_str).trim().to_string(),
                     });

@@ -28,7 +28,9 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
     }
 
     if instructions.iter().any(|i| {
-        i.mnemonic.eq_ignore_ascii_case("fcmp") || i.mnemonic.eq_ignore_ascii_case("fcmpe")
+        ["fcmp", "fcmpe", "fccmp", "fccmpe"]
+            .iter()
+            .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
     }) {
         conditions::resolve(&mut func);
     }
@@ -1736,6 +1738,116 @@ mod tests {
                 "{cmp} {select}"
             );
         }
+    }
+
+    #[test]
+    fn conditional_float_comparison_validates_operands_and_flag_source() {
+        for args in [
+            "d2, d3, #16, eq",
+            "d2, d3, #-0x-8000000000000000, eq",
+            "d2,, d3, #0, eq",
+            "d2, d3, #-1, eq",
+            "d2, d3, #0x101, eq",
+            "d2, d3, 0, eq",
+            "d2, #0.0, #4, gt",
+            "d2, s3, #0, le",
+            "h2, h3, #1, vs",
+            "d2, d3, #1, invalid",
+            "d2, d3, #4",
+        ] {
+            let ins = [
+                make_insn(0, "fcmp", "d0, d1"),
+                make_insn(4, "fccmp", args),
+                make_insn(8, "cset", "w0, eq"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                il.instructions[1..]
+                    .iter()
+                    .all(|i| matches!(i.stmts.as_slice(), [LlilStmt::Unimplemented { .. }])),
+                "{args}"
+            );
+        }
+        let ins = [
+            make_insn(0, "fccmpe", "s0, s1, #0, ne"),
+            make_insn(4, "cset", "w0, vs"),
+        ];
+        let il = lift_function("t", 0, &ins);
+        assert!(
+            il.instructions
+                .iter()
+                .all(|i| matches!(i.stmts.as_slice(), [LlilStmt::Unimplemented { .. }]))
+        );
+        for cc in ["al", "nv"] {
+            let ins = [
+                make_insn(0, "fccmp", &format!("d0, d1, #15, {cc}")),
+                make_insn(4, "cset", "w0, eq"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(il.instructions[1].stmts.as_slice(), [LlilStmt::SetReg { src, .. }]
+                if matches!(il.exprs[*src], LlilExpr::BinOp { op: BinOp::FloatCmp { .. }, .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_conditional_float_comparison_clears_earlier_integer_flags() {
+        use crate::il::mlil::{MlilExpr, MlilStmt, lower_to_mlil};
+        let ins = [
+            make_insn(0, "cmp", "x0, x1"),
+            make_insn(4, "fccmp", "s0, s1, #4, gt"),
+            make_insn(8, "b.eq", "#16"),
+        ];
+        let il = lower_to_mlil(&lift_function("t", 0, &ins));
+        assert!(matches!(
+            il.instructions[1].stmts.as_slice(),
+            [MlilStmt::Unimplemented { .. }]
+        ));
+        assert!(matches!(il.instructions[2].stmts.as_slice(),
+            [MlilStmt::BranchIf { cond: MlilExpr::Var(flag), .. }] if flag.name.starts_with("flag_")));
+    }
+
+    #[test]
+    fn conditional_float_comparison_invalidates_every_input_and_bounds_depth() {
+        for (mn, args) in [
+            ("fmov", "s0, s5"),
+            ("fmov", "d1, d5"),
+            ("fmov", "d2, d5"),
+            ("fadd", "v3.2d, v1.2d, v2.2d"),
+            ("bl", "#0x100"),
+            ("cmp", "x0, x1"),
+        ] {
+            let ins = [
+                make_insn(0, "fcmp", "d0, d1"),
+                make_insn(4, "fccmpe", "d2, d3, #0xf, gt"),
+                make_insn(8, mn, args),
+                make_insn(12, "fcsel", "d0, d1, d2, ne"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(il.instructions[1].stmts.as_slice(), [LlilStmt::SetReg { src, .. }]
+                if matches!(il.exprs[*src], LlilExpr::Select(_)))
+            );
+            assert!(
+                matches!(
+                    il.instructions[3].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn} {args}"
+            );
+        }
+        let mut ins = vec![make_insn(0, "fcmp", "s0, s1")];
+        ins.extend((1..=32).map(|i| make_insn(i * 4, "fccmp", "s2, s3, #1, eq")));
+        let il = lift_function("t", 0, &ins);
+        assert!(matches!(
+            il.instructions[31].stmts.as_slice(),
+            [LlilStmt::SetReg { .. }]
+        ));
+        assert!(matches!(
+            il.instructions[32].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
     }
 
     fn make_insn(addr: u64, mn: &str, op: &str) -> Instruction {

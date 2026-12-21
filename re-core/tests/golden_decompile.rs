@@ -959,14 +959,16 @@ int main(void) {
     );
 }
 
+fn arm_comparisons(name: &str, words: &[u32]) -> String {
+    use re_core::analysis::functions::CallingConvention as CC;
+    let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
+    common::code(&mut p).replace("sub_1000", name)
+}
+
 #[test]
 fn generated_float_comparison_preserves_nan_and_signed_zero() {
-    use re_core::analysis::functions::CallingConvention as CC;
-    let arm = |name: &str, words: &[u32]| {
-        let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
-        common::code(&mut p).replace("sub_1000", name)
-    };
+    let arm = arm_comparisons;
     let source = [
         arm("pick_lt", &[0x1e612000, 0x1e61bc00, 0xd65f03c0]),
         arm("pick_mi", &[0x1e212000, 0x1e214c00, 0xd65f03c0]),
@@ -988,6 +990,43 @@ int main(void) {
     if (signbit(pick_lt(-0.0, 0.0)) || !signbit(pick_mi(0.0f, -0.0f))) return 4;
     if (!isnan(branch_lt(NAN, 1)) || branch_lt(3, 1) != 1 || branch_lt(-2, 1) != -2) return 5;
     if (!unordered_zero(NAN) || unordered_zero(-0.0) || unordered_zero(INFINITY)) return 6;
+    return 0;
+}
+"#,
+    );
+}
+
+#[test]
+fn generated_conditional_float_comparison_uses_fallback_flags() {
+    let arm = arm_comparisons;
+    let source = [
+        arm("both", &[0x1e612000, 0x1e63c440, 0x1a9f17e0, 0xd65f03c0]),
+        arm("either", &[0x1e612000, 0x1e630444, 0x1a9f17e0, 0xd65f03c0]),
+        arm("choose", &[0x1e612000, 0x1e634451, 0x1e616c00, 0xd65f03c0]),
+        arm(
+            "nested",
+            &[0x1e612000, 0x1e63c440, 0x1e63c434, 0x1a9f17e0, 0xd65f03c0],
+        ),
+        arm(
+            "branch",
+            &[0x1e612000, 0x1e636448, 0x5400004c, 0x1e604020, 0xd65f03c0],
+        ),
+        arm(
+            "single",
+            &[0x1e202008, 0x1e22a430, 0x1e234441, 0x1a9f77e0, 0xd65f03c0],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (!both(2, 1, 4, 4) || both(2, 1, NAN, NAN) || both(NAN, 1, 4, 4)) return 1;
+    if (!either(NAN, 3, 1, 2) || either(3, 3, 1, 2) || !either(3, 3, -0.0, 0.0)) return 2;
+    if (!signbit(choose(-0.0, 0.0, 1, 2)) || choose(-1, 2, NAN, 0) != -1) return 3;
+    if (!nested(3, 2, NAN, 1) || nested(3, 2, 4, 1) || !nested(1, 2, 4, 2)) return 4;
+    if (!isnan(branch(NAN, 1, 3, 2)) || branch(NAN, 1, NAN, 2) != 1) return 5;
+    if (!single(-1, 2, 1, 0) || single(1, 0, 1, 0) || !single(1, 0, 1, NAN)) return 6;
     return 0;
 }
 "#,

@@ -243,8 +243,40 @@ Recovery stops at calls, unknown instructions, control-flow boundaries,
 flag updates and writes to either compared register or an alias.
 The output models values with ordinary IEEE floating-point semantics.
 It omits exception flags and traps, including the signaling difference
-between `FCMP` and `FCMPE`. Half-precision and conditional comparisons
-(`FCCMP` and `FCCMPE`) remain unsupported.
+between `FCMP` and `FCMPE`. Half-precision comparisons remain unsupported.
+
+#### Conditional floating-point comparisons
+
+`FCCMP` and `FCCMPE` compare two scalar registers only when the previous
+condition holds. Otherwise they set the negative, zero, carry and overflow
+flags (NZCV) from a four-bit literal. The decompiler evaluates that literal
+against the **next** condition to choose the short-circuit expression.
+Each comparison can independently use single or double precision.
+
+For example, consider this AArch64 sequence.
+
+```asm
+fcmp  d0, d1
+fccmp d2, d3, #0, gt
+cset  w0, eq
+```
+
+With `#0`, skipping the second comparison clears the zero flag, so
+`eq` is false. The result is `d0 > d1 && d2 == d3`. Changing the
+literal to `#4` sets the zero flag on the skipped path, producing
+`!(d0 > d1) || d2 == d3`. If either of the first two arguments is NaN,
+the first version returns 0 and the second returns 1. Both skip the
+comparison of `d2` and `d3`.
+
+Chains can feed another conditional comparison, a branch, a selection
+or a `CSET`. Recovery requires a known floating-point comparison in
+the same basic block. The always-true `al` and `nv` encodings start a
+new comparison independently. Overwriting any earlier operand or its
+register alias invalidates the chain. The decompiler expands at most
+32 comparisons per chain to bound expression depth. Unresolved guards,
+including guards supplied by integer comparisons, remain explicit
+unsupported instructions. As with `FCMP`, signaling exceptions are
+outside the generated C value model.
 
 #### Scalar rounding
 

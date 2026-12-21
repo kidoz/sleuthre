@@ -1273,12 +1273,29 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             if prec < parent_prec {
                 w.write("(");
             }
-            write_child(w, left, prec, false);
+            // Make mixed short-circuit conditions explicit, including
+            // the higher-precedence AND nested inside an OR.
+            let child_prec = |expr: &HlilExpr, normal| {
+                if *op == BinOp::LogicalOr
+                    && matches!(
+                        expr,
+                        HlilExpr::BinOp {
+                            op: BinOp::LogicalAnd,
+                            ..
+                        }
+                    )
+                {
+                    op_precedence(&BinOp::LogicalAnd) + 1
+                } else {
+                    normal
+                }
+            };
+            write_child(w, left, child_prec(left, prec), false);
             let left_end = u16::try_from(w.code.text.len() - start).ok();
             w.write(" ");
             w.write(&op.to_string());
             w.write(" ");
-            write_child(w, right, prec + 1, true);
+            write_child(w, right, child_prec(right, prec + 1), true);
             if prec < parent_prec {
                 w.write(")");
             }

@@ -2374,6 +2374,25 @@ fn find_do_while_back_edge(
 fn negate_branch_condition(mut cond: HlilExpr) -> HlilExpr {
     use crate::il::llil::BinOp;
 
+    // De Morgan's laws preserve both evaluation order and the skipped
+    // comparison. Negate each FP relation logically to include NaNs.
+    if let HlilExpr::BinOp {
+        op: op @ (BinOp::LogicalAnd | BinOp::LogicalOr),
+        left,
+        right,
+    } = cond
+    {
+        return HlilExpr::BinOp {
+            op: if op == BinOp::LogicalAnd {
+                BinOp::LogicalOr
+            } else {
+                BinOp::LogicalAnd
+            },
+            left: Box::new(negate_branch_condition(*left)),
+            right: Box::new(negate_branch_condition(*right)),
+        };
+    }
+
     if let HlilExpr::BinOp { op, .. } = &mut cond
         && let Some(inverse) = match op {
             BinOp::FloatCmp {
