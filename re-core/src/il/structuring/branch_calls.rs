@@ -26,13 +26,15 @@ fn bind_scalar_inputs(expr: &mut MlilExpr, bind: &mut impl FnMut(&mut MlilExpr))
             bind_scalar_inputs(left, bind);
             bind_scalar_inputs(right, bind);
         }
-        MlilExpr::Cast { operand, .. } => bind_scalar_inputs(operand, bind),
+        MlilExpr::Cast { operand, .. } | MlilExpr::UnaryOp { operand, .. } => {
+            bind_scalar_inputs(operand, bind)
+        }
         MlilExpr::Select(args) => {
             for arg in args.as_mut() {
                 bind_scalar_inputs(arg, bind);
             }
         }
-        _ => bind(scalar_operand(expr)),
+        _ => bind(expr),
     }
 }
 

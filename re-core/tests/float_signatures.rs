@@ -1609,3 +1609,52 @@ fn conditional_integer_comparison_consumes_a_call_once() {
         "{text}"
     );
 }
+
+#[test]
+fn conditional_arithmetic_recovers_both_arms_and_their_widths() {
+    // CMP W0,W1 / CSINC W0,W2,W3,EQ
+    let mut p = leaf(Arm64, arm(&[0x6b01001f, 0x1a830440, 0xd65f03c0]));
+    assert_signature(&p, &["uint32_t"; 4], "uint32_t");
+    let text = code(&mut p);
+    assert!(text.contains("? arg2 : (uint32_t)arg3 + 1"), "{text}");
+    propagate(&mut p);
+    assert_eq!(text, code(&mut p));
+
+    // FCMP D0,D1 / CSNEG X0,X0,X1,VS
+    let mut mixed = leaf(Arm64, arm(&[0x1e612000, 0xda816400, 0xd65f03c0]));
+    assert_signature(
+        &mixed,
+        &["uint64_t", "uint64_t", "double", "double"],
+        "uint64_t",
+    );
+    let text = code(&mut mixed);
+    assert!(text.contains("? arg0 : -((uint64_t)arg1)"), "{text}");
+
+    // An always-true condition reads only the first source.
+    for (word, ty) in [(0x1a81e400, "uint32_t"), (0xda81f400, "uint64_t")] {
+        let mut p = leaf(Arm64, arm(&[word, 0xd65f03c0]));
+        assert_signature(&p, &[ty], ty);
+        let text = code(&mut p);
+        assert!(text.contains(&format!("return ({ty})arg0;")), "{text}");
+    }
+}
+
+#[test]
+fn conditional_arithmetic_captures_call_results_once() {
+    // BL / CMP W0,#0 / CNEG W0,W0,MI
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x7100001f, 0x5a805400, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "uint32_t"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "uint32_t");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("? -((uint32_t)call_value_1000) : call_value_1000"),
+        "{text}"
+    );
+}
