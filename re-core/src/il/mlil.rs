@@ -715,6 +715,33 @@ pub(super) fn eliminate_unused_definitions(
         return;
     }
 
+    // In a straight-line leaf, an unversioned scalar read is the input,
+    // never a later definition. After propagating a register swap, retaining
+    // those copies would overwrite one input before reading the other.
+    let scalar_leaf = fp_return
+        .and_then(super::lifter_arm64::scalar_bits)
+        .is_some()
+        && func.instructions.iter().flat_map(|i| &i.stmts).all(|s| {
+            !matches!(
+                s,
+                MlilStmt::Call { .. } | MlilStmt::Jump { .. } | MlilStmt::BranchIf { .. }
+            )
+        });
+    let final_fp = if scalar_leaf {
+        func.instructions
+            .iter()
+            .rev()
+            .flat_map(|i| i.stmts.iter().rev())
+            .find_map(|s| match s {
+                MlilStmt::Assign { dest, .. } if Some(dest.name.as_str()) == fp_return => {
+                    Some(dest.clone())
+                }
+                _ => None,
+            })
+    } else {
+        None
+    };
+
     let mut used: HashSet<SsaVar> = HashSet::new();
     for inst in &func.instructions {
         for stmt in &inst.stmts {
@@ -759,6 +786,11 @@ pub(super) fn eliminate_unused_definitions(
                 // copy. It can become dead when a call consumes a whole pair.
                 let copy = matches!(src, MlilExpr::Var(_))
                     || matches!(src, MlilExpr::Cast { operand, .. } if matches!(operand.as_ref(), MlilExpr::Var(_)));
+                if scalar_leaf && matches!(src, MlilExpr::Var(_))
+                    && super::lifter_arm64::scalar_bits(&dest.name).is_some()
+                {
+                    return used.contains(dest) || (implicit_return && final_fp.as_ref() == Some(dest));
+                }
                 ((implicit_return || !copy)
                     && matches!(
                         dest.name.as_str(),
