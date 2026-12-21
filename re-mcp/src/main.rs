@@ -314,6 +314,11 @@ fn collect_ssa_vars(func: &re_core::il::mlil::MlilFunction) -> Vec<serde_json::V
                     walk_expr(a, addr, map);
                 }
             }
+            MlilExpr::Select(args) => {
+                for op in args.as_ref() {
+                    walk_expr(op, addr, map);
+                }
+            }
             MlilExpr::VectorOp { operands, .. } => {
                 for op in operands {
                     walk_expr(op, addr, map);

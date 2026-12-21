@@ -57,6 +57,7 @@ fn visit(e: &mut E, f: &mut impl FnMut(&mut String)) -> bool {
         }
         E::Global(..) | E::Const(_) => true,
         E::Cast { operand, .. } | E::UnaryOp { operand, .. } => visit(operand, f),
+        E::Select(args) => args.iter_mut().all(|arg| visit(arg, f)),
         E::BinOp { left, right, .. } => visit(left, f) && visit(right, f),
         E::Call { target, args } => visit(target, f) && args.iter_mut().all(|arg| visit(arg, f)),
         E::Deref { .. }

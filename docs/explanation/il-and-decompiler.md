@@ -212,6 +212,40 @@ limits. With masked exceptions, x86-64 returns the signed minimum or
 unsigned maximum for an invalid conversion. For example, truncating
 `-0.5` to an unsigned integer yields zero on both architectures.
 
+#### AArch64 floating-point comparisons and selection
+
+For scalar `FCMP` and `FCMPE`, the decompiler follows the condition flags
+to `B.cond`, `CSET` and `FCSEL` in the same basic block. The comparison
+accepts two single-precision or two double-precision registers, or a
+register and zero. `FCSEL` preserves the precision of the selected
+values. `CSET` produces 0 or 1 in a 32-bit or 64-bit unsigned register.
+
+A comparison is unordered when either operand is NaN. The condition
+determines whether that outcome counts as true.
+
+| Condition | Generated C | True for unordered inputs |
+| --- | --- | --- |
+| `eq` / `ne` | `a == b` / `a != b` | No / Yes |
+| `mi`, `lo`, `cc` | `a < b` | No |
+| `pl`, `hs`, `cs` | `!(a < b)` | Yes |
+| `ls` / `hi` | `a <= b` / `!(a <= b)` | No / Yes |
+| `ge` / `lt` | `a >= b` / `!(a >= b)` | No / Yes |
+| `gt` / `le` | `a > b` / `!(a > b)` | No / Yes |
+| `vs` / `vc` | `isunordered(a, b)` / `!isunordered(a, b)` | Yes / No |
+
+For example, `fcmp d0, d1` followed by `fcsel d0, d0, d1, lt` yields
+`!(d0 >= d1) ? d0 : d1`. With a NaN in either input this selects
+`d0`. Equal signed zeros select `d1`, preserving its sign. Reversing
+a branch negates the entire predicate so unordered inputs still follow
+the original path.
+
+Recovery stops at calls, unknown instructions, control-flow boundaries,
+flag updates and writes to either compared register or an alias.
+The output models values with ordinary IEEE floating-point semantics.
+It omits exception flags and traps, including the signaling difference
+between `FCMP` and `FCMPE`. Half-precision and conditional comparisons
+(`FCCMP` and `FCCMPE`) remain unsupported.
+
 #### Scalar rounding
 
 Rounding to an integral `float` or `double` preserves the input precision.

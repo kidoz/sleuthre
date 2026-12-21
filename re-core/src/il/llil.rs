@@ -33,6 +33,8 @@ pub enum LlilExpr {
     /// A scalar floating-point move or arithmetic result. Packed SIMD
     /// operations use VectorOp even when they share the same register.
     Float { bits: u8, operand: ExprId },
+    /// Conditional value [predicate, true value, false value].
+    Select([ExprId; 3]),
     /// A flag condition (e.g. result of a comparison).
     Flag(FlagCondition),
     /// SIMD vector operation.
@@ -235,6 +237,18 @@ impl fmt::Display for VectorOpKind {
     }
 }
 
+/// Ordered relations plus the unordered outcome. Logical negation is
+/// independent of the relation because either operand may be NaN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FloatRelation {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Unordered,
+}
+
 /// Binary operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BinOp {
@@ -267,6 +281,13 @@ pub enum BinOp {
     CmpUle,
     CmpUgt,
     CmpUge,
+    /// Raw AArch64 NZCV comparison, before a condition code is applied.
+    FloatFlags(u8),
+    FloatCmp {
+        bits: u8,
+        relation: FloatRelation,
+        negated: bool,
+    },
 }
 
 /// Integer format explicitly selected by a scalar conversion instruction.
@@ -381,8 +402,12 @@ pub enum FlagCondition {
     Sgt,
     /// Sign flag set
     Neg,
+    /// Sign flag clear
+    NonNegative,
     /// Overflow flag set
     Overflow,
+    /// Overflow flag clear
+    NoOverflow,
 }
 
 /// An LLIL statement — the unit of execution.
@@ -532,6 +557,20 @@ impl LlilFunction {
 impl fmt::Display for BinOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            BinOp::FloatFlags(_) => "fcmp",
+            BinOp::FloatCmp {
+                relation, negated, ..
+            } => {
+                let name = match relation {
+                    FloatRelation::Eq => "eq",
+                    FloatRelation::Lt => "lt",
+                    FloatRelation::Le => "le",
+                    FloatRelation::Gt => "gt",
+                    FloatRelation::Ge => "ge",
+                    FloatRelation::Unordered => "unordered",
+                };
+                return write!(f, "f{}{}", if *negated { "not_" } else { "" }, name);
+            }
             BinOp::Add => "+",
             BinOp::Sub => "-",
             BinOp::Mul => "*",
@@ -573,7 +612,9 @@ impl fmt::Display for FlagCondition {
             FlagCondition::Sge => ">=",
             FlagCondition::Sgt => ">",
             FlagCondition::Neg => "neg",
+            FlagCondition::NonNegative => "nonnegative",
             FlagCondition::Overflow => "overflow",
+            FlagCondition::NoOverflow => "no_overflow",
         };
         write!(f, "{}", s)
     }

@@ -79,6 +79,12 @@ impl Expressions {
                     self.sites.insert((site, path), addrs.clone());
                 }
             }
+            MlilExpr::Select(args) => {
+                self.track(site, path * 2, &args[0], defs);
+                self.track(site, path * 4 + 2, &args[1], defs);
+                self.track(site, path * 4 + 3, &args[2], defs);
+                self.merge_children(site, path * 2 + 1);
+            }
             MlilExpr::BinOp { left, right, .. } => {
                 self.track(site, path * 2, left, defs);
                 self.track(site, path * 2 + 1, right, defs);
@@ -88,6 +94,10 @@ impl Expressions {
             | MlilExpr::UnaryOp { operand: addr, .. } => self.track(site, path * 2, addr, defs),
             _ => {}
         }
+        self.merge_children(site, path);
+    }
+
+    fn merge_children(&mut self, site: u64, path: u64) {
         // Folding can replace this entire subtree with a literal. Retain the
         // contributing definitions on the parent even if its children vanish.
         for child in [path * 2, path * 2 + 1] {

@@ -144,6 +144,11 @@ impl DefUse {
                     self.collect_uses(a, site);
                 }
             }
+            MlilExpr::Select(operands) => {
+                for o in operands.as_ref() {
+                    self.collect_uses(o, site);
+                }
+            }
             MlilExpr::VectorOp { operands, .. } => {
                 for o in operands {
                     self.collect_uses(o, site);

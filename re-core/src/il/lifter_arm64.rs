@@ -1,5 +1,7 @@
 //! ARM64 (AArch64) lifter: converts native instructions to LLIL.
 
+mod conditions;
+
 use crate::disasm::Instruction;
 use crate::il::llil::*;
 
@@ -25,6 +27,11 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
         });
     }
 
+    if instructions.iter().any(|i| {
+        i.mnemonic.eq_ignore_ascii_case("fcmp") || i.mnemonic.eq_ignore_ascii_case("fcmpe")
+    }) {
+        conditions::resolve(&mut func);
+    }
     func
 }
 
@@ -231,6 +238,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "mvn" => lift_unary(func, UnaryOp::Not, &ops_raw),
 
         // --- Comparison / test ---
+        "fcmp" | "fcmpe" => conditions::compare(func, &ops_raw).into_iter().collect(),
         "cmp" => lift_cmp(func, &ops_raw),
         "tst" => lift_tst(func, &ops_raw),
 
@@ -503,7 +511,9 @@ fn parse_condition(cond: &str) -> Option<FlagCondition> {
         "lo" | "cc" => Some(FlagCondition::Ult),
         "ls" => Some(FlagCondition::Ule),
         "mi" => Some(FlagCondition::Neg),
+        "pl" => Some(FlagCondition::NonNegative),
         "vs" => Some(FlagCondition::Overflow),
+        "vc" => Some(FlagCondition::NoOverflow),
         _ => None,
     }
 }
@@ -1619,6 +1629,111 @@ mod tests {
                     [LlilStmt::Unimplemented { .. }]
                 ),
                 "{mn} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn float_comparison_cannot_cross_clobbers_or_an_incoming_branch() {
+        for (mn, args) in [
+            ("cmp", "x0, x1"),
+            ("adds", "x2, x0, x1"),
+            ("bl", "#0x2000"),
+            ("unknown", ""),
+            ("fmov", "s0, s2"),
+            ("fmov", "d1, d2"),
+            ("fadd", "v0.2d, v1.2d, v2.2d"),
+            ("b", "#0x1008"),
+            ("b.eq", "#0x1008"),
+        ] {
+            let ins = [
+                make_insn(0x1000, "fcmp", "d0, d1"),
+                make_insn(0x1004, mn, args),
+                make_insn(0x1008, "fcsel", "d0, d0, d1, lt"),
+            ];
+            let il = lift_function("t", 0x1000, &ins);
+            assert!(
+                matches!(
+                    il.instructions[2].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn} {args}"
+            );
+        }
+        for (mn, args) in [
+            ("cbz", "x0, #0x1008"),
+            ("tbz", "x0, #1, #0x1008"),
+            ("tbnz", "w1, #3, 0x1008"),
+        ] {
+            let ins = [
+                make_insn(0x1000, mn, args),
+                make_insn(0x1004, "fcmp", "d0, d1"),
+                make_insn(0x1008, "cset", "w0, eq"),
+            ];
+            let il = lift_function("t", 0x1000, &ins);
+            assert!(
+                matches!(
+                    il.instructions[2].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn}"
+            );
+        }
+        let gap = [
+            make_insn(0, "fcmp", "d0, d1"),
+            make_insn(8, "cset", "x0, ne"),
+        ];
+        let il = lift_function("t", 0, &gap);
+        assert!(matches!(
+            il.instructions[1].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
+    }
+
+    #[test]
+    fn float_comparison_accepts_multiple_consumers_and_rejects_invalid_forms() {
+        let ins = [
+            make_insn(0, "fcmp", "s0, #0.00000000"),
+            make_insn(4, "mov", "x8, x9"),
+            make_insn(8, "cset", "w2, cc"),
+            make_insn(12, "fcsel", "d4, d2, d3, cs"),
+            make_insn(16, "b.vc", "#24"),
+        ];
+        let il = lift_function("t", 0, &ins);
+        assert!(
+            !il.instructions
+                .iter()
+                .flat_map(|i| &i.stmts)
+                .any(|s| matches!(s, LlilStmt::Unimplemented { .. }))
+        );
+        assert_eq!(
+            il.exprs
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    LlilExpr::BinOp {
+                        op: BinOp::FloatCmp { bits: 32, .. },
+                        ..
+                    }
+                ))
+                .count(),
+            3
+        );
+        for (cmp, select) in [
+            ("s0, d1", "s0, s0, s1, eq"),
+            ("h0, h1", "s0, s0, s1, ne"),
+            ("d0, #1.0", "d0, d0, d1, lo"),
+            ("d0, d1", "d0, s0, d1, eq"),
+            ("d0, d1", "d0, d0, d1, bogus"),
+        ] {
+            let ins = [make_insn(0, "fcmp", cmp), make_insn(4, "fcsel", select)];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(
+                    il.instructions[1].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{cmp} {select}"
             );
         }
     }

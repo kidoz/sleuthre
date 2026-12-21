@@ -32,6 +32,8 @@ pub enum HlilExpr {
         left: Box<HlilExpr>,
         right: Box<HlilExpr>,
     },
+    /// Conditional value [predicate, true value, false value].
+    Select(Box<[HlilExpr; 3]>),
     UnaryOp {
         op: crate::il::llil::UnaryOp,
         operand: Box<HlilExpr>,
@@ -484,6 +486,9 @@ pub fn mlil_to_hlil_expr(expr: &MlilExpr) -> HlilExpr {
             target: Box::new(mlil_to_hlil_expr(target)),
             args: args.iter().map(mlil_to_hlil_expr).collect(),
         },
+        MlilExpr::Select(args) => {
+            HlilExpr::Select(Box::new(args.each_ref().map(mlil_to_hlil_expr)))
+        }
         MlilExpr::VectorOp {
             kind,
             element_type,
@@ -1198,6 +1203,70 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             write_child(w, addr, 0, false);
             w.write("))");
         }
+        HlilExpr::Select(args) => {
+            if parent_prec > 0 {
+                w.write("(");
+            }
+            write_child(w, &args[0], 1, false);
+            w.write(" ? ");
+            // Reserve the right subtree for the two values so that each
+            // operand has a distinct expression path.
+            let prev = w.path;
+            w.path = if prev == 0 || prev >= 1 << 62 {
+                0
+            } else {
+                prev * 2 + 1
+            };
+            write_child(w, &args[1], 0, false);
+            w.write(" : ");
+            write_child(w, &args[2], 0, true);
+            w.path = prev;
+            if parent_prec > 0 {
+                w.write(")");
+            }
+        }
+        HlilExpr::BinOp {
+            op:
+                BinOp::FloatCmp {
+                    relation,
+                    negated,
+                    bits,
+                },
+            left,
+            right,
+        } => {
+            use crate::il::llil::FloatRelation::*;
+            let unordered = *relation == Unordered;
+            let invert = *negated && *relation != Eq;
+            let wrap = !unordered && (invert || parent_prec >= 7);
+            if invert {
+                w.write("!");
+            }
+            if unordered {
+                w.needs_math = true;
+                w.write("isunordered(");
+            } else if wrap {
+                w.write("(");
+            }
+            write_child(w, left, 8, false);
+            w.write(match relation {
+                Eq if *negated => " != ",
+                Eq => " == ",
+                Lt => " < ",
+                Le => " <= ",
+                Gt => " > ",
+                Ge => " >= ",
+                Unordered => ", ",
+            });
+            if matches!(right.as_ref(), HlilExpr::Const(0)) {
+                w.write(if *bits == 32 { "0.0f" } else { "0.0" });
+            } else {
+                write_child(w, right, 8, true);
+            }
+            if unordered || wrap {
+                w.write(")");
+            }
+        }
         HlilExpr::BinOp { op, left, right } => {
             let start = w.code.text.len();
             let prec = op_precedence(op);
@@ -1399,7 +1468,9 @@ fn op_precedence(op: &BinOp) -> u8 {
         | BinOp::FDiv => 10,
         BinOp::Add | BinOp::Sub | BinOp::FAdd | BinOp::FSub => 9,
         BinOp::Shl | BinOp::Shr | BinOp::Sar => 8,
-        BinOp::CmpEq
+        BinOp::FloatFlags(_)
+        | BinOp::FloatCmp { .. }
+        | BinOp::CmpEq
         | BinOp::CmpNe
         | BinOp::CmpLt
         | BinOp::CmpLe

@@ -62,6 +62,8 @@ pub enum MlilExpr {
         left: Box<MlilExpr>,
         right: Box<MlilExpr>,
     },
+    /// Conditional value [predicate, true value, false value].
+    Select(Box<[MlilExpr; 3]>),
     UnaryOp {
         op: UnaryOp,
         operand: Box<MlilExpr>,
@@ -215,6 +217,9 @@ fn lower_expr(llil_func: &LlilFunction, id: ExprId) -> MlilExpr {
                 version: 0,
             })
         }
+        llil::LlilExpr::Select(args) => {
+            MlilExpr::Select(Box::new(args.map(|id| lower_expr(llil_func, id))))
+        }
         llil::LlilExpr::VectorOp {
             kind,
             element_type,
@@ -249,7 +254,10 @@ fn flag_condition_to_binop(cond: FlagCondition) -> Option<BinOp> {
         FlagCondition::Ule => BinOp::CmpUle,
         FlagCondition::Ugt => BinOp::CmpUgt,
         FlagCondition::Uge => BinOp::CmpUge,
-        FlagCondition::Neg | FlagCondition::Overflow => return None,
+        FlagCondition::Neg
+        | FlagCondition::NonNegative
+        | FlagCondition::Overflow
+        | FlagCondition::NoOverflow => return None,
     })
 }
 
@@ -523,6 +531,11 @@ fn rename_uses(expr: &mut MlilExpr, current: &HashMap<String, u32>) {
                 rename_uses(a, current);
             }
         }
+        MlilExpr::Select(operands) => {
+            for o in operands.as_mut() {
+                rename_uses(o, current);
+            }
+        }
         MlilExpr::VectorOp { operands, .. } => {
             for o in operands {
                 rename_uses(o, current);
@@ -535,6 +548,7 @@ fn rename_uses(expr: &mut MlilExpr, current: &HashMap<String, u32>) {
 /// Constant folding: simplify expressions with known constant operands.
 pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
     match expr {
+        MlilExpr::Select(args) => MlilExpr::Select(Box::new(args.each_ref().map(fold_constants))),
         MlilExpr::Cast {
             signed,
             bits,
@@ -672,6 +686,11 @@ fn collect_ssavars_in_expr(expr: &MlilExpr, used: &mut std::collections::HashSet
             collect_ssavars_in_expr(target, used);
             for a in args {
                 collect_ssavars_in_expr(a, used);
+            }
+        }
+        MlilExpr::Select(operands) => {
+            for o in operands.as_ref() {
+                collect_ssavars_in_expr(o, used);
             }
         }
         MlilExpr::VectorOp { operands, .. } => {
@@ -878,6 +897,11 @@ fn substitute_values(expr: &mut MlilExpr, values: &HashMap<SsaVar, MlilExpr>, ch
             substitute_values(target, values, changed);
             for a in args {
                 substitute_values(a, values, changed);
+            }
+        }
+        MlilExpr::Select(operands) => {
+            for o in operands.as_mut() {
+                substitute_values(o, values, changed);
             }
         }
         MlilExpr::VectorOp { operands, .. } => {
@@ -1198,6 +1222,11 @@ fn collect_used_vars_expr(expr: &MlilExpr, used: &mut std::collections::HashSet<
             collect_used_vars_expr(target, used);
             for a in args {
                 collect_used_vars_expr(a, used);
+            }
+        }
+        MlilExpr::Select(operands) => {
+            for op in operands.as_ref() {
+                collect_used_vars_expr(op, used);
             }
         }
         MlilExpr::VectorOp { operands, .. } => {

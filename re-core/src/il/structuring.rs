@@ -148,6 +148,7 @@ fn mlil_uses_vector_ops(mlil: &MlilFunction) -> bool {
     fn expr_has_vector(expr: &crate::il::mlil::MlilExpr) -> bool {
         use crate::il::mlil::MlilExpr;
         match expr {
+            MlilExpr::Select(args) => args.iter().any(expr_has_vector),
             MlilExpr::VectorOp { .. } => true,
             MlilExpr::BinOp { left, right, .. } => expr_has_vector(left) || expr_has_vector(right),
             MlilExpr::UnaryOp { operand, .. } => expr_has_vector(operand),
@@ -502,6 +503,13 @@ fn collect_reads_from_expr(expr: &MlilExpr) -> Vec<String> {
             let mut reads = collect_reads_from_expr(target);
             for arg in args {
                 reads.extend(collect_reads_from_expr(arg));
+            }
+            reads
+        }
+        MlilExpr::Select(operands) => {
+            let mut reads = Vec::new();
+            for op in operands.as_ref() {
+                reads.extend(collect_reads_from_expr(op));
             }
             reads
         }
@@ -1416,6 +1424,11 @@ fn lift_stack_refs_in_expr(
             }
         }
         HlilExpr::AddrOf(inner) => lift_stack_refs_in_expr(inner, stack_map),
+        HlilExpr::Select(operands) => {
+            for op in operands.as_mut() {
+                lift_stack_refs_in_expr(op, stack_map);
+            }
+        }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {
                 lift_stack_refs_in_expr(op, stack_map);
@@ -1525,6 +1538,11 @@ fn resolve_symbols_in_expr(expr: &mut HlilExpr, symbols: &HashMap<u64, String>) 
             }
         }
         HlilExpr::AddrOf(inner) => resolve_symbols_in_expr(inner, symbols),
+        HlilExpr::Select(operands) => {
+            for op in operands.as_mut() {
+                resolve_symbols_in_expr(op, symbols);
+            }
+        }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {
                 resolve_symbols_in_expr(op, symbols);
@@ -1687,6 +1705,11 @@ fn resolve_globals_in_expr(expr: &mut HlilExpr, types: &TypeManager) {
         HlilExpr::ArrayAccess { base, index } => {
             resolve_globals_in_expr(base, types);
             resolve_globals_in_expr(index, types);
+        }
+        HlilExpr::Select(operands) => {
+            for op in operands.as_mut() {
+                resolve_globals_in_expr(op, types);
+            }
         }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {
@@ -1941,6 +1964,11 @@ fn infer_types_in_expr(
         }
         HlilExpr::UnaryOp { operand, .. } => infer_types_in_expr(operand, inferred_types, types),
         HlilExpr::AddrOf(inner) => infer_types_in_expr(inner, inferred_types, types),
+        HlilExpr::Select(operands) => {
+            for op in operands.as_ref() {
+                infer_types_in_expr(op, inferred_types, types);
+            }
+        }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {
                 infer_types_in_expr(op, inferred_types, types);
@@ -2044,6 +2072,11 @@ fn collect_ssa_vars_expr(expr: &HlilExpr, found: &mut HashSet<String>) {
             }
         }
         HlilExpr::AddrOf(inner) => collect_ssa_vars_expr(inner, found),
+        HlilExpr::Select(operands) => {
+            for op in operands.as_ref() {
+                collect_ssa_vars_expr(op, found);
+            }
+        }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {
                 collect_ssa_vars_expr(op, found);
@@ -2343,6 +2376,15 @@ fn negate_branch_condition(mut cond: HlilExpr) -> HlilExpr {
 
     if let HlilExpr::BinOp { op, .. } = &mut cond
         && let Some(inverse) = match op {
+            BinOp::FloatCmp {
+                bits,
+                relation,
+                negated,
+            } => Some(BinOp::FloatCmp {
+                bits: *bits,
+                relation: *relation,
+                negated: !*negated,
+            }),
             BinOp::CmpEq => Some(BinOp::CmpNe),
             BinOp::CmpNe => Some(BinOp::CmpEq),
             BinOp::CmpLt => Some(BinOp::CmpGe),
@@ -3583,6 +3625,11 @@ fn collect_offset_accesses_expr(expr: &HlilExpr, out: &mut HashMap<String, HashS
             collect_offset_accesses_expr(base, out);
             collect_offset_accesses_expr(index, out);
         }
+        HlilExpr::Select(operands) => {
+            for o in operands.as_ref() {
+                collect_offset_accesses_expr(o, out);
+            }
+        }
         HlilExpr::VectorOp { operands, .. } => {
             for o in operands {
                 collect_offset_accesses_expr(o, out);
@@ -3881,6 +3928,11 @@ fn fold_field_accesses_expr(
         HlilExpr::ArrayAccess { base, index } => {
             fold_field_accesses_expr(base, type_info, inferred_types, types, struct_ptrs);
             fold_field_accesses_expr(index, type_info, inferred_types, types, struct_ptrs);
+        }
+        HlilExpr::Select(operands) => {
+            for op in operands.as_mut() {
+                fold_field_accesses_expr(op, type_info, inferred_types, types, struct_ptrs);
+            }
         }
         HlilExpr::VectorOp { operands, .. } => {
             for op in operands {

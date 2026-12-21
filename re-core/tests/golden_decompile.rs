@@ -958,3 +958,38 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_float_comparison_preserves_nan_and_signed_zero() {
+    use re_core::analysis::functions::CallingConvention as CC;
+    let arm = |name: &str, words: &[u32]| {
+        let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
+        common::code(&mut p).replace("sub_1000", name)
+    };
+    let source = [
+        arm("pick_lt", &[0x1e612000, 0x1e61bc00, 0xd65f03c0]),
+        arm("pick_mi", &[0x1e212000, 0x1e214c00, 0xd65f03c0]),
+        arm("pick_vs", &[0x1e612000, 0x1e636c40, 0xd65f03c0]),
+        arm(
+            "branch_lt",
+            &[0x1e612000, 0x5400004b, 0x1e604020, 0xd65f03c0],
+        ),
+        arm("unordered_zero", &[0x1e602018, 0x1a9f77e0, 0xd65f03c0]),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (!isnan(pick_lt(NAN, 1)) || pick_mi(NAN, 1) != 1) return 1;
+    if (pick_lt(2, NAN) != 2 || !isnan(pick_mi(2, NAN))) return 2;
+    if (pick_vs(3, NAN, 5, 6) != 5 || pick_vs(-INFINITY, INFINITY, 5, 6) != 6) return 3;
+    if (signbit(pick_lt(-0.0, 0.0)) || !signbit(pick_mi(0.0f, -0.0f))) return 4;
+    if (!isnan(branch_lt(NAN, 1)) || branch_lt(3, 1) != 1 || branch_lt(-2, 1) != -2) return 5;
+    if (!unordered_zero(NAN) || unordered_zero(-0.0) || unordered_zero(INFINITY)) return 6;
+    return 0;
+}
+"#,
+    );
+}
