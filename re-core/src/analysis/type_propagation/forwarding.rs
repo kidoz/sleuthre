@@ -481,6 +481,7 @@ pub(crate) fn forwarding<'s>(
             blocks.run(i, &mut state, Some(&mut report), &mut budget, &signature)?;
         }
     }
+    report.floats.finish_predicates();
     if report.incomplete {
         report.results.clear();
         report.call_exits.clear();

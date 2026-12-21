@@ -1425,15 +1425,16 @@ fn float_comparison_alone_or_conflicting_widths_do_not_prove_a_return() {
     }
 }
 
+// Each bit answers a consumer for its corresponding NZCV literal,
+// in AArch64 condition-code order.
+const CONDITION_MASKS: [u16; 14] = [
+    0xf0f0, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555, 0x0c0c, 0xf3f3, 0xaa55, 0x55aa,
+    0x0a05, 0xf5fa,
+];
+
 #[test]
 fn conditional_float_comparison_checks_every_fallback_and_condition() {
-    // Each bit in a mask answers the consumer for the corresponding
-    // NZCV literal, in the architecture's condition-code order.
-    let masks = [
-        0xf0f0u16, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555, 0x0c0c, 0xf3f3, 0xaa55,
-        0x55aa, 0x0a05, 0xf5fa,
-    ];
-    for (cc, mask) in masks.into_iter().enumerate() {
+    for (cc, mask) in CONDITION_MASKS.into_iter().enumerate() {
         // CSET encodes the opposite condition in bits 15:12.
         let cset = 0x1a9f07e0 | (((cc as u32) ^ 1) << 12);
         for nzcv in 0..16 {
@@ -1511,6 +1512,100 @@ fn conditional_float_comparison_negates_branch_and_retains_first_input() {
     let text = code(&mut p);
     assert!(
         text.contains("if (!isunordered(d0, d1) || !(d2 > d3))") && text.contains("return d0;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn conditional_integer_comparison_checks_every_fallback_and_condition() {
+    // CMP W0,W1 / CCMP or CCMN W2,W3,#nzcv,EQ / CSET W0,cc.
+    for (cc, mask) in CONDITION_MASKS.into_iter().enumerate() {
+        let cset = 0x1a9f07e0 | (((cc as u32) ^ 1) << 12);
+        for nzcv in 0..16 {
+            for op in [0x7a430040, 0x3a430040] {
+                let mut p = leaf(Arm64, arm(&[0x6b01001f, op | nzcv, cset, 0xd65f03c0]));
+                assert_signature(&p, &["uint32_t"; 4], "uint32_t");
+                let text = code(&mut p);
+                let prefix = if mask & (1 << nzcv) == 0 {
+                    "return (uint32_t)arg0 == (uint32_t)arg1 && "
+                } else {
+                    "return (uint32_t)arg0 != (uint32_t)arg1 || "
+                };
+                assert!(text.contains(prefix), "cc={cc} nzcv={nzcv} {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_integer_comparison_keeps_register_width_and_parameter_order() {
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x7100001f, 0xfa411000, 0x1a9f17e0, 0xd65f03c0]),
+    );
+    assert_signature(&p, &["uint64_t"; 2], "uint32_t");
+    let text = code(&mut p);
+    assert!(
+        text.contains("(uint32_t)arg0 != (uint32_t)0 && (uint64_t)arg0 == (uint64_t)arg1"),
+        "{text}"
+    );
+
+    // FCMP D0,D1 / CCMN X0,X1,#0,MI / FCSEL D0,D0,D1,VS
+    let mut mixed = leaf(
+        Arm64,
+        arm(&[0x1e612000, 0xba414000, 0x1e616c00, 0xd65f03c0]),
+    );
+    assert_signature(
+        &mixed,
+        &["uint64_t", "uint64_t", "double", "double"],
+        "double",
+    );
+    let text = code(&mut mixed);
+    assert!(
+        text.contains("d0 < d1 && sleuthre_cmn64_vs(arg0, arg1) ? d0 : d1"),
+        "{text}"
+    );
+    propagate(&mut mixed);
+    assert_eq!(text, code(&mut mixed));
+
+    let mut manual = signature(4, "double");
+    for i in [1, 3] {
+        manual.parameters[i].type_ref = parse_type_str("uint64_t");
+    }
+    mixed
+        .types
+        .function_signatures
+        .insert(ENTRY, manual.clone());
+    propagate(&mut mixed);
+    let saved = &mixed.types.function_signatures[&ENTRY];
+    assert_eq!(saved.source, SignatureSource::Manual);
+    assert_eq!(saved.parameters.len(), manual.parameters.len());
+    for (a, b) in saved.parameters.iter().zip(&manual.parameters) {
+        assert_eq!(a.type_ref, b.type_ref);
+    }
+    let text = code(&mut mixed);
+    assert!(
+        text.contains("p0 < p2 && sleuthre_cmn64_vs(p1, p3) ? p0 : p2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn conditional_integer_comparison_consumes_a_call_once() {
+    // BL / CMP W0,#0 / CCMN W0,#1,#0,NE / CSET W0,HS
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x7100001f, 0x3a411800, 0x1a9f37e0, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "uint32_t"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "uint32_t");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("sleuthre_cmn32_hs(call_value_1000, 1)"),
         "{text}"
     );
 }

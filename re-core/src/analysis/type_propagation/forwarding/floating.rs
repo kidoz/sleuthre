@@ -93,6 +93,7 @@ pub(crate) struct Evidence {
     pub operands: BTreeMap<Transfer, BTreeMap<String, Value>>,
     pub reads: BTreeSet<(Location, u8)>,
     pub integer_reads: BTreeSet<(usize, ConversionInt)>,
+    predicate_widths: BTreeMap<usize, u8>,
     pub zero_extended: BTreeSet<Transfer>,
     pub integer_exits: BTreeSet<ConversionInt>,
     pub missing_integer_exit: bool,
@@ -107,6 +108,25 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
+    // Wn and Xn can both read the same input. Keep the widest observed
+    // register and let each comparison narrow its own operands.
+    pub(super) fn finish_predicates(&mut self) {
+        for (&slot, &bits) in &self.predicate_widths {
+            if !self
+                .integer_reads
+                .iter()
+                .any(|&(i, ty)| i == slot && ty.bits() >= bits)
+            {
+                let kind = if bits == 32 {
+                    ConversionInt::U32
+                } else {
+                    ConversionInt::U64
+                };
+                self.integer_reads.insert((slot, kind));
+            }
+        }
+    }
+
     pub fn result_bits(&self) -> Option<u8> {
         let bits = self.exits.values().next()?.bits;
         (self.exits.values().any(|l| l.origin != Origin::Retained)
@@ -130,6 +150,23 @@ impl Evidence {
                 }
                 _ => loc == location,
             }),
+            // AAPCS uses independent register banks. With no prototype,
+            // order contiguous GP inputs before FP inputs for mixed tests.
+            None if !self.predicate_widths.is_empty() && abi.ret_reg == "x0" => {
+                let Location::Register(name) = location else {
+                    return None;
+                };
+                let count = self.integer_reads.last()?.0 + 1;
+                if count > abi.arg_regs.len()
+                    || !(0..count).all(|i| self.integer_reads.iter().any(|&(s, _)| s == i))
+                {
+                    return None;
+                }
+                abi.arg_regs
+                    .iter()
+                    .position(|&reg| reg == name)
+                    .or_else(|| index(name).map(|i| count + i))
+            }
             None => match location {
                 Location::Register(name) => index(name),
                 Location::Stack(n) => {
@@ -475,6 +512,47 @@ impl super::State<'_> {
         }
     }
 
+    // Integer predicates use raw register bits. Signed comparisons cast
+    // locally, so the same input can also be used in a carry test.
+    fn predicate_integer(
+        &self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        site: Transfer,
+        id: usize,
+        bits: u8,
+        report: &mut Evidence,
+    ) {
+        let Some(E::Reg(reg)) = il.exprs.get(id) else {
+            return;
+        };
+        let name = Layout::new(abi).canonical(reg);
+        let Some(values) = self.regs.get(&name) else {
+            return;
+        };
+        let Some(&v) = values.first().filter(|_| values.len() == 1) else {
+            return;
+        };
+        if let Some(slot) = v.input() {
+            let width = match v {
+                Value::Integer { bits, .. } => bits,
+                _ => bits,
+            };
+            report
+                .predicate_widths
+                .entry(slot)
+                .and_modify(|previous| *previous = (*previous).max(width))
+                .or_insert(width);
+        }
+        // Keep the zero extension of a W-register copy when a later
+        // comparison or selection reads its full X-register alias.
+        if matches!(v, Value::Call { .. })
+            || (bits == 64 && matches!(v, Value::Integer { width: 32, .. }))
+        {
+            report.operands.entry(site).or_default().insert(name, v);
+        }
+    }
+
     fn read_predicate(
         &self,
         abi: AbiRegisters,
@@ -495,6 +573,13 @@ impl super::State<'_> {
             return Some(PredicateInputs {
                 first_lane: a.first_lane.or(b.first_lane),
             });
+        }
+        if let BinOp::IntCmp { bits, .. } = op {
+            if let Some(r) = report {
+                self.predicate_integer(abi, il, site, left, bits, r);
+                self.predicate_integer(abi, il, site, right, bits, r);
+            }
+            return Some(PredicateInputs::default());
         }
         let BinOp::FloatCmp { bits, .. } = op else {
             return None;
@@ -521,10 +606,27 @@ impl super::State<'_> {
         src: usize,
         mut report: Option<&mut Evidence>,
     ) -> Option<ConversionInt> {
+        if let E::Zx { bits, operand } = *il.exprs.get(src)?
+            && let E::Select([predicate, yes, no]) = *il.exprs.get(operand)?
+        {
+            self.read_predicate(abi, il, site, predicate, report.as_deref_mut())?;
+            if let Some(r) = report {
+                self.predicate_integer(abi, il, site, yes, bits, r);
+                self.predicate_integer(abi, il, site, no, bits, r);
+            }
+            return Some(if bits == 32 {
+                ConversionInt::U32
+            } else {
+                ConversionInt::U64
+            });
+        }
         if matches!(
             il.exprs.get(src),
             Some(E::BinOp {
-                op: BinOp::FloatCmp { .. } | BinOp::LogicalAnd | BinOp::LogicalOr,
+                op: BinOp::IntCmp { .. }
+                    | BinOp::FloatCmp { .. }
+                    | BinOp::LogicalAnd
+                    | BinOp::LogicalOr,
                 ..
             })
         ) {

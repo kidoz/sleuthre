@@ -26,6 +26,7 @@ fn bind_scalar_inputs(expr: &mut MlilExpr, bind: &mut impl FnMut(&mut MlilExpr))
             bind_scalar_inputs(left, bind);
             bind_scalar_inputs(right, bind);
         }
+        MlilExpr::Cast { operand, .. } => bind_scalar_inputs(operand, bind),
         MlilExpr::Select(args) => {
             for arg in args.as_mut() {
                 bind_scalar_inputs(arg, bind);
@@ -373,8 +374,17 @@ impl BranchCalls {
                     | MlilStmt::Store { value: src, .. } = &mut *stmt
                 {
                     let mut bind = |expr: &mut MlilExpr| {
-                        if let MlilExpr::Var(reg) = expr
-                            && let Some(&v @ Value::Call { callee, .. }) = reads.get(&reg.name)
+                        let MlilExpr::Var(reg) = expr else { return };
+                        let Some(&v) = reads.get(&reg.name) else {
+                            return;
+                        };
+                        if let Value::Integer { width: 32, .. } = v {
+                            *expr = MlilExpr::Cast {
+                                signed: false,
+                                bits: 32,
+                                operand: Box::new(MlilExpr::Var(reg.clone())),
+                            };
+                        } else if let Value::Call { callee, .. } = v
                             && let Some(sig) = types.function_signatures.get(&callee)
                             && let Some(name) =
                                 plan.capture(&BTreeSet::from([v]), &sig.return_type, types, entry)
