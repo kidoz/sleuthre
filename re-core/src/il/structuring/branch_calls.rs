@@ -11,6 +11,15 @@ use crate::il::llil::{LlilFunction, LlilStmt};
 use crate::il::mlil::VER_UNKNOWN;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+// A rounded integer conversion wraps the source in both a rounding
+// operation and a guarded cast. Bind the input inside both operations.
+fn scalar_operand(mut expr: &mut MlilExpr) -> &mut MlilExpr {
+    while let MlilExpr::UnaryOp { operand, .. } = expr {
+        expr = operand;
+    }
+    expr
+}
+
 pub(super) fn stack_input(slot: usize) -> String {
     format!("__stack_input_{slot}")
 }
@@ -359,8 +368,7 @@ impl BranchCalls {
                             bind(left);
                             bind(right);
                         }
-                        MlilExpr::UnaryOp { operand, .. } => bind(operand),
-                        _ => bind(src),
+                        _ => bind(scalar_operand(src)),
                     }
                 }
                 if let Some((name, ty)) = spills.get(&transfer)
@@ -398,9 +406,8 @@ impl BranchCalls {
                             .and_then(input_name),
                     };
                     let load = match src {
-                        MlilExpr::UnaryOp { operand, .. } => operand.as_mut(),
                         MlilExpr::BinOp { right, .. } => right.as_mut(),
-                        _ => src,
+                        _ => scalar_operand(src),
                     };
                     if let Some(name) = name
                         && matches!(load, MlilExpr::Load { .. })

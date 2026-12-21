@@ -428,6 +428,13 @@ impl super::State<'_> {
             operand,
         } = *il.exprs.get(src)?
         {
+            let operand = match *il.exprs.get(operand)? {
+                E::UnaryOp {
+                    op: UnaryOp::Round { bits: width, .. },
+                    operand,
+                } if width == bits => operand,
+                _ => operand,
+            };
             self.read_scalar(abi, il, site, operand, bits, report)?;
             return Some(integer);
         }
@@ -464,6 +471,12 @@ impl super::State<'_> {
                 E::BinOp { left, right, .. } => {
                     read(*left, bits)?;
                     read(*right, bits)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::Round { bits: width, .. },
+                    operand,
+                } if *width == bits => {
+                    read(*operand, bits)?;
                 }
                 E::UnaryOp {
                     op: UnaryOp::ToDouble,

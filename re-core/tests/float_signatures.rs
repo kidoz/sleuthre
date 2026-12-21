@@ -873,11 +873,11 @@ fn x64_conversions_distinguish_truncation_from_rounding() {
             assert!(text.contains(&format!("return ({dst})({src})")), "{text}");
         }
     }
-    // CVTSD2SI uses the current rounding mode. FCVTNS rounds to nearest.
-    // The third operand of FCVTZS selects a fixed-point scale.
+    // Packed vectors and scaled conversions cannot use the scalar rules.
     for (arch, body) in [
-        (X86_64, vec![0xf2, 0x0f, 0x2d, 0xc0, 0xc3]),
-        (Arm64, arm(&[0x1e600000, 0xd65f03c0])),
+        (X86_64, vec![0x66, 0x0f, 0x3a, 0x09, 0xc0, 3, 0xc3]),
+        (X86_64, vec![0x62, 0xf3, 0xf5, 0x08, 0x0b, 0xc0, 0x12, 0xc3]),
+        (Arm64, arm(&[0x4e618800, 0xd65f03c0])),
         (Arm64, arm(&[0x1e58f800, 0xd65f03c0])),
     ] {
         let mut p = leaf(arch, body);
@@ -1083,5 +1083,143 @@ fn conversion_after_a_word_write_distinguishes_zero_and_sign_extension() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn arm64_rounding_preserves_the_scalar_type_or_integer_destination() {
+    // FRINTN, FRINTA, FRINTM, FRINTP, FRINTZ, FRINTI, FRINTX.
+    for (word, function) in [
+        (0x1e644000, "sleuthre_roundeven_f64"),
+        (0x1e664000, "round"),
+        (0x1e654000, "floor"),
+        (0x1e64c000, "ceil"),
+        (0x1e65c000, "trunc"),
+        (0x1e67c000, "nearbyint"),
+        (0x1e674000, "nearbyint"),
+    ] {
+        let mut p = leaf(Arm64, arm(&[word, 0xd65f03c0]));
+        assert_signature(&p, &["double"], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("return {function}(d0);")) && text.contains("#include <math.h>"),
+            "{text}"
+        );
+    }
+
+    for (word, function) in [
+        (0x1e200000, "sleuthre_roundeven_f32"),
+        (0x1e240000, "roundf"),
+        (0x1e300000, "floorf"),
+        (0x1e280000, "ceilf"),
+    ] {
+        for (flags, ty) in [
+            (0, "int32_t"),
+            (1 << 16, "uint32_t"),
+            (1 << 31, "int64_t"),
+            ((1 << 31) | (1 << 16), "uint64_t"),
+        ] {
+            let mut p = leaf(Arm64, arm(&[word | flags, 0xd65f03c0]));
+            assert_signature(&p, &["float"], ty);
+            let text = code(&mut p);
+            assert!(
+                text.contains(&format!("return sleuthre_fcvtz_f32_{ty}({function}(s0));")),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn x64_rounding_immediates_override_or_follow_mxcsr() {
+    for imm in 0..16u8 {
+        let function = if imm & 4 != 0 {
+            "nearbyint"
+        } else {
+            ["sleuthre_roundeven_f64", "floor", "ceil", "trunc"][usize::from(imm & 3)]
+        };
+        // The middle VEX source only supplies the upper lanes.
+        for bytes in [
+            vec![0x66, 0x0f, 0x3a, 0x0b, 0xc0, imm, 0xc3],
+            vec![0xc4, 0xe3, 0x71, 0x0b, 0xc0, imm, 0xc3],
+            vec![0x62, 0xf3, 0xf5, 0x08, 0x0b, 0xc0, imm, 0xc3],
+        ] {
+            let mut p = leaf(X86_64, bytes);
+            assert_signature(&p, &["double"], "double");
+            let text = code(&mut p);
+            assert!(
+                text.contains(&format!("return {function}(xmm0);")) && !text.contains("xmm1"),
+                "{imm} {text}"
+            );
+        }
+    }
+    // EVEX embedded rounding takes priority over MXCSR.
+    for (control, expr) in [
+        (0x18, "sleuthre_roundeven_f64(xmm0)"),
+        (0x38, "floor(xmm0)"),
+        (0x58, "ceil(xmm0)"),
+        (0x78, "xmm0"),
+    ] {
+        let mut p = leaf(X86_64, vec![0x62, 0xf1, 0xff, control, 0x79, 0xc0, 0xc3]);
+        assert_signature(&p, &["double"], "uint64_t");
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("return sleuthre_cvtt_f64_uint64_t({expr});")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn rounding_binds_spilled_and_returned_values_once() {
+    // movsd [rsp-8],xmm0; cvtsd2si eax,[rsp-8]
+    let mut p = leaf(
+        X86_64,
+        vec![
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xf2, 0x0f, 0x2d, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    );
+    assert_signature(&p, &["double"], "int32_t");
+    let text = code(&mut p);
+    assert!(
+        text.contains("return sleuthre_cvtt_f64_int32_t(nearbyint(xmm0));")
+            && !text.contains("var_s"),
+        "{text}"
+    );
+
+    for (arch, bytes, expr) in [
+        (
+            Arm64,
+            arm(&[0x94000010, 0x1e640000, 0xd65f03c0]),
+            "round(call_value_1000)",
+        ),
+        (
+            X86_64,
+            vec![0xe8, 59, 0, 0, 0, 0xf2, 0x0f, 0x2d, 0xc0, 0xc3],
+            "nearbyint(call_value_1000)",
+        ),
+    ] {
+        let mut p = leaf(arch, bytes);
+        p.types
+            .function_signatures
+            .insert(LEAF, signature(0, "double"));
+        propagate(&mut p);
+        assert_signature(&p, &[], "int32_t");
+        let output = p.decompile_at(&p.disassembler().unwrap(), ENTRY).unwrap();
+        assert_eq!(
+            output.text.matches("sub_1040(").count(),
+            1,
+            "{}",
+            output.text
+        );
+        assert!(output.text.contains(expr), "{}", output.text);
+        assert!(
+            output
+                .annotations
+                .iter()
+                .any(|a| output.text.get(a.start..a.end) == Some("sub_1040"))
+        );
+        propagate(&mut p);
+        assert_eq!(output.text, code(&mut p));
     }
 }
