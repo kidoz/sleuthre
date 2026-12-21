@@ -1,5 +1,7 @@
 //! Scalar register provenance. Packed writes, other widths and unknown
 //! calls kill the lane, including writes through a wider vector alias.
+mod bit_branch;
+
 use super::stack::{Layout, Stack, Stored};
 use super::{AbiRegisters, E, LlilFunction, Transfer, Value, Values};
 use crate::analysis::abi::{ScalarLocation as Location, float_bits};
@@ -125,6 +127,8 @@ pub(crate) struct Evidence {
     pub zero_extended: BTreeSet<Transfer>,
     pub integer_exits: BTreeSet<ConversionInt>,
     pub missing_integer_exit: bool,
+    pub retained_integer: Option<u64>,
+    pub bit_update: Option<(u64, u8)>,
     pub loads: BTreeMap<Transfer, ScalarLoad>,
     pub stores: BTreeMap<Transfer, PrimitiveType>,
     pub outgoing: BTreeMap<(u64, usize), Transfer>,

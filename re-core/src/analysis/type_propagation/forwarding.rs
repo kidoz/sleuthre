@@ -499,6 +499,9 @@ pub(crate) fn forwarding<'s>(
             blocks.run(i, &mut state, Some(&mut report), &mut budget, &signature)?;
         }
     }
+    if abi.ret_reg == "x0" {
+        report.floats.bit_branch_result(il, abi);
+    }
     report.floats.finish_predicates();
     if report.incomplete {
         report.results.clear();

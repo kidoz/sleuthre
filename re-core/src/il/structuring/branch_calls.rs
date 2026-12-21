@@ -296,6 +296,11 @@ impl BranchCalls {
             }
         }
         let mut result_reg = abi.ret_reg;
+        if let Some(exit) = report.floats.retained_integer
+            && caller.is_some_and(|sig| register_type(&sig.return_type))
+        {
+            plan.retained.insert(exit, abi.ret_reg);
+        }
         if let Some(bits) = fp_result
             && caller.and_then(|sig| float_bits(&sig.return_type)) == Some(bits)
             && let Some(reg) = abi.float_register(0, bits)
@@ -343,6 +348,24 @@ impl BranchCalls {
 
         for inst in &mut mlil.instructions {
             let site = inst.address;
+            if let Some((address, bits)) = report.floats.bit_update
+                && address == site
+                && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
+            {
+                // Use unsigned arithmetic even for signed prototypes. A W
+                // write also clears the upper half of a wider return value.
+                let narrow = |expr: &mut MlilExpr| {
+                    *expr = MlilExpr::Cast {
+                        signed: false,
+                        bits,
+                        operand: Box::new(std::mem::replace(expr, MlilExpr::Const(0))),
+                    };
+                };
+                if let MlilExpr::BinOp { left, .. } = src {
+                    narrow(left);
+                }
+                narrow(src);
+            }
             // Only rewrite the transfer that supplied the evidence. Keep
             // the other lane and any base writeback in instruction order.
             for (index, stmt) in inst.stmts.iter_mut().enumerate() {
@@ -819,7 +842,7 @@ impl BranchCalls {
                 };
             }
             // Supply the implicit input at an exit where a conditional
-            // write may have left the original FP argument in place.
+            // write may have left the original argument in place.
             if let Some(reg) = self.retained.get(&inst.address)
                 && matches!(inst.stmts.as_slice(), [MlilStmt::Return])
             {

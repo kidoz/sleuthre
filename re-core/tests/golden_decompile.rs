@@ -1247,3 +1247,54 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_bit_branch_guards_and_loops_preserve_register_widths() {
+    let arm = arm_comparisons;
+    const RET: u32 = 0xd65f03c0;
+    let indicator = |name, branch| arm(name, &[branch, 0x52800000, RET, 0x52800020, RET]);
+    let source = [
+        indicator("clear31", 0x36f80060),
+        indicator("set63", 0xb7f80060),
+        // The bit mask coincides with the entry address (0x1000).
+        indicator("set12", 0x37600060),
+        // cmp x0,x1; tbz x0,#63,...; cset w0,eq
+        arm(
+            "keep_flags",
+            &[0xeb01001f, 0xb6f80060, 0x1a9f17e0, RET, 0x52800020, RET],
+        ),
+        arm("pick_float", &[0xb7f80040, 0x1e604020, RET]),
+        arm("pick_word", &[0xb6f80040, 0x2a0103e0, RET]),
+        arm("narrow_add", &[0xb6000040, 0x11000400, RET]),
+        arm("guarded_move", &[0x36080040, 0x52800020, RET]),
+        // Backward TBZ/TBNZ and forward guards with a separate back edge.
+        arm("increment_until_set", &[0x11000400, 0x361fffe0, RET]),
+        arm("decrement_until_clear", &[0xf1000400, 0x371fffe0, RET]),
+        arm("round_down", &[0x36000060, 0x51000400, 0x17fffffe, RET]),
+        arm(
+            "increment_if_clear",
+            &[0x37180060, 0xb1000400, 0x17fffffe, RET],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    uint64_t high = UINT64_C(1) << 63;
+    if (!clear31(0x7fffffff) || clear31(0x80000000u)) return 1;
+    if (set63(high - 1) || !set63(high) || set12(4095) || !set12(4096)) return 2;
+    if (!keep_flags(high, high) || keep_flags(high, 0) || !keep_flags(1, 0)) return 3;
+    if (pick_float(high, 3, 5) != 3 || pick_float(0, 3, 5) != 5) return 4;
+    if (pick_word(high, 7) != 7 || pick_word(high - 1, 7) != high - 1) return 5;
+    if (narrow_add(UINT64_MAX) != 0 || narrow_add(high) != high) return 6;
+    if (guarded_move(8) != 8 || guarded_move(10) != 1) return 7;
+    if (increment_until_set(UINT32_MAX) != 8 || increment_until_set(8) != 9) return 8;
+    if (decrement_until_clear(9) != 7 || decrement_until_clear(0) != UINT64_MAX - 8) return 9;
+    if (round_down(5) != 4 || round_down(6) != 6) return 10;
+    if (increment_if_clear(0) != 8 || increment_if_clear(UINT64_MAX) != UINT64_MAX) return 11;
+    return 0;
+}
+"#,
+    );
+}
