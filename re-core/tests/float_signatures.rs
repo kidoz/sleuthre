@@ -759,3 +759,329 @@ fn arm64_pair_rejects_overlaps_and_unknown_writes() {
         }
     }
 }
+
+#[test]
+fn arm64_integer_conversions_keep_width_signedness_and_precision() {
+    for (flags, int) in [
+        (0, "int32_t"),
+        (1 << 16, "uint32_t"),
+        (1 << 31, "int64_t"),
+        (1 << 31 | 1 << 16, "uint64_t"),
+    ] {
+        for (precision, fp) in [(0, "float"), (1 << 22, "double")] {
+            // SCVTF/UCVTF and FCVTZS/FCVTZU with W0/X0 and S0/D0.
+            let flags = flags | precision;
+            let mut p = leaf(Arm64, arm(&[0x1e220000 | flags, 0xd65f03c0]));
+            assert_signature(&p, &[int], fp);
+            let text = code(&mut p);
+            assert!(
+                text.contains(&format!("return ({fp})({int})arg0;")),
+                "{text}"
+            );
+
+            let mut p = leaf(Arm64, arm(&[0x1e380000 | flags, 0xd65f03c0]));
+            assert_signature(&p, &[fp], int);
+            let output = p.decompile_at(&p.disassembler().unwrap(), ENTRY).unwrap();
+            let text = &output.text;
+            assert!(
+                text.contains("if (x != x) return 0;")
+                    && text.contains("return sleuthre_fcvtz_")
+                    && text.contains(&format!("return ({int})x;")),
+                "{text}"
+            );
+            let start = text.find(" sub_1000(").unwrap() - int.len();
+            assert!(
+                output
+                    .annotations
+                    .iter()
+                    .any(|a| a.start == start && text.get(a.start..a.end) == Some(int)),
+                "{text}"
+            );
+            let report = p.signature_evidence.clone();
+            propagate(&mut p);
+            assert_eq!(report, p.signature_evidence);
+            assert_eq!(text, &code(&mut p));
+        }
+    }
+}
+
+#[test]
+fn x64_conversions_distinguish_truncation_from_rounding() {
+    for (cc, bytes, src, dst) in [
+        (
+            CC::SysVAmd64,
+            vec![0xf3, 0x0f, 0x2a, 0xc7],
+            "int32_t",
+            "float",
+        ),
+        (
+            CC::Win64,
+            vec![0xf2, 0x48, 0x0f, 0x2a, 0xc1],
+            "int64_t",
+            "double",
+        ),
+        (
+            CC::SysVAmd64,
+            vec![0xc5, 0xfb, 0x2a, 0xc7],
+            "int32_t",
+            "double",
+        ),
+        (
+            CC::SysVAmd64,
+            vec![0x62, 0xf1, 0xff, 0x08, 0x7b, 0xc7],
+            "uint64_t",
+            "double",
+        ),
+        (
+            CC::SysVAmd64,
+            vec![0xf2, 0x48, 0x0f, 0x2c, 0xc0],
+            "double",
+            "int64_t",
+        ),
+        (CC::Win64, vec![0xf3, 0x0f, 0x2c, 0xc0], "float", "int32_t"),
+        (
+            CC::SysVAmd64,
+            vec![0xc5, 0xfb, 0x2c, 0xc0],
+            "double",
+            "int32_t",
+        ),
+        (
+            CC::Win64,
+            vec![0x62, 0xf1, 0x7e, 0x08, 0x78, 0xc0],
+            "float",
+            "uint32_t",
+        ),
+    ] {
+        let mut bytes = bytes;
+        bytes.push(0xc3);
+        let mut p = fixture(X86_64, cc, bytes, 0);
+        assert_signature(&p, &[src], dst);
+        let text = code(&mut p);
+        if dst.ends_with("_t") {
+            assert!(
+                text.contains("return sleuthre_cvtt_")
+                    && text.contains(if dst.starts_with('u') {
+                        "UINT32_MAX"
+                    } else if dst == "int32_t" {
+                        "INT32_MIN"
+                    } else {
+                        "INT64_MIN"
+                    }),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains(&format!("return ({dst})({src})")), "{text}");
+        }
+    }
+    // CVTSD2SI uses the current rounding mode. FCVTNS rounds to nearest.
+    // The third operand of FCVTZS selects a fixed-point scale.
+    for (arch, body) in [
+        (X86_64, vec![0xf2, 0x0f, 0x2d, 0xc0, 0xc3]),
+        (Arm64, arm(&[0x1e600000, 0xd65f03c0])),
+        (Arm64, arm(&[0x1e58f800, 0xd65f03c0])),
+    ] {
+        let mut p = leaf(arch, body);
+        assert!(!p.types.function_signatures.contains_key(&ENTRY));
+        assert!(!code(&mut p).contains("sleuthre_"));
+    }
+}
+
+#[test]
+fn conversions_preserve_intermediates_and_consume_a_call_once() {
+    for (arch, body, src, dst, temp) in [
+        (
+            Arm64,
+            arm(&[0x1e380008, 0x1e620100, 0xd65f03c0]),
+            "float",
+            "double",
+            "int32_t",
+        ),
+        (
+            Arm64,
+            arm(&[0x9e620000, 0x9e780000, 0xd65f03c0]),
+            "int64_t",
+            "int64_t",
+            "double",
+        ),
+        (
+            X86_64,
+            vec![
+                0xf2, 0x48, 0x0f, 0x2c, 0xc0, 0xf3, 0x48, 0x0f, 0x2a, 0xc0, 0xc3,
+            ],
+            "double",
+            "float",
+            "int64_t",
+        ),
+    ] {
+        let mut p = leaf(arch, body);
+        assert_signature(&p, &[src], dst);
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("    {temp} ")) && text.contains("sleuthre_"),
+            "{text}"
+        );
+    }
+
+    for (arch, body, src, dst) in [
+        (
+            Arm64,
+            arm(&[0x94000010, 0x9e630000, 0xd65f03c0]),
+            "uint64_t",
+            "double",
+        ),
+        (
+            Arm64,
+            arm(&[0x94000010, 0x1e780000, 0xd65f03c0]),
+            "double",
+            "int32_t",
+        ),
+        (
+            X86_64,
+            vec![0xe8, 59, 0, 0, 0, 0xf3, 0x0f, 0x2a, 0xc0, 0xc3],
+            "int32_t",
+            "float",
+        ),
+        (
+            X86_64,
+            vec![0xe8, 59, 0, 0, 0, 0xf3, 0x48, 0x0f, 0x2c, 0xc0, 0xc3],
+            "float",
+            "int64_t",
+        ),
+    ] {
+        let mut p = leaf(arch, body);
+        p.types.function_signatures.insert(LEAF, signature(0, src));
+        propagate(&mut p);
+        assert_signature(&p, &[], dst);
+        let text = code(&mut p);
+        assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("{dst} sub_1000(void)"))
+                && text.contains("call_value_1000")
+                && text.contains("return "),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn conversion_inputs_survive_copies_stack_slots_and_vector_zeroing() {
+    for bytes in [
+        // xorps xmm0,xmm0; cvtsi2sd xmm0,edi
+        vec![0x0f, 0x57, 0xc0, 0xf2, 0x0f, 0x2a, 0xc7, 0xc3],
+        // mov eax,edi; cvtsi2sd xmm0,eax
+        vec![0x89, 0xf8, 0xf2, 0x0f, 0x2a, 0xc0, 0xc3],
+        // mov [rsp-8],edi; cvtsi2sd xmm0,dword ptr [rsp-8]
+        vec![
+            0x89, 0x7c, 0x24, 0xf8, 0xf2, 0x0f, 0x2a, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ] {
+        let mut p = leaf(X86_64, bytes);
+        assert_signature(&p, &["int32_t"], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains("return (double)(int32_t)dst;") && !text.contains(" = "),
+            "{text}"
+        );
+    }
+
+    for (arch, bytes, ty) in [
+        (Arm64, arm(&[0x1e780008, 0x2a0803e0, 0xd65f03c0]), "double"),
+        (
+            X86_64,
+            vec![0xf3, 0x0f, 0x2c, 0xc8, 0x89, 0xc8, 0xc3],
+            "float",
+        ),
+        (
+            X86_64,
+            vec![
+                0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xf2, 0x0f, 0x2c, 0x44, 0x24, 0xf8, 0xc3,
+            ],
+            "double",
+        ),
+    ] {
+        let mut p = leaf(arch, bytes);
+        assert_signature(&p, &[ty], "int32_t");
+        let text = code(&mut p);
+        assert!(
+            text.contains("return ") && !text.contains("int64_t") && !text.contains("var_s"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn conversion_into_a_call_keeps_the_integer_input() {
+    let mut p = leaf(
+        X86_64,
+        vec![0xf2, 0x0f, 0x2a, 0xc7, 0xe8, 55, 0, 0, 0, 0xc3],
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(1, "double"));
+    propagate(&mut p);
+    assert_signature(&p, &["int32_t"], "double");
+    let text = code(&mut p);
+    assert!(
+        text.contains("(double)(int32_t)dst") && text.contains("sub_1040(xmm0);"),
+        "{text}"
+    );
+}
+
+#[test]
+fn conflicting_integer_conversions_or_clobbers_do_not_prove_a_return() {
+    for (arch, bytes) in [
+        // test edi,edi; je unsigned; cvttsd2si eax,xmm0; ret; vcvttsd2usi eax,xmm0; ret
+        (
+            X86_64,
+            vec![
+                0x85, 0xff, 0x74, 5, 0xf2, 0x0f, 0x2c, 0xc0, 0xc3, 0x62, 0xf1, 0x7f, 0x08, 0x78,
+                0xc0, 0xc3,
+            ],
+        ),
+        // fcvtzu x0,d0; mov x0,x1; ret
+        (Arm64, arm(&[0x9e790000, 0xaa0103e0, 0xd65f03c0])),
+        // A 32-bit store does not prove a 64-bit conversion input.
+        (
+            X86_64,
+            vec![
+                0x89, 0x7c, 0x24, 0xf8, 0xf2, 0x48, 0x0f, 0x2a, 0x44, 0x24, 0xf8, 0xc3,
+            ],
+        ),
+    ] {
+        let p = leaf(arch, bytes);
+        if let Some(sig) = p.types.function_signatures.get(&ENTRY) {
+            assert_eq!(sig.return_type, parse_type_str("void"), "{sig:?}");
+        }
+    }
+}
+
+#[test]
+fn conversion_after_a_word_write_distinguishes_zero_and_sign_extension() {
+    for (prefix, ty) in [
+        (vec![0x89, 0xf8], "uint32_t"),
+        (vec![0x48, 0x63, 0xc7], "int32_t"),
+    ] {
+        // mov eax,edi or movsxd rax,edi; cvtsi2sd xmm0,rax
+        let mut bytes = prefix;
+        bytes.extend([0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0xc3]);
+        let mut p = leaf(X86_64, bytes);
+        assert_signature(&p, &[ty], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("double sub_1000({ty} dst)"))
+                && text.contains("return (double)"),
+            "{text}"
+        );
+        if ty == "uint32_t" {
+            let mut manual = signature(1, "double");
+            manual.parameters[0].type_ref = parse_type_str("int32_t");
+            p.types.function_signatures.insert(ENTRY, manual);
+            propagate(&mut p);
+            let text = code(&mut p);
+            assert!(
+                text.contains("int32_t p0") && text.contains("(double)(uint32_t)p0"),
+                "{text}"
+            );
+        }
+    }
+}

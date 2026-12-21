@@ -5,6 +5,7 @@ use crate::il::llil::{LlilExpr as E, LlilFunction, LlilStmt as S};
 use stack::{Layout, Stack, Stored};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+pub(crate) use floating::ScalarLoad;
 mod floating;
 mod integer;
 mod stack;
@@ -71,6 +72,7 @@ impl Forwarding {
 #[derive(Clone, Default)]
 struct State<'a> {
     floats: floating::Registers,
+    converted: HashMap<String, crate::il::llil::ConversionInt>,
     stack: Stack<'a>,
     regs: HashMap<String, Values>,
     // x0 is also the first incoming argument. A bare ret is insufficient.
@@ -80,6 +82,10 @@ struct State<'a> {
 impl State<'_> {
     fn merge(&mut self, other: &Self) -> bool {
         let mut changed = self.wrote_result && !other.wrote_result;
+        let n = self.converted.len();
+        self.converted
+            .retain(|name, kind| other.converted.get(name) == Some(kind));
+        changed |= n != self.converted.len();
         changed |= self.floats.merge(&other.floats);
         changed |= self.stack.merge(&other.stack);
         self.wrote_result &= other.wrote_result;
@@ -171,15 +177,20 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                 }
                 match stmt {
                     S::SetReg { dest, src } => {
+                        let reg = layout.canonical(dest);
                         if matches!(self.abi.ret_reg, "rax" | "x0") {
-                            state.floats.assign(
+                            let converted = state.assign_scalar(
                                 self.abi,
                                 self.il,
-                                (transfer, &state.stack),
+                                transfer,
                                 dest,
                                 *src,
                                 record.as_deref_mut().map(|r| &mut r.floats),
                             );
+                            state.converted.remove(&reg);
+                            if let Some(kind) = converted {
+                                state.converted.insert(reg.clone(), kind);
+                            }
                         }
                         if self.abi.ret_reg == "x0"
                             && let Some(report) = record.as_deref_mut()
@@ -187,7 +198,6 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                         {
                             report.restores.insert(transfer, saved);
                         }
-                        let reg = layout.canonical(dest);
                         let copy = state.assignment(layout, self.il, dest, &reg, *src);
                         if let Some(report) = record.as_deref_mut()
                             && let Some((values, true)) = &copy
@@ -222,6 +232,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                         let old = std::mem::take(&mut state.regs);
                         let old_fp = std::mem::take(&mut state.floats);
                         state.floats.clear();
+                        state.converted.clear();
                         state.wrote_result = false;
                         if let E::Const(callee) = *self.il.exprs.get(*target)?
                             && let Some(out) = (self.callee_abi)(site, callee)
@@ -278,6 +289,13 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                     }
                     S::Return => {
                         if let Some(report) = record {
+                            if state.wrote_result
+                                && let Some(&kind) = state.converted.get(self.abi.ret_reg)
+                            {
+                                report.floats.integer_exits.insert(kind);
+                            } else {
+                                report.floats.missing_integer_exit = true;
+                            }
                             if let Some(lane) = state.floats.result()
                                 && !state.wrote_result
                             {
@@ -378,6 +396,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
         // A truncated function has a path with no observed return.
         if let Some(report) = record {
             report.floats.bad_exit = true;
+            report.floats.missing_integer_exit = true;
             report.incomplete = true;
         }
         Some([None, None])

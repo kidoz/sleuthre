@@ -5,7 +5,7 @@ use super::{
     TypeRef, register_type, resolve_abi,
 };
 use crate::analysis::abi::{ScalarLocation, float_bits};
-use crate::analysis::type_propagation::forwarding::{Transfer, Value, forwarding};
+use crate::analysis::type_propagation::forwarding::{ScalarLoad, Transfer, Value, forwarding};
 use crate::arch::Architecture;
 use crate::il::llil::{LlilFunction, LlilStmt};
 use crate::il::mlil::VER_UNKNOWN;
@@ -172,6 +172,7 @@ impl BranchCalls {
             && report.floats.loads.is_empty()
             && report.floats.calls.is_empty()
             && report.floats.operands.is_empty()
+            && report.floats.zero_extended.is_empty()
             && fp_result.is_none()
             && report.stack_loads.is_empty()
             && report.stack_arguments.is_empty()
@@ -227,8 +228,8 @@ impl BranchCalls {
                     .iter()
                     .flat_map(|i| &i.stmts)
                     .any(|s| matches!(s, MlilStmt::Call { .. }));
-            let siblings = report.floats.loads.values().filter_map(|(_, store)| {
-                let (addr, index) = (*store)?;
+            let siblings = report.floats.loads.values().filter_map(|load| {
+                let (addr, index) = load.store()?;
                 let sibling = (addr, index ^ 1);
                 (leaf && report.private_stores.contains(&sibling)).then_some(sibling)
             });
@@ -236,7 +237,7 @@ impl BranchCalls {
                 .floats
                 .loads
                 .values()
-                .filter_map(|(_, s)| *s)
+                .filter_map(ScalarLoad::store)
                 .chain(siblings)
                 .chain(
                     report
@@ -255,18 +256,13 @@ impl BranchCalls {
                         }),
                 )
             {
-                if let Some(lane) = report.floats.stores.get(&store) {
-                    let ty = if lane.bits == 32 {
-                        crate::types::PrimitiveType::F32
-                    } else {
-                        crate::types::PrimitiveType::F64
-                    };
+                if let Some(ty) = report.floats.stores.get(&store) {
                     let name = match store {
                         (addr, 0) => format!("fp_spill_{addr:x}"),
                         (addr, index) => format!("fp_spill_{addr:x}_{index}"),
                     };
                     if !caller.is_some_and(|sig| sig.parameters.iter().any(|p| p.name == name)) {
-                        spills.insert(store, (name, TypeRef::Primitive(ty)));
+                        spills.insert(store, (name, TypeRef::Primitive(ty.clone())));
                     }
                 }
             }
@@ -325,6 +321,20 @@ impl BranchCalls {
                     plan.bound_stack = true;
                     continue;
                 }
+                // Copy propagation can erase the 32-bit move. Keep its
+                // zero extension even for a manually signed parameter.
+                if report.floats.zero_extended.contains(&transfer)
+                    && let MlilStmt::Assign {
+                        src:
+                            MlilExpr::UnaryOp {
+                                op: crate::il::llil::UnaryOp::FromInt { integer, .. },
+                                ..
+                            },
+                        ..
+                    } = stmt
+                {
+                    *integer = crate::il::llil::ConversionInt::U32;
+                }
                 // Scalar arithmetic may consume the result more than once.
                 // Refer to one captured producer at its original call site.
                 if let Some(reads) = report.floats.operands.get(&transfer)
@@ -367,13 +377,15 @@ impl BranchCalls {
                     plan.spills.insert(name.clone(), ty.clone());
                     plan.bound_stack = true;
                 }
-                if let Some(&(lane, store)) = report.floats.loads.get(&transfer)
+                if let Some(&source) = report.floats.loads.get(&transfer)
                     && let MlilStmt::Assign { src, .. } = stmt
                 {
-                    let name = if let Some(store) = store {
-                        spills.get(&store).map(|(name, _)| name.clone())
-                    } else {
-                        lane.input()
+                    let name = match source {
+                        ScalarLoad::Spill(store) => {
+                            spills.get(&store).map(|(name, _)| name.clone())
+                        }
+                        ScalarLoad::Input(lane) => lane
+                            .input()
                             .and_then(|location| {
                                 report.floats.slot(abi, incoming.as_deref(), location)
                             })
@@ -383,7 +395,7 @@ impl BranchCalls {
                                     .and_then(|p| float_bits(&p.type_ref))
                                     == Some(lane.bits)
                             })
-                            .and_then(input_name)
+                            .and_then(input_name),
                     };
                     let load = match src {
                         MlilExpr::UnaryOp { operand, .. } => operand.as_mut(),

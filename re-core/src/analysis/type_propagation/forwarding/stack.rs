@@ -279,6 +279,26 @@ impl<'a> Stack<'a> {
         Some(Values::from([Value::Input(input)]))
     }
 
+    pub fn integer_spill(
+        &self,
+        il: &LlilFunction,
+        addr: usize,
+        size: u8,
+    ) -> Option<(Value, Transfer)> {
+        if !self.private(il, addr, size) {
+            return None;
+        }
+        let (Stored::Integer(values), Some(store), width) =
+            self.cells.get(&self.address(il, addr)?)?
+        else {
+            return None;
+        };
+        if *width != size || values.len() != 1 {
+            return None;
+        }
+        Some((*values.first()?, *store))
+    }
+
     pub fn float_load(
         &self,
         layout: Layout,

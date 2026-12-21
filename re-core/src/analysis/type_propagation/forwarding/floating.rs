@@ -3,8 +3,8 @@
 use super::stack::{Layout, Stack, Stored};
 use super::{AbiRegisters, E, LlilFunction, Transfer, Value, Values};
 use crate::analysis::abi::{ScalarLocation as Location, float_bits};
-use crate::il::llil::UnaryOp;
-use crate::types::FunctionSignature;
+use crate::il::llil::{ConversionInt, UnaryOp};
+use crate::types::{FunctionSignature, PrimitiveType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn index(name: &str) -> Option<usize> {
@@ -60,12 +60,31 @@ pub(super) struct Registers {
     lanes: BTreeMap<usize, Lane>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarLoad {
+    Input(Lane),
+    Spill(Transfer),
+}
+
+impl ScalarLoad {
+    pub fn store(&self) -> Option<Transfer> {
+        match self {
+            Self::Spill(store) => Some(*store),
+            Self::Input(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Evidence {
     pub operands: BTreeMap<Transfer, BTreeMap<String, Value>>,
     pub reads: BTreeSet<(Location, u8)>,
-    pub loads: BTreeMap<Transfer, (Lane, Option<Transfer>)>,
-    pub stores: BTreeMap<Transfer, Lane>,
+    pub integer_reads: BTreeSet<(usize, ConversionInt)>,
+    pub zero_extended: BTreeSet<Transfer>,
+    pub integer_exits: BTreeSet<ConversionInt>,
+    pub missing_integer_exit: bool,
+    pub loads: BTreeMap<Transfer, ScalarLoad>,
+    pub stores: BTreeMap<Transfer, PrimitiveType>,
     pub outgoing: BTreeMap<(u64, usize), Transfer>,
     pub calls: BTreeMap<u64, (u64, Vec<Option<Value>>)>,
     pub exits: BTreeMap<u64, Lane>,
@@ -179,70 +198,16 @@ impl Registers {
         };
         let lane = self.operand(abi, name, bits, site, report.as_deref_mut())?;
         if let Some(r) = report {
-            r.stores.insert(site, lane);
+            r.stores.insert(
+                site,
+                if bits == 32 {
+                    PrimitiveType::F32
+                } else {
+                    PrimitiveType::F64
+                },
+            );
         }
         Some(lane)
-    }
-
-    pub fn assign(
-        &mut self,
-        abi: AbiRegisters,
-        il: &LlilFunction,
-        instruction: (Transfer, &Stack<'_>),
-        dest: &str,
-        src: usize,
-        mut report: Option<&mut Evidence>,
-    ) {
-        let Some(i) = index(dest) else { return };
-        let (site, stack) = instruction;
-        let next = (|| {
-            let E::Float { bits, operand } = *il.exprs.get(src)? else {
-                return None;
-            };
-            let mut read = |id, width| match il.exprs.get(id)? {
-                E::Reg(name) => self.operand(abi, name, width, site, report.as_deref_mut()),
-                E::Load { addr, size } if *size == width / 8 => {
-                    let (lane, store) = stack.float_load(Layout::new(abi), il, *addr, width)?;
-                    if let Some(r) = report.as_deref_mut() {
-                        r.loads.insert(site, (lane, store));
-                        if let Some(loc) = lane.input() {
-                            r.reads.insert((loc, width));
-                        }
-                    }
-                    Some(lane)
-                }
-                _ => None,
-            };
-            match il.exprs.get(operand)? {
-                E::Reg(_) | E::Load { .. } => return read(operand, bits),
-                E::BinOp { left, right, .. } => {
-                    read(*left, bits)?;
-                    read(*right, bits)?;
-                }
-                E::UnaryOp {
-                    op: UnaryOp::ToDouble,
-                    operand,
-                } if bits == 64 => {
-                    read(*operand, 32)?;
-                }
-                E::UnaryOp {
-                    op: UnaryOp::ToFloat,
-                    operand,
-                } if bits == 32 => {
-                    read(*operand, 64)?;
-                }
-                _ => return None,
-            }
-            Some(Lane {
-                bits,
-                origin: Origin::Computed,
-            })
-        })();
-        self.defined |= 1 << i;
-        self.lanes.remove(&i);
-        if let Some(lane) = next {
-            self.lanes.insert(i, lane);
-        }
     }
 
     pub fn result(&self) -> Option<Lane> {
@@ -332,5 +297,204 @@ impl Registers {
         report.layout = Some(incoming);
         report.calls.insert(site, (callee, args));
         Some(())
+    }
+}
+
+impl super::State<'_> {
+    /// Record the type required at the input, without equating it to
+    /// the floating-point type produced by the instruction.
+    fn integer_source(
+        &mut self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        id: usize,
+        integer: ConversionInt,
+        site: Transfer,
+        report: Option<&mut Evidence>,
+    ) -> Option<()> {
+        let reg = match il.exprs.get(id)? {
+            E::Const(_) => return Some(()),
+            E::Load { addr, size } if *size == integer.bits() / 8 => {
+                let (value, store) = self.stack.integer_spill(il, *addr, *size)?;
+                let slot = value.input()?;
+                if let Some(r) = report {
+                    r.integer_reads.insert((slot, integer));
+                    r.stores.insert(store, integer.primitive());
+                    r.loads.insert(site, ScalarLoad::Spill(store));
+                }
+                return Some(());
+            }
+            E::Reg(name) => Layout::new(abi).canonical(name),
+            _ => return None,
+        };
+        if let Some(previous) = self.converted.get(&reg) {
+            if previous != &integer {
+                return None;
+            }
+        } else {
+            let values = self.regs.get(&reg)?;
+            if values.len() != 1 {
+                return None;
+            }
+            let source = *values.first()?;
+            match source {
+                Value::Input(slot) | Value::Integer { slot, .. } => {
+                    // A 32-bit register write clears the upper half on
+                    // both ABIs. A signed 64-bit conversion then sees the
+                    // unsigned word. MOVSXD explicitly preserves its sign.
+                    let input = match source {
+                        Value::Integer {
+                            bits: 32,
+                            width: 32,
+                            ..
+                        } if integer.bits() == 64 => ConversionInt::U32,
+                        Value::Integer {
+                            bits: 32,
+                            width: 64,
+                            signed: Some(true),
+                            ..
+                        } if integer == ConversionInt::I64 => ConversionInt::I32,
+                        Value::Integer { bits, width, .. }
+                            if bits != integer.bits() || width < bits =>
+                        {
+                            return None;
+                        }
+                        _ => integer,
+                    };
+                    if let Some(r) = report {
+                        if input == ConversionInt::U32 && integer.bits() == 64 {
+                            r.zero_extended.insert(site);
+                        }
+                        r.integer_reads.insert((slot, input));
+                    }
+                }
+                Value::Call { .. } => {
+                    if let Some(r) = report {
+                        r.operands
+                            .entry(site)
+                            .or_default()
+                            .insert(reg.clone(), source);
+                    }
+                }
+            }
+        }
+        // A converted call result is consumed here. Its old integer
+        // register is no longer evidence for a second return type.
+        if reg == abi.ret_reg && self.wrote_result {
+            self.wrote_result = false;
+        }
+        Some(())
+    }
+
+    fn read_scalar(
+        &self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        site: Transfer,
+        id: usize,
+        width: u8,
+        report: Option<&mut Evidence>,
+    ) -> Option<Lane> {
+        match il.exprs.get(id)? {
+            E::Reg(name) => self.floats.operand(abi, name, width, site, report),
+            E::Load { addr, size } if *size == width / 8 => {
+                let (lane, store) = self.stack.float_load(Layout::new(abi), il, *addr, width)?;
+                if let Some(r) = report {
+                    r.loads.insert(
+                        site,
+                        store.map_or(ScalarLoad::Input(lane), ScalarLoad::Spill),
+                    );
+                    if let Some(loc) = lane.input() {
+                        r.reads.insert((loc, width));
+                    }
+                }
+                Some(lane)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn assign_scalar(
+        &mut self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        site: Transfer,
+        dest: &str,
+        src: usize,
+        mut report: Option<&mut Evidence>,
+    ) -> Option<ConversionInt> {
+        if let E::UnaryOp {
+            op: UnaryOp::Truncate { integer, bits, .. },
+            operand,
+        } = *il.exprs.get(src)?
+        {
+            self.read_scalar(abi, il, site, operand, bits, report)?;
+            return Some(integer);
+        }
+        if !self.converted.is_empty()
+            && let E::Reg(from) = il.exprs.get(src)?
+        {
+            let layout = Layout::new(abi);
+            if let Some(&kind) = self.converted.get(&layout.canonical(from)) {
+                let width = |name: &str| {
+                    if layout.full(name, &layout.canonical(name)) {
+                        64
+                    } else if name.starts_with('w')
+                        || crate::il::lifter_x86::x86_operand_width_bits(name) == Some(32)
+                    {
+                        32
+                    } else {
+                        0
+                    }
+                };
+                if width(dest) == kind.bits() && width(from) == kind.bits() {
+                    return Some(kind);
+                }
+            }
+        }
+        let i = index(dest)?;
+        let next = (|| {
+            let E::Float { bits, operand } = *il.exprs.get(src)? else {
+                return None;
+            };
+            let mut read =
+                |id, width| self.read_scalar(abi, il, site, id, width, report.as_deref_mut());
+            match il.exprs.get(operand)? {
+                E::Reg(_) | E::Load { .. } => return read(operand, bits),
+                E::BinOp { left, right, .. } => {
+                    read(*left, bits)?;
+                    read(*right, bits)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::ToDouble,
+                    operand,
+                } if bits == 64 => {
+                    read(*operand, 32)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::ToFloat,
+                    operand,
+                } if bits == 32 => {
+                    read(*operand, 64)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::FromInt { integer, .. },
+                    operand,
+                } => {
+                    self.integer_source(abi, il, *operand, *integer, site, report)?;
+                }
+                _ => return None,
+            }
+            Some(Lane {
+                bits,
+                origin: Origin::Computed,
+            })
+        })();
+        self.floats.defined |= 1 << i;
+        self.floats.lanes.remove(&i);
+        if let Some(lane) = next {
+            self.floats.lanes.insert(i, lane);
+        }
+        None
     }
 }

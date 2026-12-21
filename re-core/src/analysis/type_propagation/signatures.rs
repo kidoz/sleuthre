@@ -135,11 +135,39 @@ impl SignatureFlow {
                 PrimitiveType::F64
             })
         };
-        if !fp.ambiguous && (!fp.reads.is_empty() || !fp.calls.is_empty()) {
+        if !fp.missing_integer_exit
+            && fp.integer_exits.len() == 1
+            && let Some(kind) = fp.integer_exits.first()
+        {
+            self.scalar_types
+                .entry(Return(entry))
+                .or_default()
+                .push(TypeRef::Primitive(kind.primitive()));
+        }
+        if !fp.ambiguous
+            && (!fp.reads.is_empty() || !fp.calls.is_empty() || !fp.integer_reads.is_empty())
+        {
             self.scalar_entries.insert(entry);
             // Instruction evidence identifies a hardware lane. Prefer a
             // declared layout, then the order of a forwarded prototype.
             let declared = seeds.get(&entry).and_then(|sig| abi.scalar_locations(sig));
+            for &(index, kind) in &fp.integer_reads {
+                let Some(&name) = abi.arg_regs.get(index) else {
+                    continue;
+                };
+                let location = crate::analysis::abi::ScalarLocation::Register(name);
+                // A conversion changes register banks. The target's
+                // floating-point position does not name the GP input.
+                let slot = fp
+                    .slot(abi, declared.as_deref(), location)
+                    .or_else(|| (declared.is_none() && fp.reads.is_empty()).then_some(index));
+                if let Some(slot) = slot {
+                    self.scalar_types
+                        .entry(Parameter(entry, slot))
+                        .or_default()
+                        .push(TypeRef::Primitive(kind.primitive()));
+                }
+            }
             for &(location, bits) in &fp.reads {
                 if let Some(slot) = fp.slot(abi, declared.as_deref(), location) {
                     self.scalar_types
