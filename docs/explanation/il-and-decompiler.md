@@ -155,23 +155,34 @@ The analysis also needs a known parameter or evidence that the callee uses it.
 Tracking covers the first 16 physical argument positions and up to 64 live stack
 stores.
 
-Scalar floating-point recovery covers register moves, addition, subtraction,
-multiplication and division. A single-precision instruction provides evidence
-for `float`, and double precision provides evidence for `double`. The analysis
-also follows typed direct calls and requires compatible precision at all
-reachable returns. A packed vector write invalidates the scalar value.
+Scalar floating-point recovery follows moves, arithmetic, typed direct calls
+and conversions between `float` and `double`. For example, narrowing a
+`double` to `float` and widening it again can change its value. The decompiler
+keeps both casts so the intermediate rounding remains visible. All reachable
+returns must agree on precision. A packed vector write invalidates the scalar.
 
-| Calling convention | Scalar argument registers | Scalar return |
-| --- | --- | --- |
-| x86-64 System V | XMM0–XMM7 | XMM0 |
-| Windows x64 | XMM0–XMM3 by argument position | XMM0 |
-| AArch64 AAPCS64 | S0–S7 or D0–D7 | S0 or D0 |
+For a fixed list of scalar floating-point arguments, the first stack argument
+has the following byte offsets from SP. Each subsequent slot occupies eight
+bytes, even when the value uses only four.
 
+| Calling convention | Argument registers | Return | Caller offset | Callee offset |
+| --- | --- | --- | ---: | ---: |
+| x86-64 System V | XMM0–XMM7 | XMM0 | 0 | 8 |
+| Windows x64 | XMM0–XMM3 by position | XMM0 | 32 | 40 |
+| AArch64 AAPCS64 | S0–S7 or D0–D7 | S0 or D0 | 0 | 0 |
+
+Windows x64 reserves 32 bytes of home space before the fifth argument.
 System V and AAPCS64 count integer and floating-point registers separately.
+Arguments that run out of registers share stack slots in declaration order.
 For a wrapper without its own signature, Sleuthre uses the typed callee's
-argument order when it can identify every forwarded register. Confirm that
-order when reviewing mixed signatures. The scalar analysis skips variadic
-argument lists, floating-point stack arguments and aggregate layouts.
+order when it can identify the forwarded arguments. Confirm that order
+when reviewing mixed signatures. In a leaf without a known layout, a stack
+read needs evidence for the entire preceding floating-point register bank.
+
+A private scalar spill must reload exactly the bytes written on every path.
+An overlapping write, an unknown alias or an intervening call can invalidate
+that evidence. Recovery covers single-register transfers and skips paired
+transfers, variadic lists, packed vectors and aggregate layouts.
 
 When an integer argument reaches a typed call through a sign or zero extension,
 Sleuthre can recover the narrower input type. For example, sign-extending a byte

@@ -1,7 +1,9 @@
 //! Scalar register provenance. Packed writes, other widths and unknown
 //! calls kill the lane, including writes through a wider vector alias.
+use super::stack::{Layout, Stack, Stored};
 use super::{AbiRegisters, E, LlilFunction, Value, Values};
-use crate::analysis::abi::float_bits;
+use crate::analysis::abi::{ScalarLocation as Location, float_bits};
+use crate::il::llil::UnaryOp;
 use crate::types::FunctionSignature;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,10 +19,39 @@ fn index(name: &str) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Input(Location),
+    Call { site: u64, callee: u64 },
+    Computed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lane {
     pub bits: u8,
-    /// None denotes an expression computed in this function.
-    pub source: Option<Value>,
+    origin: Origin,
+}
+
+impl Lane {
+    pub(super) fn stack(offset: usize, bits: u8) -> Self {
+        Self {
+            bits,
+            origin: Origin::Input(Location::Stack(offset)),
+        }
+    }
+
+    pub fn call(self) -> Option<Value> {
+        match self.origin {
+            Origin::Call { site, callee } => Some(Value::Call { site, callee }),
+            _ => None,
+        }
+    }
+
+    pub fn input(self) -> Option<Location> {
+        match self.origin {
+            Origin::Input(location) => Some(location),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -32,11 +63,14 @@ pub(super) struct Registers {
 #[derive(Default)]
 pub(crate) struct Evidence {
     pub operands: BTreeMap<u64, BTreeMap<String, Value>>,
-    pub reads: BTreeSet<(usize, u8)>,
+    pub reads: BTreeSet<(Location, u8)>,
+    pub loads: BTreeMap<u64, (Lane, Option<u64>)>,
+    pub stores: BTreeMap<u64, Lane>,
+    pub outgoing: BTreeMap<(u64, usize), u64>,
     pub calls: BTreeMap<u64, (u64, Vec<Option<Value>>)>,
     pub exits: BTreeMap<u64, Lane>,
     pub bad_exit: bool,
-    pub layout: Option<Vec<&'static str>>,
+    pub layout: Option<Vec<Location>>,
     pub ambiguous: bool,
 }
 
@@ -46,12 +80,39 @@ impl Evidence {
         (!self.bad_exit && self.exits.values().all(|l| l.bits == bits)).then_some(bits)
     }
 
-    pub fn slot(&self, declared: Option<&[&str]>, lane: usize) -> Option<usize> {
-        // S and D names describe different views of the same AArch64 lane.
-        // Match the index so a precision mismatch is visible as a conflict.
+    pub fn slot(
+        &self,
+        abi: AbiRegisters,
+        declared: Option<&[Location]>,
+        location: Location,
+    ) -> Option<usize> {
+        // Match S and D aliases by register number. A stack ordinal alone
+        // does not establish how many register parameters precede it.
         match declared.or(self.layout.as_deref()) {
-            Some(layout) => layout.iter().position(|reg| index(reg) == Some(lane)),
-            None => Some(lane),
+            Some(layout) => layout.iter().position(|&loc| match (loc, location) {
+                (Location::Register(a), Location::Register(b)) => {
+                    a == b || (index(a).is_some() && index(a) == index(b))
+                }
+                _ => loc == location,
+            }),
+            None => match location {
+                Location::Register(name) => index(name),
+                Location::Stack(n) => {
+                    // Without a prototype, require an explicit read from
+                    // each preceding floating-point argument register.
+                    let count = (0..8)
+                        .take_while(|&j| abi.float_register(j, 32).is_some())
+                        .count();
+                    let complete = (0..count).all(|j| {
+                        [32, 64].into_iter().any(|bits| {
+                            abi.float_register(j, bits).is_some_and(|r| {
+                                self.reads.contains(&(Location::Register(r), bits))
+                            })
+                        })
+                    });
+                    (count > 0 && complete && count + n < super::MAX_ARGUMENTS).then_some(count + n)
+                }
+            },
         }
     }
 }
@@ -72,56 +133,110 @@ impl Registers {
 
     fn read(&self, abi: AbiRegisters, i: usize, bits: u8) -> Option<Lane> {
         if self.defined & (1 << i) == 0 {
-            abi.float_register(i, bits)?;
+            let reg = abi.float_register(i, bits)?;
             return Some(Lane {
                 bits,
-                source: Some(Value::Input(i)),
+                origin: Origin::Input(Location::Register(reg)),
             });
         }
         self.lanes.get(&i).copied().filter(|l| l.bits == bits)
+    }
+
+    fn operand(
+        &self,
+        abi: AbiRegisters,
+        name: &str,
+        bits: u8,
+        site: u64,
+        report: Option<&mut Evidence>,
+    ) -> Option<Lane> {
+        let lane = self.read(abi, index(name)?, bits)?;
+        if let Some(r) = report {
+            if let Some(input) = lane.input() {
+                r.reads.insert((input, bits));
+            }
+            if let Some(value) = lane.call() {
+                r.operands
+                    .entry(site)
+                    .or_default()
+                    .insert(name.to_string(), value);
+            }
+        }
+        Some(lane)
+    }
+
+    pub fn store(
+        &self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        id: usize,
+        bits: u8,
+        site: u64,
+        mut report: Option<&mut Evidence>,
+    ) -> Option<Lane> {
+        let E::Reg(name) = il.exprs.get(id)? else {
+            return None;
+        };
+        let lane = self.operand(abi, name, bits, site, report.as_deref_mut())?;
+        if let Some(r) = report {
+            r.stores.insert(site, lane);
+        }
+        Some(lane)
     }
 
     pub fn assign(
         &mut self,
         abi: AbiRegisters,
         il: &LlilFunction,
-        site: u64,
+        instruction: (u64, &Stack<'_>),
         dest: &str,
         src: usize,
         mut report: Option<&mut Evidence>,
     ) {
         let Some(i) = index(dest) else { return };
+        let (site, stack) = instruction;
         let next = (|| {
             let E::Float { bits, operand } = *il.exprs.get(src)? else {
                 return None;
             };
-            let mut read = |id| {
-                let E::Reg(name) = il.exprs.get(id)? else {
-                    return None;
-                };
-                let lane = self.read(abi, index(name)?, bits)?;
-                if let Some(r) = report.as_deref_mut() {
-                    match lane.source {
-                        Some(Value::Input(slot)) => {
-                            r.reads.insert((slot, bits));
+            let mut read = |id, width| match il.exprs.get(id)? {
+                E::Reg(name) => self.operand(abi, name, width, site, report.as_deref_mut()),
+                E::Load { addr, size } if *size == width / 8 => {
+                    let (lane, store) = stack.float_load(Layout::new(abi), il, *addr, width)?;
+                    if let Some(r) = report.as_deref_mut() {
+                        r.loads.insert(site, (lane, store));
+                        if let Some(loc) = lane.input() {
+                            r.reads.insert((loc, width));
                         }
-                        Some(v @ Value::Call { .. }) => {
-                            r.operands.entry(site).or_default().insert(name.clone(), v);
-                        }
-                        _ => {}
                     }
-                }
-                Some(lane)
-            };
-            match il.exprs.get(operand)? {
-                E::Reg(_) => read(operand),
-                E::BinOp { left, right, .. } => {
-                    read(*left)?;
-                    read(*right)?;
-                    Some(Lane { bits, source: None })
+                    Some(lane)
                 }
                 _ => None,
+            };
+            match il.exprs.get(operand)? {
+                E::Reg(_) | E::Load { .. } => return read(operand, bits),
+                E::BinOp { left, right, .. } => {
+                    read(*left, bits)?;
+                    read(*right, bits)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::ToDouble,
+                    operand,
+                } if bits == 64 => {
+                    read(*operand, 32)?;
+                }
+                E::UnaryOp {
+                    op: UnaryOp::ToFloat,
+                    operand,
+                } if bits == 32 => {
+                    read(*operand, 64)?;
+                }
+                _ => return None,
             }
+            Some(Lane {
+                bits,
+                origin: Origin::Computed,
+            })
         })();
         self.defined |= 1 << i;
         self.lanes.remove(&i);
@@ -139,7 +254,7 @@ impl Registers {
             0,
             Lane {
                 bits,
-                source: Some(Value::Call { site, callee }),
+                origin: Origin::Call { site, callee },
             },
         );
     }
@@ -152,43 +267,65 @@ impl Registers {
         abi: AbiRegisters,
         caller: Option<&FunctionSignature>,
         target: (u64, u64, AbiRegisters, &FunctionSignature),
-        regs: &HashMap<String, Values>,
+        state: (&HashMap<String, Values>, &Stack<'_>),
         report: &mut Evidence,
     ) -> Option<()> {
+        let (regs, stack) = state;
         let (site, callee, out, sig) = target;
-        let locations = out.scalar_registers(sig)?;
+        let locations = out.scalar_locations(sig)?;
         let incoming = match caller {
-            Some(known) => abi.scalar_registers(known)?,
+            Some(known) => abi.scalar_locations(known)?,
             None if abi.arg_regs == out.arg_regs => locations.clone(),
             None => return None,
         };
         let mut args = Vec::new();
-        for (reg, p) in locations.iter().zip(&sig.parameters) {
+        let mut stores = Vec::new();
+        for (slot, (&loc, p)) in locations.iter().zip(&sig.parameters).enumerate() {
             let bits = float_bits(&p.type_ref);
-            let source = if let Some(bits) = bits {
-                self.read(abi, index(reg)?, bits)?.source
+            let layout = Layout::new(out);
+            let stored = if let Location::Stack(n) = loc {
+                let (data, store, _) = stack.outgoing(layout, layout.first + n)?;
+                stores.push(((site, slot), (*store)?));
+                Some(data)
             } else {
-                let values = regs.get(*reg)?;
+                None
+            };
+            let mapped = if let Some(bits) = bits {
+                let lane = match (loc, stored) {
+                    (Location::Register(reg), _) => self.read(abi, index(reg)?, bits)?,
+                    (Location::Stack(_), Some(Stored::Float(lane))) if lane.bits == bits => *lane,
+                    _ => return None,
+                };
+                if let Some(from) = lane.input() {
+                    Some(Value::Input(incoming.iter().position(|&loc| loc == from)?))
+                } else {
+                    lane.call()
+                }
+            } else {
+                let values = match (loc, stored) {
+                    (Location::Register(reg), _) => regs.get(reg)?,
+                    (Location::Stack(_), Some(Stored::Integer(v))) => v,
+                    _ => return None,
+                };
                 if values.len() != 1 {
                     return None;
                 }
-                Some(*values.first()?)
-            };
-            let mapped = match source {
-                Some(Value::Input(i)) => {
-                    let from = if let Some(bits) = bits {
-                        abi.float_register(i, bits)?
-                    } else {
-                        *abi.arg_regs.get(i)?
-                    };
-                    let slot = incoming.iter().position(|&r| r == from)?;
-                    Some(Value::Input(slot))
-                }
-                Some(Value::Integer { .. }) => return None,
-                other => other,
+                Some(match *values.first()? {
+                    Value::Input(i) => {
+                        let from = if let Some(&reg) = abi.arg_regs.get(i) {
+                            Location::Register(reg)
+                        } else {
+                            Location::Stack(i - abi.arg_regs.len())
+                        };
+                        Value::Input(incoming.iter().position(|&loc| loc == from)?)
+                    }
+                    Value::Integer { .. } => return None,
+                    call => call,
+                })
             };
             args.push(mapped);
         }
+        report.outgoing.extend(stores);
         if report.layout.as_ref().is_some_and(|old| old != &incoming) {
             report.ambiguous = true;
         }

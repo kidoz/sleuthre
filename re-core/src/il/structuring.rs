@@ -93,19 +93,25 @@ fn signature_regs(
     arch: crate::arch::Architecture,
     cc: CallingConvention,
     sig: &crate::types::FunctionSignature,
-) -> Vec<String> {
+) -> Vec<Option<String>> {
     if sig
         .parameters
         .iter()
         .any(|p| float_bits(&p.type_ref).is_some())
-        && let Some(regs) = resolve_abi(arch, cc).and_then(|abi| abi.scalar_registers(sig))
+        && let Some(regs) = resolve_abi(arch, cc).and_then(|abi| abi.scalar_locations(sig))
     {
-        return regs.into_iter().map(str::to_owned).collect();
+        return regs
+            .into_iter()
+            .map(|loc| match loc {
+                crate::analysis::abi::ScalarLocation::Register(name) => Some(name.to_string()),
+                crate::analysis::abi::ScalarLocation::Stack(_) => None,
+            })
+            .collect();
     }
     if arch == crate::arch::Architecture::X86 && cc == CallingConvention::Unknown {
         Vec::new()
     } else {
-        abi_arg_regs(arch, cc)
+        abi_arg_regs(arch, cc).into_iter().map(Some).collect()
     }
 }
 
@@ -218,7 +224,7 @@ fn analyze_function_signature(
             }
             let regs = signature_regs(arch, cc, sig);
             for (slot, p) in sig.parameters.iter().enumerate() {
-                let name = regs.get(slot).map_or_else(
+                let name = regs.get(slot).and_then(Option::as_ref).map_or_else(
                     || format!("arg{slot}"),
                     |reg| hlil::register_display_name(reg),
                 );
@@ -3191,7 +3197,7 @@ pub(crate) fn decompile_with_calls(
             if !register_type(&p.type_ref) && float_bits(&p.type_ref).is_none() {
                 break;
             }
-            if let Some(reg) = regs.get(i) {
+            if let Some(Some(reg)) = regs.get(i) {
                 if !sig.source.is_inferred() && !p.name.is_empty() {
                     expressions
                         .parameter_names

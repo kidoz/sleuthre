@@ -4,7 +4,7 @@ use super::{
     CallingConvention, DecompileInfo, MlilExpr, MlilFunction, MlilStmt, SsaVar, TypeManager,
     TypeRef, register_type, resolve_abi,
 };
-use crate::analysis::abi::float_bits;
+use crate::analysis::abi::{ScalarLocation, float_bits};
 use crate::analysis::type_propagation::forwarding::{Value, forwarding};
 use crate::arch::Architecture;
 use crate::il::llil::{LlilFunction, LlilStmt};
@@ -20,6 +20,7 @@ pub(super) struct BranchCalls {
     pub(super) bound_stack: bool,
     captures: BTreeMap<u64, String>,
     locals: BTreeMap<String, TypeRef>,
+    spills: BTreeMap<String, TypeRef>,
     result: Option<(&'static str, String)>,
     call_exits: BTreeSet<u64>,
     initial: Option<&'static str>,
@@ -121,6 +122,7 @@ impl BranchCalls {
         }
         let fp_result = report.floats.result_bits();
         if !branches
+            && report.floats.loads.is_empty()
             && report.floats.calls.is_empty()
             && report.floats.operands.is_empty()
             && fp_result.is_none()
@@ -137,6 +139,65 @@ impl BranchCalls {
         let mut promotions = BTreeSet::new();
         let mut plan = Self::default();
         let caller = types.function_signatures.get(&entry);
+        let incoming = caller.and_then(|s| abi.scalar_locations(s));
+        let input_name = |slot: usize| match *incoming.as_ref()?.get(slot)? {
+            ScalarLocation::Register(name) => Some(name.to_owned()),
+            ScalarLocation::Stack(_) => Some(stack_input(slot)),
+        };
+        let mut spills = BTreeMap::new();
+        // Rewrite private spills only if every memory read is accounted
+        // for. A non-scalar read could still consume the stored bytes.
+        if !report.stack_address_taken
+            && llil
+                .exprs
+                .iter()
+                .filter(|e| matches!(e, crate::il::llil::LlilExpr::Load { .. }))
+                .count()
+                == report.floats.loads.len()
+            && mlil.instructions.iter().all(|i| {
+                // A transfer with address writeback must keep all of its
+                // statements. Never replace just one side of such a spill.
+                let stmts = i.stmts.as_slice();
+                if report.floats.stores.contains_key(&i.address) {
+                    matches!(stmts, [MlilStmt::Store { .. }])
+                } else if report.floats.loads.contains_key(&i.address) {
+                    matches!(stmts, [MlilStmt::Assign { .. }])
+                } else {
+                    !stmts
+                        .iter()
+                        .any(|s| matches!(s, MlilStmt::Unimplemented { .. }))
+                }
+            })
+        {
+            for store in report.floats.loads.values().filter_map(|(_, s)| *s).chain(
+                report
+                    .floats
+                    .outgoing
+                    .iter()
+                    .filter_map(|(&(site, slot), &store)| {
+                        report
+                            .floats
+                            .calls
+                            .get(&site)?
+                            .1
+                            .get(slot)?
+                            .is_none()
+                            .then_some(store)
+                    }),
+            ) {
+                if let Some(lane) = report.floats.stores.get(&store) {
+                    let ty = if lane.bits == 32 {
+                        crate::types::PrimitiveType::F32
+                    } else {
+                        crate::types::PrimitiveType::F64
+                    };
+                    let name = format!("fp_spill_{store:x}");
+                    if !caller.is_some_and(|sig| sig.parameters.iter().any(|p| p.name == name)) {
+                        spills.insert(store, (name, TypeRef::Primitive(ty)));
+                    }
+                }
+            }
+        }
         let mut result_reg = abi.ret_reg;
         if let Some(bits) = fp_result
             && caller.and_then(|sig| float_bits(&sig.return_type)) == Some(bits)
@@ -144,7 +205,7 @@ impl BranchCalls {
         {
             result_reg = reg;
             for (&exit, lane) in &report.floats.exits {
-                if let Some(value @ Value::Call { .. }) = lane.source {
+                if let Some(value @ Value::Call { .. }) = lane.call() {
                     report.results.insert(value);
                     report.call_exits.insert(exit);
                 }
@@ -185,7 +246,8 @@ impl BranchCalls {
             // Scalar arithmetic may consume the result more than once.
             // Refer to one captured producer at its original call site.
             if let Some(reads) = report.floats.operands.get(&site)
-                && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
+                && let [MlilStmt::Assign { src, .. } | MlilStmt::Store { value: src, .. }] =
+                    inst.stmts.as_mut_slice()
             {
                 let mut bind = |expr: &mut MlilExpr| {
                     if let MlilExpr::Var(reg) = expr
@@ -205,7 +267,53 @@ impl BranchCalls {
                         bind(left);
                         bind(right);
                     }
+                    MlilExpr::UnaryOp { operand, .. } => bind(operand),
                     _ => bind(src),
+                }
+            }
+            if let Some((name, ty)) = spills.get(&site)
+                && let [stmt @ MlilStmt::Store { .. }] = inst.stmts.as_mut_slice()
+                && let MlilStmt::Store { value, .. } = std::mem::replace(stmt, MlilStmt::Nop)
+            {
+                *stmt = MlilStmt::Assign {
+                    dest: SsaVar {
+                        name: name.clone(),
+                        version: VER_UNKNOWN,
+                    },
+                    src: value,
+                };
+                plan.spills.insert(name.clone(), ty.clone());
+                plan.bound_stack = true;
+            }
+            if let Some(&(lane, store)) = report.floats.loads.get(&site)
+                && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
+            {
+                let name = if let Some(store) = store {
+                    spills.get(&store).map(|(name, _)| name.clone())
+                } else {
+                    lane.input()
+                        .and_then(|location| report.floats.slot(abi, incoming.as_deref(), location))
+                        .filter(|&i| {
+                            caller
+                                .and_then(|s| s.parameters.get(i))
+                                .and_then(|p| float_bits(&p.type_ref))
+                                == Some(lane.bits)
+                        })
+                        .and_then(input_name)
+                };
+                let load = match src {
+                    MlilExpr::UnaryOp { operand, .. } => operand.as_mut(),
+                    MlilExpr::BinOp { right, .. } => right.as_mut(),
+                    _ => src,
+                };
+                if let Some(name) = name
+                    && matches!(load, MlilExpr::Load { .. })
+                {
+                    *load = MlilExpr::Var(SsaVar {
+                        name,
+                        version: VER_UNKNOWN,
+                    });
+                    plan.bound_stack = true;
                 }
             }
             if let Some(values) = report.stack_loads.get(&site)
@@ -271,10 +379,10 @@ impl BranchCalls {
                 let Some((_, sources)) = report.floats.calls.get(&site) else {
                     continue;
                 };
-                let Some(locations) = out.scalar_registers(sig) else {
+                let Some(locations) = out.scalar_locations(sig) else {
                     continue;
                 };
-                let incoming = caller.and_then(|s| abi.scalar_registers(s));
+
                 let bound: Option<Vec<_>> = sources
                     .iter()
                     .enumerate()
@@ -282,12 +390,18 @@ impl BranchCalls {
                         let ty = &sig.parameters.get(slot)?.type_ref;
                         let name = match *source {
                             Some(Value::Input(i)) if &caller?.parameters.get(i)?.type_ref == ty => {
-                                incoming.as_ref()?.get(i)?.to_string()
+                                input_name(i)?
                             }
                             Some(v @ Value::Call { .. }) => {
                                 plan.capture(&BTreeSet::from([v]), ty, types, entry)?
                             }
-                            None => locations.get(slot)?.to_string(),
+                            None => match locations.get(slot)? {
+                                ScalarLocation::Register(reg) => reg.to_string(),
+                                ScalarLocation::Stack(_) => spills
+                                    .get(report.floats.outgoing.get(&(site, slot))?)?
+                                    .0
+                                    .clone(),
+                            },
                             _ => return None,
                         };
                         Some(MlilExpr::Var(SsaVar {
@@ -297,6 +411,12 @@ impl BranchCalls {
                     })
                     .collect();
                 if let Some(bound) = bound {
+                    for slot in 0..bound.len() {
+                        if let Some(&store) = report.floats.outgoing.get(&(site, slot)) {
+                            outgoing.insert(store, site);
+                            plan.bound_stack = true;
+                        }
+                    }
                     *args = bound;
                 }
                 continue;
@@ -512,7 +632,18 @@ impl BranchCalls {
         // The temporary is used before calls are converted to assignments.
         // Parameter detection may therefore have seen it as an incoming value.
         info.params
-            .retain(|(_, name)| !self.locals.contains_key(name));
+            .retain(|(_, name)| !self.locals.contains_key(name) && !self.spills.contains_key(name));
+        // Copy propagation may have eliminated a complete store/reload
+        // pair. Only surviving definitions need a declaration.
+        if !self.spills.is_empty() {
+            for stmt in mlil.instructions.iter().flat_map(|i| &i.stmts) {
+                if let MlilStmt::Assign { dest, .. } = stmt
+                    && let Some(ty) = self.spills.get(&dest.name)
+                {
+                    info.locals.push((ty.display_name(), dest.name.clone()));
+                }
+            }
+        }
         info.locals.extend(
             self.locals
                 .into_iter()

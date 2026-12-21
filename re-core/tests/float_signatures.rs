@@ -276,3 +276,298 @@ fn disagreeing_precisions_expose_conflict_without_overwriting_a_manual_type() {
         );
     }
 }
+
+fn stack_wrapper(arch: Architecture, cc: CC, ty: &str) -> Project {
+    let win = cc == CC::Win64;
+    let n = if win { 5 } else { 9 };
+    let bytes = if arch == Arm64 {
+        // Allocate a slot, forward the ninth scalar via s16/d16, then restore SP.
+        let (load, store) = if ty == "double" {
+            (0xfd400bf0, 0xfd0003f0)
+        } else {
+            (0xbd4013f0, 0xbd0003f0)
+        };
+        arm(&[0xd10043ff, load, store, 0x9400000d, 0x910043ff, 0xd65f03c0])
+    } else {
+        let prefix = if ty == "double" { 0xf2 } else { 0xf3 };
+        let frame = if win { 40 } else { 8 };
+        let mut bytes = vec![
+            0x48,
+            0x83,
+            0xec,
+            frame,
+            prefix,
+            0x44,
+            0x0f,
+            0x10,
+            0x44,
+            0x24,
+            if win { 80 } else { 16 },
+        ];
+        bytes.extend([prefix, 0x44, 0x0f, 0x11]);
+        if win {
+            bytes.extend([0x44, 0x24, 32]);
+        } else {
+            bytes.extend([4, 0x24]);
+        }
+        bytes.extend([
+            0xe8,
+            59 - bytes.len() as u8,
+            0,
+            0,
+            0,
+            0x48,
+            0x83,
+            0xc4,
+            frame,
+            0xc3,
+        ]);
+        bytes
+    };
+    let mut p = fixture(arch, cc, bytes, 0);
+    p.types.function_signatures.insert(LEAF, signature(n, ty));
+    propagate(&mut p);
+    p
+}
+
+#[test]
+fn stack_arguments_follow_the_platform_float_bank_and_home_space() {
+    for (arch, cc, n) in [
+        (X86_64, CC::SysVAmd64, 9),
+        (X86_64, CC::Win64, 5),
+        (Arm64, CC::ArmAapcs, 9),
+    ] {
+        for ty in ["double", "float"] {
+            let mut p = stack_wrapper(arch, cc, ty);
+            assert_signature(&p, &vec![ty; n], ty);
+            let text = code(&mut p);
+            assert!(
+                text.contains(&format!(", {ty} arg{})", n - 1))
+                    && text.contains(&format!(", arg{});", n - 1))
+                    && !text.contains("__stack")
+                    && !text.contains("var_s")
+                    && !text.contains("*sp"),
+                "{text}"
+            );
+            let report = p.signature_evidence.clone();
+            propagate(&mut p);
+            assert_eq!(report, p.signature_evidence);
+            assert_eq!(text, code(&mut p));
+        }
+    }
+}
+
+#[test]
+fn precision_conversions_keep_both_types_and_rounding() {
+    for (arch, body, src, dst) in [
+        (
+            X86_64,
+            vec![0xf3, 0x0f, 0x5a, 0xc0, 0xc3],
+            "float",
+            "double",
+        ),
+        (
+            X86_64,
+            vec![0xf2, 0x0f, 0x5a, 0xc0, 0xc3],
+            "double",
+            "float",
+        ),
+        (Arm64, arm(&[0x1e22c000, 0xd65f03c0]), "float", "double"),
+        (Arm64, arm(&[0x1e624000, 0xd65f03c0]), "double", "float"),
+    ] {
+        let mut p = leaf(arch, body);
+        assert_signature(&p, &[src], dst);
+        let text = code(&mut p);
+        assert!(text.contains(&format!("return ({dst})")), "{text}");
+    }
+}
+
+#[test]
+fn private_spills_recover_exact_width_and_reject_aliases() {
+    for (arch, body, ty) in [
+        (
+            X86_64,
+            vec![
+                0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+            ],
+            "double",
+        ),
+        (
+            X86_64,
+            vec![
+                0xf3, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xf3, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+            ],
+            "float",
+        ),
+        (
+            Arm64,
+            arm(&[0xd10043ff, 0xfd0003e0, 0xfd4003e0, 0x910043ff, 0xd65f03c0]),
+            "double",
+        ),
+        (
+            Arm64,
+            arm(&[0xd10043ff, 0xbd0003e0, 0xbd4003e0, 0x910043ff, 0xd65f03c0]),
+            "float",
+        ),
+    ] {
+        let mut p = leaf(arch, body);
+        assert_signature(&p, &[ty], ty);
+        let text = code(&mut p);
+        assert!(
+            text.contains("return ") && !text.contains("int64_t") && !text.contains("*sp"),
+            "{text}"
+        );
+    }
+    for change in [&[0x88, 0x44, 0x24, 0xfc][..], &[0x89, 0x02], &[0xff, 0xd0]] {
+        let mut bytes = vec![0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8];
+        bytes.extend(change);
+        bytes.extend([0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3]);
+        let p = leaf(X86_64, bytes);
+        assert_eq!(
+            p.types.function_signatures[&ENTRY].return_type,
+            parse_type_str("void")
+        );
+    }
+}
+
+#[test]
+fn arithmetic_leaves_need_a_full_bank_before_stack_inputs() {
+    for (cc, n, offset) in [(CC::SysVAmd64, 8, 8), (CC::Win64, 4, 40)] {
+        let mut bytes = Vec::new();
+        for i in 1..n {
+            bytes.extend([0xf2, 0x0f, 0x58, 0xc0 + i]);
+        }
+        let add_stack = |mut body: Vec<u8>, disp| {
+            body.extend([0xf2, 0x0f, 0x58, 0x44, 0x24, disp, 0xc3]);
+            fixture(X86_64, cc, body, 0)
+        };
+        let mut p = add_stack(bytes.clone(), offset);
+        assert_signature(&p, &vec!["double"; n as usize + 1], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains(&format!("double arg{n})")) && text.contains(&format!("+ arg{n}")),
+            "{text}"
+        );
+        if cc == CC::Win64 {
+            let home = add_stack(bytes.clone(), 32);
+            assert_eq!(home.types.function_signatures[&ENTRY].parameters.len(), 4);
+        }
+        bytes.truncate(bytes.len() - 4);
+        let incomplete = add_stack(bytes, offset);
+        assert_eq!(
+            incomplete.types.function_signatures[&ENTRY]
+                .parameters
+                .len(),
+            n as usize - 1
+        );
+    }
+    let mut words: Vec<u32> = (1..8).map(|i| 0x1e602800 | (i << 16)).collect();
+    words.extend([0xfd4003f0, 0x1e702800, 0xd65f03c0]);
+    let mut p = leaf(Arm64, arm(&words));
+    assert_signature(&p, &["double"; 9], "double");
+    let text = code(&mut p);
+    assert!(
+        text.contains("double arg8)") && text.contains("+ arg8"),
+        "{text}"
+    );
+}
+
+#[test]
+fn widening_keeps_prior_rounding_and_converted_calls_execute_once() {
+    for (arch, body) in [
+        (
+            X86_64,
+            vec![0xf2, 0x0f, 0x5a, 0xc0, 0xf3, 0x0f, 0x5a, 0xc0, 0xc3],
+        ),
+        (Arm64, arm(&[0x1e624000, 0x1e22c000, 0xd65f03c0])),
+    ] {
+        let mut p = leaf(arch, body);
+        assert_signature(&p, &["double"], "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains("(float)") && text.contains("return (double)"),
+            "{text}"
+        );
+    }
+    let mut p = leaf(
+        X86_64,
+        vec![0xe8, 59, 0, 0, 0, 0xf2, 0x0f, 0x5a, 0xc0, 0xc3],
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "double"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "float");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(text.contains("return (float)call_value_1000;"), "{text}");
+}
+
+#[test]
+fn float_spill_must_survive_every_branch() {
+    for (change, ret) in [
+        (&[0x90][..], Some("double")),
+        (&[0x88, 0x44, 0x24, 0xf7], Some("double")),
+        (&[0x88, 0x44, 0x24, 0xfc], Some("void")),
+        (&[0x89, 0x02], Some("void")),
+        // Conflicting input precisions also prevent a parameter signature.
+        (&[0xf3, 0x0f, 0x11, 0x44, 0x24, 0xf8], None),
+    ] {
+        let mut bytes = vec![
+            0xf2,
+            0x0f,
+            0x11,
+            0x44,
+            0x24,
+            0xf8,
+            0x85,
+            0xff,
+            0x74,
+            change.len() as u8,
+        ];
+        bytes.extend(change);
+        bytes.extend([0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3]);
+        let p = leaf(X86_64, bytes);
+        assert_eq!(
+            p.types
+                .function_signatures
+                .get(&ENTRY)
+                .map(|sig| &sig.return_type),
+            ret.map(parse_type_str).as_ref(),
+            "{change:x?}"
+        );
+    }
+}
+
+#[test]
+fn mixed_arguments_keep_registers_after_a_stack_slot() {
+    for (arch, cc) in [(X86_64, CC::SysVAmd64), (Arm64, CC::ArmAapcs)] {
+        let mut p = stack_wrapper(arch, cc, "double");
+        let mut sig = signature(10, "double");
+        sig.parameters[9].type_ref = parse_type_str("uint64_t");
+        p.types.function_signatures.insert(LEAF, sig);
+        propagate(&mut p);
+        let mut args = ["double"; 10];
+        args[9] = "uint64_t";
+        assert_signature(&p, &args, "double");
+        let text = code(&mut p);
+        assert!(
+            text.contains("double arg8, uint64_t ") && text.contains(", arg8, "),
+            "{text}"
+        );
+    }
+    let mut p = stack_wrapper(X86_64, CC::Win64, "float");
+    let args = ["uint64_t", "double", "uint64_t", "float", "float"];
+    let mut sig = signature(5, "float");
+    for (param, ty) in sig.parameters.iter_mut().zip(args) {
+        param.type_ref = parse_type_str(ty);
+    }
+    p.types.function_signatures.insert(LEAF, sig);
+    propagate(&mut p);
+    assert_signature(&p, &args, "float");
+    let text = code(&mut p);
+    assert!(
+        text.contains("float xmm3, float arg4)") && text.contains(", xmm3, arg4);"),
+        "{text}"
+    );
+}

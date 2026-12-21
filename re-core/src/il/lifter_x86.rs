@@ -166,25 +166,60 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction, word: u8) -> Ve
 
         // --- Data movement ---
         "mov" | "movabs" => lift_mov(func, &ops),
-        "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss"
-        | "divsd"
-            if word == 8 && ops.len() == 2 && ops.iter().all(|op| op.starts_with("xmm")) =>
+        "movss" | "movsd"
+            if word == 8
+                && ops.len() == 2
+                && ops[1].starts_with("xmm")
+                && let Some(inner) = extract_mem_operand(ops[0]) =>
+        {
+            let bits = if mn == "movss" { 32 } else { 64 };
+            let addr = parse_address_expr(func, inner);
+            let operand = func.reg(ops[1]);
+            let value = func.add_expr(LlilExpr::Float { bits, operand });
+            vec![LlilStmt::Store {
+                addr,
+                value,
+                size: bits / 8,
+            }]
+        }
+        "movss" | "movsd" | "cvtss2sd" | "cvtsd2ss"
+            if word == 8
+                && ops.len() == 2
+                && ops[0].starts_with("xmm")
+                && (ops[1].starts_with("xmm") || ops[1].contains('[')) =>
+        {
+            let bits = if mn.ends_with("ss") { 32 } else { 64 };
+            let mut operand = parse_operand(func, ops[1]);
+            if mn.starts_with("cvt") {
+                let op = if bits == 32 {
+                    UnaryOp::ToFloat
+                } else {
+                    UnaryOp::ToDouble
+                };
+                operand = func.add_expr(LlilExpr::UnaryOp { op, operand });
+            }
+            let src = func.add_expr(LlilExpr::Float { bits, operand });
+            vec![LlilStmt::SetReg {
+                dest: ops[0].into(),
+                src,
+            }]
+        }
+        "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
+            if word == 8
+                && ops.len() == 2
+                && ops[0].starts_with("xmm")
+                && (ops[1].starts_with("xmm") || ops[1].contains('[')) =>
         {
             let bits = if mn.ends_with("ss") { 32 } else { 64 };
             let op = match &mn[..3] {
-                "add" => Some(BinOp::FAdd),
-                "sub" => Some(BinOp::FSub),
-                "mul" => Some(BinOp::FMul),
-                "div" => Some(BinOp::FDiv),
-                _ => None,
+                "add" => BinOp::FAdd,
+                "sub" => BinOp::FSub,
+                "mul" => BinOp::FMul,
+                _ => BinOp::FDiv,
             };
-            let right = func.reg(ops[1]);
-            let operand = if let Some(op) = op {
-                let left = func.reg(ops[0]);
-                func.binop(op, left, right)
-            } else {
-                right
-            };
+            let left = func.reg(ops[0]);
+            let right = parse_operand(func, ops[1]);
+            let operand = func.binop(op, left, right);
             let src = func.add_expr(LlilExpr::Float { bits, operand });
             vec![LlilStmt::SetReg {
                 dest: ops[0].into(),

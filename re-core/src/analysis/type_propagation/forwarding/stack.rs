@@ -1,9 +1,16 @@
 //! Normalize frame-relative addresses to entry SP plus a byte displacement.
 //! An unbound frame pointer can identify local spills but cannot establish
 //! an incoming argument or prove disjointness with SP.
+use super::floating::Lane;
 use super::{AbiRegisters, E, LlilFunction, MAX_ARGUMENTS, MAX_VALUES, Value, Values};
 use crate::il::llil::BinOp;
 use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone)]
+pub(super) enum Stored {
+    Integer(Values),
+    Float(Lane),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Address {
@@ -98,7 +105,7 @@ impl Layout {
 #[derive(Clone, Default)]
 pub(super) struct Stack<'a> {
     bases: HashMap<&'a str, Address>,
-    cells: BTreeMap<Address, (Values, Option<u64>, u8)>,
+    cells: BTreeMap<Address, (Stored, Option<u64>, u8)>,
     // Bits for untouched incoming argument words. A later unknown store
     // must not allow a missing cell to turn back into an entry argument.
     pristine: u16,
@@ -144,10 +151,16 @@ impl<'a> Stack<'a> {
                 changed = true;
                 *site = None;
             }
-            let n = values.len();
-            values.extend(more);
-            changed |= n != values.len();
-            values.len() <= MAX_VALUES
+            match (values, more) {
+                (Stored::Integer(values), Stored::Integer(more)) => {
+                    let n = values.len();
+                    values.extend(more);
+                    changed |= n != values.len();
+                    values.len() <= MAX_VALUES
+                }
+                (Stored::Float(a), Stored::Float(b)) => a == b && site.is_some(),
+                _ => false,
+            }
         });
         changed || old != (self.bases.len(), self.cells.len(), self.pristine)
     }
@@ -234,11 +247,33 @@ impl<'a> Stack<'a> {
         }
         let address = self.address(il, addr)?;
         if let Some((values, _, stored)) = self.cells.get(&address) {
+            let Stored::Integer(values) = values else {
+                return None;
+            };
             return (*stored == size).then(|| values.clone());
         }
         let input = (layout.first..MAX_ARGUMENTS)
             .find(|&slot| self.pristine & (1 << slot) != 0 && address == layout.incoming(slot))?;
         Some(Values::from([Value::Input(input)]))
+    }
+
+    pub fn float_load(
+        &self,
+        layout: Layout,
+        il: &LlilFunction,
+        addr: usize,
+        bits: u8,
+    ) -> Option<(Lane, Option<u64>)> {
+        let address = self.address(il, addr)?;
+        if let Some((stored, site, _)) = self.cells.get(&address) {
+            let Stored::Float(lane) = stored else {
+                return None;
+            };
+            return (lane.bits == bits).then_some((*lane, *site));
+        }
+        let input = (layout.first..MAX_ARGUMENTS)
+            .find(|&slot| self.pristine & (1 << slot) != 0 && address == layout.incoming(slot))?;
+        Some((Lane::stack(input - layout.first, bits), None))
     }
 
     pub fn store(
@@ -247,7 +282,7 @@ impl<'a> Stack<'a> {
         il: &LlilFunction,
         addr: usize,
         size: u8,
-        values: Option<Values>,
+        values: Option<Stored>,
         site: Option<u64>,
     ) {
         // The x86 lifter uses the same SP decrement expression in both
@@ -286,7 +321,7 @@ impl<'a> Stack<'a> {
         }
     }
 
-    pub fn outgoing(&self, layout: Layout, slot: usize) -> Option<&(Values, Option<u64>, u8)> {
+    pub fn outgoing(&self, layout: Layout, slot: usize) -> Option<&(Stored, Option<u64>, u8)> {
         let sp = self.bases.get(layout.sp)?;
         let addr = sp.add(layout.home + (slot - layout.first) as i64 * i64::from(layout.word))?;
         // Never reinterpret the saved return address or untouched entry

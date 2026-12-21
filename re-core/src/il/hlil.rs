@@ -1098,11 +1098,13 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         }
         HlilExpr::UnaryOp { op, operand } => {
             let prefix = match op {
+                crate::il::llil::UnaryOp::ToFloat => "(float)",
+                crate::il::llil::UnaryOp::ToDouble => "(double)",
                 crate::il::llil::UnaryOp::Not => "~",
                 crate::il::llil::UnaryOp::Neg => "-",
             };
             w.write(prefix);
-            write_child(w, operand, 10, false);
+            write_child(w, operand, 11, false);
         }
         HlilExpr::Cast {
             signed,

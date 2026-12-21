@@ -2,7 +2,7 @@
 //! Keep a register only when every reachable predecessor supplies a value.
 use super::AbiRegisters;
 use crate::il::llil::{LlilExpr as E, LlilFunction, LlilStmt as S};
-use stack::{Layout, Stack};
+use stack::{Layout, Stack, Stored};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 mod floating;
@@ -168,7 +168,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                             state.floats.assign(
                                 self.abi,
                                 self.il,
-                                inst.address,
+                                (inst.address, &state.stack),
                                 dest,
                                 *src,
                                 record.as_deref_mut().map(|r| &mut r.floats),
@@ -225,7 +225,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                                         self.abi,
                                         signature(self.il.entry),
                                         (site, callee, out, sig),
-                                        &old,
+                                        (&old, &state.stack),
                                         &mut report.floats,
                                     );
                                 } else {
@@ -238,7 +238,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                                     }
                                     let outgoing = Layout::new(out);
                                     for slot in out.arg_regs.len()..MAX_ARGUMENTS {
-                                        if let Some((values, store, _)) =
+                                        if let Some((Stored::Integer(values), store, _)) =
                                             state.stack.outgoing(outgoing, slot)
                                         {
                                             report
@@ -324,12 +324,26 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                         {
                             report.stack_stores.insert(inst.address, v.clone());
                         }
+                        let stored = match self.il.exprs.get(*value)? {
+                            E::Float { bits, operand } if *bits == size.saturating_mul(8) => state
+                                .floats
+                                .store(
+                                    self.abi,
+                                    self.il,
+                                    *operand,
+                                    *bits,
+                                    inst.address,
+                                    record.as_deref_mut().map(|r| &mut r.floats),
+                                )
+                                .map(Stored::Float),
+                            _ => values.map(Stored::Integer),
+                        };
                         state.stack.store(
                             layout,
                             self.il,
                             *addr,
                             *size,
-                            values,
+                            stored,
                             (!push).then_some(inst.address),
                         );
                     }

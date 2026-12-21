@@ -139,9 +139,9 @@ impl SignatureFlow {
             self.scalar_entries.insert(entry);
             // Instruction evidence identifies a hardware lane. Prefer a
             // declared layout, then the order of a forwarded prototype.
-            let declared = seeds.get(&entry).and_then(|sig| abi.scalar_registers(sig));
-            for &(i, bits) in &fp.reads {
-                if let Some(slot) = fp.slot(declared.as_deref(), i) {
+            let declared = seeds.get(&entry).and_then(|sig| abi.scalar_locations(sig));
+            for &(location, bits) in &fp.reads {
+                if let Some(slot) = fp.slot(abi, declared.as_deref(), location) {
                     self.scalar_types
                         .entry(Parameter(entry, slot))
                         .or_default()
@@ -165,7 +165,7 @@ impl SignatureFlow {
         if let Some(bits) = fp.result_bits() {
             for lane in fp.exits.values() {
                 let node = Return(entry);
-                if let Some(Value::Call { callee, .. }) = lane.source {
+                if let Some(Value::Call { callee, .. }) = lane.call() {
                     let to = Return(callee);
                     if let Some(ty) = to.known(seeds) {
                         self.projections

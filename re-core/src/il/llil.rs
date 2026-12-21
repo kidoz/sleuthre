@@ -274,6 +274,10 @@ pub enum BinOp {
 pub enum UnaryOp {
     Not,
     Neg,
+    /// Convert a scalar double to single precision, rounding the value.
+    ToFloat,
+    /// Widen a scalar single to double precision.
+    ToDouble,
 }
 
 /// CPU flag conditions used for conditional branches.

@@ -94,6 +94,13 @@ pub(crate) fn float_bits(mut ty: &TypeRef) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum ScalarLocation {
+    Register(&'static str),
+    /// Eight-byte slot after the return address and any home space.
+    Stack(usize),
+}
+
 impl AbiRegisters {
     pub(crate) fn float_register(self, index: usize, bits: u8) -> Option<&'static str> {
         const XMM: [&str; 8] = [
@@ -116,21 +123,21 @@ impl AbiRegisters {
 
     /// Microsoft x64 assigns an ordinal to each argument. System V and
     /// AAPCS64 advance their integer and floating-point banks separately.
-    /// Opaque aggregates, variadics and overflow require a different layout.
-    pub(crate) fn scalar_registers(self, sig: &FunctionSignature) -> Option<Vec<&'static str>> {
+    /// Both banks overflow into the same ordered set of stack slots.
+    pub(crate) fn scalar_locations(self, sig: &FunctionSignature) -> Option<Vec<ScalarLocation>> {
         if sig.is_variadic || sig.parameters.len() > 16 || !matches!(self.ret_reg, "rax" | "x0") {
             return None;
         }
-        let (mut integer, mut float) = (0, 0);
+        let (mut integer, mut float, mut stack) = (0, 0, 0);
         sig.parameters
             .iter()
             .enumerate()
             .map(|(slot, p)| {
-                if let Some(bits) = float_bits(&p.type_ref) {
+                let reg = if let Some(bits) = float_bits(&p.type_ref) {
                     let reg =
-                        self.float_register(if self.windows_slots() { slot } else { float }, bits)?;
+                        self.float_register(if self.windows_slots() { slot } else { float }, bits);
                     float += 1;
-                    Some(reg)
+                    reg
                 } else {
                     let mut ty = &p.type_ref;
                     while let TypeRef::Const(inner) | TypeRef::Volatile(inner) = ty {
@@ -144,13 +151,21 @@ impl AbiRegisters {
                     ) {
                         return None;
                     }
-                    let reg =
-                        *self
-                            .arg_regs
-                            .get(if self.windows_slots() { slot } else { integer })?;
+                    let reg = self
+                        .arg_regs
+                        .get(if self.windows_slots() { slot } else { integer })
+                        .copied();
                     integer += 1;
-                    Some(reg)
-                }
+                    reg
+                };
+                Some(match reg {
+                    Some(r) => ScalarLocation::Register(r),
+                    None => {
+                        let offset = stack;
+                        stack += 1;
+                        ScalarLocation::Stack(offset)
+                    }
+                })
             })
             .collect()
     }

@@ -44,6 +44,25 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         return lift_branch_cond(func, cond, &ops_raw);
     }
 
+    if mn == "fcvt"
+        && let [dest, source] = ops_raw.as_slice()
+        && let (Some(bits), Some(input)) = (scalar_bits(dest), scalar_bits(source))
+        && bits != input
+    {
+        let op = if bits == 32 {
+            UnaryOp::ToFloat
+        } else {
+            UnaryOp::ToDouble
+        };
+        let operand = func.reg(source);
+        let operand = func.add_expr(LlilExpr::UnaryOp { op, operand });
+        let src = func.add_expr(LlilExpr::Float { bits, operand });
+        return vec![LlilStmt::SetReg {
+            dest: dest.to_string(),
+            src,
+        }];
+    }
+
     // Scalar S/D registers alias the low part of V registers. Exclude
     // vector arrangements and bitwise transfers to integer registers.
     if matches!(mn.as_str(), "fmov" | "fadd" | "fsub" | "fmul" | "fdiv")
@@ -128,6 +147,8 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "tst" => lift_tst(func, &ops_raw),
 
         // --- Loads / stores ---
+        "ldur" => lift_ldr(func, "ldr", &ops_raw),
+        "stur" => lift_str(func, "str", &ops_raw),
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" => lift_ldr(func, &mn, &ops_raw),
         "str" | "strb" | "strh" => lift_str(func, &mn, &ops_raw),
         "ldp" => lift_ldp(func, &ops_raw),
@@ -352,9 +373,21 @@ fn mem_size_from_mnemonic(mn: &str) -> u8 {
     }
 }
 
-/// Determine register width (4 for w-registers, 8 for x-registers).
+fn scalar_bits(reg: &str) -> Option<u8> {
+    let bits = match reg.as_bytes().first()? {
+        b's' => 32,
+        b'd' => 64,
+        _ => return None,
+    };
+    (reg.get(1..)?.parse::<u8>().ok()? < 32).then_some(bits)
+}
+
+/// Width of a general purpose or scalar floating-point register.
 fn reg_size(name: &str) -> u8 {
     let name = name.trim();
+    if let Some(bits) = scalar_bits(name) {
+        return bits / 8;
+    }
     if name.starts_with('w') || name == "wzr" {
         4
     } else {
@@ -1107,6 +1140,12 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
         };
         let access = parse_mem_access(func, &full_mem);
         let mut loaded = func.load(access.addr, size);
+        if let Some(bits) = scalar_bits(dest) {
+            loaded = func.add_expr(LlilExpr::Float {
+                bits,
+                operand: loaded,
+            });
+        }
         if matches!(mn, "ldrsb" | "ldrsh" | "ldrsw") {
             loaded = func.add_expr(LlilExpr::Sx {
                 bits: size * 8,
@@ -1151,7 +1190,13 @@ fn lift_str(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
             mem_str.to_string()
         };
         let access = parse_mem_access(func, &full_mem);
-        let value = parse_operand(func, src_reg);
+        let mut value = parse_operand(func, src_reg);
+        if let Some(bits) = scalar_bits(src_reg) {
+            value = func.add_expr(LlilExpr::Float {
+                bits,
+                operand: value,
+            });
+        }
         let mut stmts = vec![LlilStmt::Store {
             addr: access.addr,
             value,

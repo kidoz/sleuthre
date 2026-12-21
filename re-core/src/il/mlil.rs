@@ -619,6 +619,12 @@ pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
             let operand = fold_constants(operand);
             if let MlilExpr::Const(v) = &operand {
                 let result = match op {
+                    UnaryOp::ToFloat | UnaryOp::ToDouble => {
+                        return MlilExpr::UnaryOp {
+                            op: *op,
+                            operand: Box::new(operand),
+                        };
+                    }
                     UnaryOp::Not => !v,
                     UnaryOp::Neg => (-((*v) as i64)) as u64,
                 };
@@ -630,6 +636,7 @@ pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
                 operand: inner,
             } = &operand
                 && inner_op == op
+                && matches!(op, UnaryOp::Not | UnaryOp::Neg)
             {
                 return (**inner).clone();
             }
