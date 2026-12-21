@@ -343,6 +343,43 @@ and comparison immediates stay numeric even if their values match known
 addresses. Unsupported modifiers, out-of-range counts and modified
 comparisons against the stack pointer remain unresolved.
 
+#### AArch64 arithmetic and logical flags
+
+[`ADDS`](https://www.scs.stanford.edu/~zyedidia/arm64/adds_addsub_shift.html)
+and [`SUBS`](https://www.scs.stanford.edu/~zyedidia/arm64/subs_addsub_ext.html)
+write a result and update the negative, zero, carry and overflow flags
+(NZCV). The decompiler evaluates the condition using the original input
+values. The arithmetic result wraps at the destination width. A write to
+a W register also clears the upper half of the corresponding X register.
+
+For example, the following function adds one and then increments the
+result again if the first addition produced a carry.
+
+```asm
+adds w0, w0, #1
+cinc w0, w0, hs
+ret
+```
+
+With `UINT32_MAX` as input, the first addition produces zero and sets
+carry. The function returns one. When the destination also supplies
+an input, the lifter saves its old value for the flag test. At a control
+flow join, that saved input can appear as a separate local in C.
+
+[`TST` and `ANDS`](https://www.scs.stanford.edu/~zyedidia/arm64/ands_log_shift.html)
+derive negative and zero from a bitwise AND and clear carry and overflow.
+They accept [logical immediates](https://www.scs.stanford.edu/~zyedidia/arm64/ands_log_imm.html)
+and same-width registers, including `LSL`, `LSR`, `ASR` and `ROR`.
+A condition that tests only a cleared flag can reduce to a constant.
+`NEGS` follows the subtraction rules with a zero first operand.
+
+Recovery follows NZCV within a basic block. An unresolved instruction,
+a call or a write to an unsaved comparison input ends that reuse.
+Stack-pointer operands remain unsupported. When an integer flag producer
+writes X0 and a subsequent `FCSEL` uses those flags to write S0 or D0,
+inference favors the floating-point selection as the return value.
+A declared signature takes precedence.
+
 #### AArch64 conditional arithmetic
 
 An integer select can consume a plain `CMP` or any of the comparison

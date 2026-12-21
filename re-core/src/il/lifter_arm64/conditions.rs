@@ -34,7 +34,7 @@ fn float_flags(func: &mut LlilFunction, a: &str, b: &str, allow_zero: bool) -> O
     Some(func.binop(BinOp::FloatFlags(bits), left, right))
 }
 
-fn gp_bits(reg: &str) -> Option<u8> {
+pub(super) fn gp_bits(reg: &str) -> Option<u8> {
     let n = reg.strip_prefix(['w', 'x'])?;
     if n != "zr"
         && !(n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u8>().is_ok_and(|n| n <= 30))
@@ -44,7 +44,7 @@ fn gp_bits(reg: &str) -> Option<u8> {
     Some(if reg.starts_with('w') { 32 } else { 64 })
 }
 
-fn unsigned_immediate(s: &str, max: u64) -> Option<u64> {
+pub(super) fn unsigned_immediate(s: &str, max: u64) -> Option<u64> {
     s.strip_prefix('#')?
         .as_bytes()
         .first()?
@@ -67,7 +67,7 @@ fn integer_flags(func: &mut LlilFunction, a: &str, b: &str, add: bool, max: u64)
 
 /// Lift the second source of an A64 shifted or extended comparison.
 /// Shift amounts are bounded by the encoding, never masked into range.
-fn modified_rhs(
+pub(super) fn modified_rhs(
     func: &mut LlilFunction,
     bits: u8,
     zero_left: bool,
@@ -152,6 +152,36 @@ fn modified_rhs(
 /// Comparison sources are either bare registers or a constant shift
 /// over at most two casts. Track the physical input through both casts.
 pub(crate) fn comparison_register(func: &LlilFunction, id: ExprId) -> Option<&str> {
+    // ROR is a pair of complementary shifts of the same word.
+    let id = if let LlilExpr::BinOp {
+        op: BinOp::Or,
+        left,
+        right,
+    } = *func.exprs.get(id)?
+    {
+        let LlilExpr::BinOp {
+            op: BinOp::Shr,
+            left: a,
+            ..
+        } = *func.exprs.get(left)?
+        else {
+            return None;
+        };
+        let LlilExpr::BinOp {
+            op: BinOp::Shl,
+            left: b,
+            ..
+        } = *func.exprs.get(right)?
+        else {
+            return None;
+        };
+        if a != b {
+            return None;
+        }
+        left
+    } else {
+        id
+    };
     let mut id = match *func.exprs.get(id)? {
         LlilExpr::BinOp {
             op: BinOp::Shl | BinOp::Shr | BinOp::Sar,
@@ -245,6 +275,7 @@ enum Operation {
     Float,
     // Plain CMP branches are handled by the existing integer lowering.
     CompareSeed,
+    Test,
     Integer { add: bool },
 }
 
@@ -260,7 +291,7 @@ struct Comparison {
 }
 
 // One bit per physical register. W/X overlap one another but never S/D.
-fn register_mask(name: &str) -> u64 {
+pub(super) fn register_mask(name: &str) -> u64 {
     let (offset, number) = if let Some(n) = name.strip_prefix(['w', 'x']) {
         (32, n)
     } else if let Some(n) = name.strip_prefix(['b', 'h', 's', 'd', 'q', 'v']) {
@@ -286,9 +317,10 @@ impl Comparison {
         };
         let (op, bits) = match op {
             BinOp::FloatFlags(bits) => (Operation::Float, bits),
+            BinOp::TestFlags(bits) => (Operation::Test, bits),
             BinOp::IntFlags { bits, add } => (Operation::Integer { add }, bits),
             BinOp::Sub => {
-                // SUBS and CBZ also lower to Sub. Only an unmodified CMP
+                // CBZ also lowers to Sub. Only an unmodified CMP
                 // supplies both operands in the form needed here.
                 let insn = insn.filter(|i| i.mnemonic.eq_ignore_ascii_case("cmp"))?;
                 let ops = split_arm64_operands(&insn.op_str);
@@ -315,6 +347,12 @@ impl Comparison {
     }
 
     fn test(self, cc: FlagCondition) -> BinOp {
+        if matches!(self.op, Operation::Test) {
+            return BinOp::TestCmp {
+                bits: self.bits,
+                condition: cc,
+            };
+        }
         if !matches!(self.op, Operation::Float) {
             return BinOp::IntCmp {
                 bits: self.bits,

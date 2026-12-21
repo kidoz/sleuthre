@@ -1273,6 +1273,49 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             }
         }
         HlilExpr::BinOp {
+            op: BinOp::TestCmp { bits, condition },
+            left,
+            right,
+        } => {
+            use FlagCondition::*;
+            // Logical flag writes clear C and V. Signed comparisons then
+            // reduce to a signed test of the masked result against zero.
+            let relation = match condition {
+                E => " == 0",
+                Ne => " != 0",
+                Neg | Slt => " < 0",
+                NonNegative | Sge => " >= 0",
+                Sle => " <= 0",
+                Sgt => " > 0",
+                Ult | Ule | NoOverflow => {
+                    w.write("true");
+                    return None;
+                }
+                Uge | Ugt | Overflow => {
+                    w.write("false");
+                    return None;
+                }
+            };
+            let cast = format!("(uint{bits}_t)");
+            if parent_prec >= 7 {
+                w.write("(");
+            }
+            if !matches!(condition, E | Ne) {
+                w.write(&format!("(int{bits}_t)"));
+            }
+            w.write("(");
+            w.write(&cast);
+            write_child(w, left, 11, false);
+            w.write(" & ");
+            w.write(&cast);
+            write_child(w, right, 11, true);
+            w.write(")");
+            w.write(relation);
+            if parent_prec >= 7 {
+                w.write(")");
+            }
+        }
+        HlilExpr::BinOp {
             op:
                 BinOp::IntCmp {
                     bits,
@@ -1574,7 +1617,9 @@ fn op_precedence(op: &BinOp) -> u8 {
         | BinOp::FDiv => 10,
         BinOp::Add | BinOp::Sub | BinOp::FAdd | BinOp::FSub => 9,
         BinOp::Shl | BinOp::Shr | BinOp::Sar => 8,
-        BinOp::IntFlags { .. }
+        BinOp::TestFlags(_)
+        | BinOp::TestCmp { .. }
+        | BinOp::IntFlags { .. }
         | BinOp::IntCmp { .. }
         | BinOp::FloatFlags(_)
         | BinOp::FloatCmp { .. }

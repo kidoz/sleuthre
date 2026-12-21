@@ -231,6 +231,113 @@ impl FlowSsa {
         }
     }
 
+    /// Keep a real snapshot when phi lowering will coalesce the old
+    /// register and the arithmetic result into one mutable variable.
+    pub(crate) fn protect_flag_inputs(&self, func: &mut MlilFunction) {
+        if self.phis.is_empty() {
+            return;
+        }
+        let joined: HashSet<_> = self.phis.iter().map(|p| &p.result.name).collect();
+        for inst in &mut func.instructions {
+            if let Some((dest, bits)) = inst.flag_result()
+                && joined.contains(&dest.name)
+                && inst.stmts.len() == 3
+                && let MlilStmt::Assign { src, .. } = &mut inst.stmts[0]
+            {
+                *src = MlilExpr::Cast {
+                    bits,
+                    signed: false,
+                    operand: Box::new(src.clone()),
+                };
+            }
+        }
+    }
+
+    /// An ALU instruction may define a dead word even when NZCV is live.
+    /// Use the reaching X0 definition at each RET in fully resolved leaves.
+    pub(crate) fn recover_flag_results(&self, func: &mut MlilFunction, integer_return: bool) {
+        if self.conservative
+            || !self.phis.is_empty()
+            || !func.instructions.iter().any(|i| i.flag_result().is_some())
+        {
+            return;
+        }
+        let mut last = VER_UNKNOWN;
+        let mut returns = self.returns.iter();
+        let mut exits = HashMap::new();
+        let mut results = HashSet::new();
+        for inst in &func.instructions {
+            if let Some((dest, _)) = inst.flag_result()
+                && dest.name == "x0"
+            {
+                results.insert(dest.version);
+            }
+            for stmt in &inst.stmts {
+                match stmt {
+                    MlilStmt::Assign { dest, .. } if dest.name == "x0" => last = dest.version,
+                    MlilStmt::Call { .. } | MlilStmt::Unimplemented { .. } => return,
+                    MlilStmt::Jump { target } | MlilStmt::BranchIf { target, .. } => {
+                        let MlilExpr::Const(target) = target else {
+                            return;
+                        };
+                        if func
+                            .instructions
+                            .binary_search_by_key(target, |i| i.address)
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    MlilStmt::Return => {
+                        // Straight-line leaves skip flow analysis.
+                        let version = returns
+                            .next()
+                            .map_or(last, |s| s.get("x0").copied().unwrap_or(VER_UNKNOWN));
+                        exits.insert(inst.address, version);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if exits.is_empty() {
+            return;
+        }
+        let mut live = HashSet::new();
+        for inst in &mut func.instructions {
+            for stmt in &mut inst.stmts {
+                for_each_use_expr_mut(stmt, |e| collect_ssavars_in_expr(e, &mut live));
+            }
+            if integer_return
+                && let Some(&version) = exits.get(&inst.address)
+                && results.contains(&version)
+            {
+                let dest = SsaVar {
+                    name: "x0".into(),
+                    version,
+                };
+                live.insert(dest.clone());
+                // Bind a non-adjacent result at its own exit. The ordinary
+                // return folding pass consumes this copy.
+                if !self.returns.is_empty() && matches!(inst.stmts.as_slice(), [MlilStmt::Return]) {
+                    inst.stmts.insert(
+                        0,
+                        MlilStmt::Assign {
+                            src: MlilExpr::Var(dest.clone()),
+                            dest,
+                        },
+                    );
+                }
+            }
+        }
+        for inst in &mut func.instructions {
+            if let Some((dest, _)) = inst.flag_result()
+                && !live.contains(dest)
+            {
+                inst.stmts.pop();
+            }
+        }
+    }
+
     pub(crate) fn joined_return(&self, reg: &str) -> bool {
         let [ret] = self.returns.as_slice() else {
             return false;

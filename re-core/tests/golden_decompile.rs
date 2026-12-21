@@ -1179,3 +1179,71 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_flag_alu_keeps_pre_write_inputs_and_mask_flags() {
+    let arm = arm_comparisons;
+    let source = [
+        arm("inc_carry", &[0x31000400, 0x1a803400, 0xd65f03c0]),
+        arm("sum_overflow", &[0xab010001, 0x9a806020, 0xd65f03c0]),
+        arm("borrow", &[0xf1000400, 0x1a9f27e0, 0xd65f03c0]),
+        arm("distance", &[0x6b010000, 0x5a80a400, 0xd65f03c0]),
+        arm("sign_bit", &[0xf241001f, 0x1a9f57e0, 0xd65f03c0]),
+        arm("rotate_mask", &[0x6ac11c1f, 0x1a9f07e0, 0xd65f03c0]),
+        arm("carry_clear", &[0x6a01001f, 0x1a9f37e0, 0xd65f03c0]),
+        arm("overflow_clear", &[0x6a01001f, 0x1a9f67e0, 0xd65f03c0]),
+        arm("masked", &[0xea010000, 0x9a801400, 0xd65f03c0]),
+        arm("neg_overflow", &[0xeb0003e0, 0x1a9f77e0, 0xd65f03c0]),
+        arm("add_page", &[0xb1400400, 0xda807400, 0xd65f03c0]),
+        arm(
+            "joined_sum",
+            &[0x2b010000, 0x54000042, 0x52800020, 0xd65f03c0],
+        ),
+        arm(
+            "split_sum",
+            &[0x2b010000, 0x54000062, 0x52800020, 0xd65f03c0, 0xd65f03c0],
+        ),
+        arm(
+            "split_other",
+            &[0xab010000, 0x54000042, 0xd65f03c0, 0xd2800020, 0xd65f03c0],
+        ),
+        arm("float_result", &[0x2b010000, 0x1e61bc00, 0xd65f03c0]),
+        arm("word_sum", &[0x31000400, 0x9a812000, 0xd65f03c0]),
+        arm(
+            "carry_branch",
+            &[
+                0x2b010000, 0x54000062, 0x52800000, 0xd65f03c0, 0x52800020, 0xd65f03c0,
+            ],
+        ),
+        arm(
+            "mask_chain",
+            &[0xea81fc1f, 0xba431047, 0x1a9fb7e0, 0xd65f03c0],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (inc_carry(UINT32_MAX) != 1 || inc_carry(1) != 2) return 1;
+    if (sum_overflow(INT64_MAX,1) != (UINT64_C(1)<<63) || sum_overflow(1,2) != 1) return 2;
+    if (!borrow(0) || borrow(1)) return 3;
+    if (distance(1,5) != 4 || distance(INT32_MIN,INT32_MAX) != UINT32_MAX) return 4;
+    if (!sign_bit(INT64_MIN) || sign_bit(INT64_MAX)) return 5;
+    if (!rotate_mask(1,128) || !rotate_mask(1u<<25,1) || rotate_mask(1,1)) return 6;
+    if (carry_clear(1,1) || !overflow_clear(0,0)) return 7;
+    if (masked(3,2) != 2 || masked(1,2) != 1) return 8;
+    if (!neg_overflow(INT64_MIN) || neg_overflow(INT64_MAX)) return 9;
+    if (add_page(0) != 4096 || add_page(INT64_MAX) != (UINT64_C(1)<<63)-4095) return 10;
+    if (!carry_branch(UINT32_MAX,1) || carry_branch(0,1)) return 11;
+    if (!mask_chain(1,INT64_MIN,1,1) || mask_chain(1,0,1,1)) return 12;
+    if (joined_sum(UINT32_MAX,3) != 2 || joined_sum(1,1) != 1) return 13;
+    if (split_sum(UINT32_MAX,3) != 2 || split_sum(1,1) != 1) return 14;
+    if (split_other(2,3) != 5 || split_other(UINT64_MAX,2) != 1) return 15;
+    if (float_result(INT32_MIN,1,1.5,2.5) != 1.5 || float_result(INT32_MAX,1,1.5,2.5) != 2.5) return 16;
+    if (word_sum(UINT32_MAX,3) != 0 || word_sum(0,UINT64_MAX) != UINT64_MAX) return 17;
+    return 0;
+}
+"#,
+    );
+}

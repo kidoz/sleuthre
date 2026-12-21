@@ -1,6 +1,7 @@
 //! ARM64 (AArch64) lifter: converts native instructions to LLIL.
 
 mod conditions;
+mod flag_alu;
 pub(crate) use conditions::comparison_register;
 
 use crate::disasm::Instruction;
@@ -31,7 +32,8 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
     if instructions.iter().any(|i| {
         [
             "fcmp", "fcmpe", "fccmp", "fccmpe", "ccmp", "ccmn", "cmn", "csel", "csinc", "csinv",
-            "csneg", "cinc", "cinv", "cneg", "cset", "csetm",
+            "csneg", "cinc", "cinv", "cneg", "cset", "csetm", "adds", "subs", "negs", "ands",
+            "tst",
         ]
         .iter()
         .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
@@ -228,20 +230,23 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "movn" => lift_movn(func, &ops_raw),
 
         // --- Arithmetic ---
-        "add" | "adds" => lift_alu3(func, BinOp::Add, &ops_raw, mn == "adds"),
-        "sub" | "subs" => lift_alu3(func, BinOp::Sub, &ops_raw, mn == "subs"),
-        "mul" => lift_alu3(func, BinOp::Mul, &ops_raw, false),
+        "adds" | "subs" | "negs" | "ands" | "tst" => {
+            flag_alu::lift(func, insn, &mn).unwrap_or_default()
+        }
+        "add" => lift_alu3(func, BinOp::Add, &ops_raw),
+        "sub" => lift_alu3(func, BinOp::Sub, &ops_raw),
+        "mul" => lift_alu3(func, BinOp::Mul, &ops_raw),
 
         // --- Bitwise ---
-        "and" | "ands" => lift_alu3(func, BinOp::And, &ops_raw, mn == "ands"),
-        "orr" => lift_alu3(func, BinOp::Or, &ops_raw, false),
-        "eor" => lift_alu3(func, BinOp::Xor, &ops_raw, false),
-        "lsl" => lift_alu3(func, BinOp::Shl, &ops_raw, false),
-        "lsr" => lift_alu3(func, BinOp::Shr, &ops_raw, false),
-        "asr" => lift_alu3(func, BinOp::Sar, &ops_raw, false),
+        "and" => lift_alu3(func, BinOp::And, &ops_raw),
+        "orr" => lift_alu3(func, BinOp::Or, &ops_raw),
+        "eor" => lift_alu3(func, BinOp::Xor, &ops_raw),
+        "lsl" => lift_alu3(func, BinOp::Shl, &ops_raw),
+        "lsr" => lift_alu3(func, BinOp::Shr, &ops_raw),
+        "asr" => lift_alu3(func, BinOp::Sar, &ops_raw),
 
         // --- Unary ---
-        "neg" | "negs" => lift_unary(func, UnaryOp::Neg, &ops_raw),
+        "neg" => lift_unary(func, UnaryOp::Neg, &ops_raw),
         "mvn" => lift_unary(func, UnaryOp::Not, &ops_raw),
 
         // --- Comparison / test ---
@@ -249,7 +254,6 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "cmp" | "cmn" => conditions::integer_compare(func, &insn.op_str, mn == "cmn")
             .into_iter()
             .collect(),
-        "tst" => lift_tst(func, &ops_raw),
 
         // --- Loads / stores ---
         "ldur" => lift_ldr(func, "ldr", &ops_raw),
@@ -1127,20 +1131,26 @@ fn lift_movn(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     }]
 }
 
-fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str], sets_flags: bool) -> Vec<LlilStmt> {
+fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str]) -> Vec<LlilStmt> {
     // ARM64 3-operand: dest, src1, src2
     // Also handles 2-operand form (e.g. add x0, x0, #1 sometimes printed as add x0, #1 in aliases)
     if ops.len() == 3 {
         let left = parse_operand(func, ops[1]);
         let right = parse_operand(func, ops[2]);
         let result = func.binop(op, left, right);
-        alu_result_stmts(ops[0], result, sets_flags)
+        vec![LlilStmt::SetReg {
+            dest: ops[0].into(),
+            src: result,
+        }]
     } else if ops.len() == 2 {
         // 2-operand alias: dest = dest OP src
         let left = parse_operand(func, ops[0]);
         let right = parse_operand(func, ops[1]);
         let result = func.binop(op, left, right);
-        alu_result_stmts(ops[0], result, sets_flags)
+        vec![LlilStmt::SetReg {
+            dest: ops[0].into(),
+            src: result,
+        }]
     } else if ops.len() == 4 {
         // Shifted-register form: `add x0, x1, x2, lsl #2` — the canonical
         // array-indexing idiom. Extend modifiers (uxtw/sxtw/…) need width
@@ -1149,7 +1159,10 @@ fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str], sets_flags: bool)
         let inner = parse_operand(func, ops[2]);
         if let Some(shifted) = apply_shift_modifier(func, inner, ops[3]) {
             let result = func.binop(op, left, shifted);
-            alu_result_stmts(ops[0], result, sets_flags)
+            vec![LlilStmt::SetReg {
+                dest: ops[0].into(),
+                src: result,
+            }]
         } else {
             vec![LlilStmt::Unimplemented {
                 mnemonic: format!("alu-{:?}", op).to_lowercase(),
@@ -1163,26 +1176,6 @@ fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str], sets_flags: bool)
             op_str: ops.join(", "),
         }]
     }
-}
-
-/// Destination assignment for an ALU result, preceded by a `__flags` def for
-/// flag-setting forms (`adds`/`subs`/`ands`) so `subs…; b.ne` folds into a
-/// relational expression like `cmp` does. The flags def comes first: its
-/// operand reads must be the pre-assignment values when the destination is
-/// also an operand (`subs x0, x0, #1`).
-fn alu_result_stmts(dest: &str, result: ExprId, sets_flags: bool) -> Vec<LlilStmt> {
-    let mut stmts = Vec::new();
-    if sets_flags {
-        stmts.push(LlilStmt::SetReg {
-            dest: "__flags".to_string(),
-            src: result,
-        });
-    }
-    stmts.push(LlilStmt::SetReg {
-        dest: dest.trim().to_string(),
-        src: result,
-    });
-    stmts
 }
 
 /// Apply an ARM64 shift modifier (`lsl #2`, `lsr #1`, `asr #3`) to `value`.
@@ -1211,19 +1204,6 @@ fn lift_unary(func: &mut LlilFunction, op: UnaryOp, ops: &[&str]) -> Vec<LlilStm
     let result = func.add_expr(LlilExpr::UnaryOp { op, operand: src });
     vec![LlilStmt::SetReg {
         dest: ops[0].trim().to_string(),
-        src: result,
-    }]
-}
-
-fn lift_tst(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
-    if ops.len() < 2 {
-        return vec![LlilStmt::Nop];
-    }
-    let left = parse_operand(func, ops[0]);
-    let right = parse_operand(func, ops[1]);
-    let result = func.binop(BinOp::And, left, right);
-    vec![LlilStmt::SetReg {
-        dest: "__flags".into(),
         src: result,
     }]
 }
@@ -1557,9 +1537,13 @@ mod tests {
         let insns = [make_insn(0x1000, "subs", "x0, x0, #1")];
         let func = lift_function("t", 0x1000, &insns);
         let stmts = &func.instructions[0].stmts;
-        assert_eq!(stmts.len(), 2);
-        assert!(matches!(&stmts[0], LlilStmt::SetReg { dest, .. } if dest == "__flags"));
-        assert!(matches!(&stmts[1], LlilStmt::SetReg { dest, .. } if dest == "x0"));
+        assert_eq!(stmts.len(), 3);
+        assert!(
+            matches!(&stmts[0], LlilStmt::SetReg { dest, src } if dest == "x0_before_1000"
+            && matches!(&func.exprs[*src], LlilExpr::Reg(r) if r == "x0"))
+        );
+        assert!(matches!(&stmts[1], LlilStmt::SetReg { dest, .. } if dest == "__flags"));
+        assert!(matches!(&stmts[2], LlilStmt::SetReg { dest, .. } if dest == "x0"));
     }
 
     #[test]
@@ -1645,7 +1629,7 @@ mod tests {
     fn float_comparison_cannot_cross_clobbers_or_an_incoming_branch() {
         for (mn, args) in [
             ("cmp", "x0, x1"),
-            ("adds", "x2, x0, x1"),
+            ("adds", "x2, x0, w1"),
             ("bl", "#0x2000"),
             ("unknown", ""),
             ("fmov", "s0, s2"),
@@ -1828,7 +1812,7 @@ mod tests {
             ("mov", "x2, x5"),
             ("mov", "w3, w7"),
             ("bl", "#0x100"),
-            ("tst", "x0, x1"),
+            ("tst", "x0, w1"),
         ] {
             let ins = [
                 make_insn(0, "cmp", "x0, x1"),
@@ -2511,10 +2495,87 @@ mod tests {
                 assert_eq!(dest, "__flags");
                 assert!(matches!(
                     func.exprs[*src],
-                    LlilExpr::BinOp { op: BinOp::And, .. }
+                    LlilExpr::BinOp {
+                        op: BinOp::TestFlags(64),
+                        ..
+                    }
                 ));
             }
             other => panic!("Expected SetReg __flags, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn flag_alu_replaces_pending_flags_and_stops_at_clobbers() {
+        let ins = [
+            make_insn(0, "fcmp", "d0, d1"),
+            make_insn(4, "adds", "x2, x0, x1"),
+            make_insn(8, "fcsel", "d0, d0, d1, lt"),
+            make_insn(12, "ccmp", "x2, x3, #0, eq"),
+            make_insn(16, "tst", "x0, x1, ror #7"),
+            make_insn(20, "cset", "w4, ne"),
+            make_insn(24, "mov", "w1, w5"),
+            make_insn(28, "cset", "w4, mi"),
+        ];
+        let f = lift_function("t", 0, &ins);
+        let LlilStmt::SetReg { src, .. } = f.instructions[2].stmts[0] else {
+            panic!("missing FCSEL")
+        };
+        let LlilExpr::Float { operand, .. } = f.exprs[src] else {
+            panic!("missing FP result")
+        };
+        let LlilExpr::Select([cond, ..]) = f.exprs[operand] else {
+            panic!("missing predicate")
+        };
+        assert!(matches!(
+            f.exprs[cond],
+            LlilExpr::BinOp {
+                op: BinOp::IntCmp {
+                    add: true,
+                    condition: FlagCondition::Slt,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(
+            matches!(f.instructions[5].stmts[0], LlilStmt::SetReg {src,..} if matches!(f.exprs[src], LlilExpr::BinOp {op: BinOp::TestCmp {bits:64,condition:FlagCondition::Ne}, ..}))
+        );
+        assert!(matches!(
+            f.instructions[7].stmts[0],
+            LlilStmt::Unimplemented { .. }
+        ));
+    }
+
+    #[test]
+    fn flag_alu_rejects_malformed_operands_and_invalid_masks() {
+        for (mn, args) in [
+            ("adds", "x0, w0, w1"),
+            ("adds", "x0, x1, #4096"),
+            ("adds", "x0, x1, x2, ror #1"),
+            ("subs", "x0, x1, w2, sxtw #5"),
+            ("subs", "x0, x1, x2, asr #64"),
+            ("negs", "x0, #1"),
+            ("ands", "w0, w1, w2, uxtw"),
+            ("tst", "w0, #0"),
+            ("tst", "x0, #-1"),
+            ("tst", "w0, #0xffffffff"),
+            ("tst", "w0, #0x100000001"),
+            ("tst", "x0, #-0x-8000000000000000"),
+            ("tst", "x0, #5"),
+            ("tst", "w0, w1, ror #32"),
+            ("tst", "x0, #1, lsl #2"),
+            ("tst", "x0,, x1"),
+            ("tst", "x0, x1, lsl #1,"),
+        ] {
+            let ins = [make_insn(0, mn, args), make_insn(4, "cset", "w0,eq")];
+            let f = lift_function("t", 0, &ins);
+            assert!(
+                f.instructions
+                    .iter()
+                    .all(|i| matches!(i.stmts.as_slice(), [LlilStmt::Unimplemented { .. }])),
+                "{mn} {args}"
+            );
         }
     }
 

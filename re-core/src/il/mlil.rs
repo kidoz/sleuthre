@@ -126,6 +126,33 @@ pub struct MlilInst {
     pub stmts: Vec<MlilStmt>,
 }
 
+impl MlilInst {
+    /// The word written alongside AArch64 NZCV, after an optional input save.
+    pub(super) fn flag_result(&self) -> Option<(&SsaVar, u8)> {
+        let [
+            ..,
+            MlilStmt::Assign {
+                dest: flags,
+                src: MlilExpr::BinOp { op, .. },
+            },
+            MlilStmt::Assign {
+                dest,
+                src:
+                    MlilExpr::Cast {
+                        bits,
+                        signed: false,
+                        ..
+                    },
+            },
+        ] = self.stmts.as_slice()
+        else {
+            return None;
+        };
+        (flags.name == "__flags" && matches!(op, BinOp::IntFlags { .. } | BinOp::TestFlags(_)))
+            .then_some((dest, *bits))
+    }
+}
+
 /// An MLIL function in SSA form.
 #[derive(Debug, Clone)]
 pub struct MlilFunction {
@@ -465,6 +492,14 @@ pub fn version_defs_and_uses(func: &mut MlilFunction) {
     // is actually reassigned.
     let mut def_counts: HashMap<String, u32> = HashMap::new();
     for inst in &func.instructions {
+        // A flag-setting write has two live values when it overwrites
+        // an input. Give its output a separate name even on a single def,
+        // otherwise copy propagation aliases the saved input to the result.
+        if inst.stmts.len() == 3
+            && let Some((dest, _)) = inst.flag_result()
+        {
+            *def_counts.entry(dest.name.clone()).or_insert(0) += 1;
+        }
         for stmt in &inst.stmts {
             if let MlilStmt::Assign { dest, .. } = stmt {
                 *def_counts.entry(dest.name.clone()).or_insert(0) += 1;
@@ -1997,7 +2032,11 @@ mod tests {
             matches!(
                 &cond,
                 MlilExpr::BinOp {
-                    op: BinOp::CmpNe,
+                    op: BinOp::IntCmp {
+                        bits: 64,
+                        add: false,
+                        condition: FlagCondition::Ne
+                    },
                     ..
                 }
             ),
@@ -2006,9 +2045,7 @@ mod tests {
         );
     }
 
-    /// `subs x0, x0, #1; b.ne` — the destination overlaps an operand, so the
-    /// recorded flag source is stale at the branch. The fold must NOT fire
-    /// (a folded `x0 - 1 != 0` would read the post-decrement x0).
+    /// The branch must test the input saved before decrementing X0.
     #[test]
     fn subs_overlapping_dest_does_not_fold_stale_flags() {
         let insns = [
@@ -2027,8 +2064,9 @@ mod tests {
             })
             .expect("a conditional branch");
         assert!(
-            matches!(&cond, MlilExpr::Var(v) if v.name.starts_with("flag_")),
-            "must fall back to the opaque flag var, got {:?}",
+            matches!(&cond, MlilExpr::BinOp {op:BinOp::IntCmp { bits:64, add:false, condition:FlagCondition::Ne },left,right}
+                if matches!(left.as_ref(),MlilExpr::Var(v) if v.name=="x0_before_1000") && matches!(right.as_ref(),MlilExpr::Const(1))),
+            "expected the pre-decrement input, got {:?}",
             cond
         );
     }

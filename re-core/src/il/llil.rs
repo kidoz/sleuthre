@@ -288,6 +288,12 @@ pub enum BinOp {
         relation: FloatRelation,
         negated: bool,
     },
+    /// AArch64 logical flags (N/Z from the mask, C/V cleared).
+    TestFlags(u8),
+    TestCmp {
+        bits: u8,
+        condition: FlagCondition,
+    },
     /// AArch64 comparison flags from subtraction (CMP) or addition (CMN).
     IntFlags {
         bits: u8,
@@ -589,6 +595,8 @@ impl LlilFunction {
 impl fmt::Display for BinOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            BinOp::TestFlags(_) => "tst",
+            BinOp::TestCmp { bits, condition } => return write!(f, "tst{bits}.{condition:?}"),
             BinOp::IntFlags { add, .. } => {
                 if *add {
                     "cmn"

@@ -1527,12 +1527,21 @@ fn resolve_binary_operands(
     mut resolve: impl FnMut(&mut HlilExpr),
 ) {
     use crate::il::llil::BinOp;
-    let flags = matches!(op, BinOp::IntCmp { .. });
+    let flags = matches!(op, BinOp::IntCmp { .. } | BinOp::TestCmp { .. });
     let shift = matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Sar);
     if !flags || !matches!(left, HlilExpr::Const(_)) {
         resolve(left);
     }
-    if !(flags || shift) || !matches!(right, HlilExpr::Const(_)) {
+    let word_arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::And)
+        && matches!(
+            left,
+            HlilExpr::Cast {
+                signed: false,
+                bits: 32 | 64,
+                ..
+            }
+        );
+    if !(flags || shift || word_arithmetic) || !matches!(right, HlilExpr::Const(_)) {
         resolve(right);
     }
 }
@@ -2426,6 +2435,10 @@ fn negate_branch_condition(mut cond: HlilExpr) -> HlilExpr {
                 relation: *relation,
                 negated: !*negated,
             }),
+            BinOp::TestCmp { bits, condition } => Some(BinOp::TestCmp {
+                bits: *bits,
+                condition: condition.inverse(),
+            }),
             BinOp::IntCmp {
                 bits,
                 add,
@@ -3091,6 +3104,7 @@ pub(crate) fn decompile_with_calls(
         branch_calls::BranchCalls::recover(&llil, &mut mlil, arch, conventions, types, calls);
     recover_x86_this_arguments(&mut mlil, arch, conventions);
     let mut expressions = super::origins::Expressions::collect(&mlil, &flow);
+    flow.protect_flag_inputs(&mut mlil);
     crate::il::mlil::propagate_recording(&mut mlil, Some(&mut expressions));
     flow.lower(&mut mlil);
     let explicit_returns = branch_calls
@@ -3101,6 +3115,7 @@ pub(crate) fn decompile_with_calls(
         .and_then(|sig| float_bits(&sig.return_type))
         .and_then(|bits| resolve_abi(arch, cc)?.float_register(0, bits));
     let return_regs = fp_return.map_or_else(|| abi_return_regs(arch, cc), |r| vec![r.to_owned()]);
+    flow.recover_flag_results(&mut mlil, fp_return.is_none());
     crate::il::mlil::eliminate_unused_definitions(&mut mlil, !explicit_returns, fp_return);
 
     let bound_stack = branch_calls.as_ref().is_some_and(|p| p.bound_stack);
@@ -3204,6 +3219,19 @@ pub(crate) fn decompile_with_calls(
     infer_local_types(&hlil_stmts, &mut inferred_types, types);
     // Keep the precision of each SSA definition, even when the same
     // hardware register is reused for different precisions.
+    for ins in &mlil.instructions {
+        if let Some((dest, bits)) = ins.flag_result() {
+            let ty = if bits == 32 {
+                PrimitiveType::U32
+            } else {
+                PrimitiveType::U64
+            };
+            inferred_types.insert(hlil::pretty_var_name(dest), TypeRef::Primitive(ty.clone()));
+            if let [MlilStmt::Assign { dest: saved, .. }, _, _] = ins.stmts.as_slice() {
+                inferred_types.insert(hlil::pretty_var_name(saved), TypeRef::Primitive(ty));
+            }
+        }
+    }
     for ins in &llil.instructions {
         if let [crate::il::llil::LlilStmt::SetReg { src, .. }] = ins.stmts.as_slice()
             && let Ok(i) = mlil
