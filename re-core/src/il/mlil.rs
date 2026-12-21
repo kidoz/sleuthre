@@ -621,6 +621,7 @@ pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
                 let result = match op {
                     UnaryOp::ToFloat
                     | UnaryOp::ToDouble
+                    | UnaryOp::Round { .. }
                     | UnaryOp::FromInt { .. }
                     | UnaryOp::Truncate { .. } => {
                         return MlilExpr::UnaryOp {

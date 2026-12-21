@@ -306,6 +306,18 @@ impl ConversionInt {
     }
 }
 
+/// Value semantics of a scalar round to an integral floating-point value.
+/// Current uses the active FPCR or MXCSR rounding direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    NearestEven,
+    NearestAway,
+    Floor,
+    Ceiling,
+    TowardZero,
+    Current,
+}
+
 /// Unary operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -315,6 +327,10 @@ pub enum UnaryOp {
     ToFloat,
     /// Widen a scalar single to double precision.
     ToDouble,
+    Round {
+        mode: RoundingMode,
+        bits: u8,
+    },
     FromInt {
         integer: ConversionInt,
         bits: u8,
@@ -401,13 +417,43 @@ pub struct LlilFunction {
 impl LlilFunction {
     pub(super) fn conversion(&mut self, dest: &str, operand: ExprId, op: UnaryOp) -> LlilStmt {
         let mut src = self.add_expr(LlilExpr::UnaryOp { op, operand });
-        if let UnaryOp::FromInt { bits, .. } = op {
+        if let UnaryOp::FromInt { bits, .. } | UnaryOp::Round { bits, .. } = op {
             src = self.add_expr(LlilExpr::Float { bits, operand: src });
         }
         LlilStmt::SetReg {
             dest: dest.to_owned(),
             src,
         }
+    }
+
+    /// Round before applying the architecture's invalid-conversion policy.
+    /// A truncating conversion already rounds toward zero.
+    pub(super) fn convert_to_integer(
+        &mut self,
+        dest: &str,
+        operand: ExprId,
+        integer: ConversionInt,
+        bits: u8,
+        mode: RoundingMode,
+        saturate: bool,
+    ) -> LlilStmt {
+        let operand = if mode == RoundingMode::TowardZero {
+            operand
+        } else {
+            self.add_expr(LlilExpr::UnaryOp {
+                op: UnaryOp::Round { mode, bits },
+                operand,
+            })
+        };
+        self.conversion(
+            dest,
+            operand,
+            UnaryOp::Truncate {
+                integer,
+                bits,
+                saturate,
+            },
+        )
     }
 
     pub fn new(name: String, entry: u64) -> Self {

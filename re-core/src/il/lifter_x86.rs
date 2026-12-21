@@ -162,7 +162,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction, word: u8) -> Ve
     };
 
     if word == 8
-        && let Some(stmt) = scalar_conversion(func, &mn, &ops)
+        && let Some(stmt) = scalar_conversion(func, &mn, &ops, &insn.bytes)
     {
         return vec![stmt];
     }
@@ -372,18 +372,76 @@ pub(crate) fn x86_operand_width_bits(op: &str) -> Option<u8> {
     }
 }
 
-/// Scalar SSE and unmasked VEX/EVEX conversions. The middle operand of a
-/// three-operand conversion supplies only the unused upper vector lanes.
-fn scalar_conversion(func: &mut LlilFunction, mnemonic: &str, ops: &[&str]) -> Option<LlilStmt> {
+fn rounding_direction(control: u8) -> RoundingMode {
+    match control & 3 {
+        0 => RoundingMode::NearestEven,
+        1 => RoundingMode::Floor,
+        2 => RoundingMode::Ceiling,
+        _ => RoundingMode::TowardZero,
+    }
+}
+
+/// Scalar SSE and unmasked VEX/EVEX conversions. The middle XMM
+/// operand only supplies upper lanes and is not a scalar argument.
+fn scalar_conversion(
+    func: &mut LlilFunction,
+    mnemonic: &str,
+    ops: &[&str],
+    bytes: &[u8],
+) -> Option<LlilStmt> {
     let base = mnemonic.strip_prefix('v').unwrap_or(mnemonic);
+    if matches!(base, "roundss" | "roundsd" | "rndscaless" | "rndscalesd") {
+        let (control, regs) = ops.split_last()?;
+        let imm = u8::try_from(parse_immediate(control)?).ok()?;
+        let (dest, source) = match regs {
+            [d, s] if base == mnemonic => (*d, *s),
+            [d, upper, s] if base != mnemonic && upper.starts_with("xmm") => (*d, *s),
+            _ => return None,
+        };
+        if !dest.starts_with("xmm")
+            || !(source.starts_with("xmm") || is_mem_operand(source))
+            || regs.iter().any(|op| op.contains('{'))
+            || (base.starts_with("rndscale")
+                && (imm >> 4 != 0 || matches!(bytes, [0x62, _, _, p2, ..] if p2 & 7 != 0)))
+        {
+            return None;
+        }
+        // Bit 2 selects MXCSR and overrides bits 0-1. Bit 3 affects
+        // precision exceptions only, so it leaves the value unchanged.
+        let mode = if imm & 4 != 0 {
+            RoundingMode::Current
+        } else {
+            rounding_direction(imm)
+        };
+        let bits = if base.ends_with("ss") { 32 } else { 64 };
+        let operand = parse_operand(func, source);
+        return Some(func.conversion(dest, operand, UnaryOp::Round { mode, bits }));
+    }
     let to_float = match base {
         "cvtsi2ss" | "cvtsi2sd" | "cvtusi2ss" | "cvtusi2sd" => true,
-        "cvttss2si" | "cvttsd2si" | "cvttss2usi" | "cvttsd2usi" => false,
+        "cvttss2si" | "cvttsd2si" | "cvttss2usi" | "cvttsd2usi" | "cvtss2si" | "cvtsd2si"
+        | "cvtss2usi" | "cvtsd2usi" => false,
         _ => return None,
+    };
+    // Some disassemblers omit the EVEX rounding decorator. Only a
+    // register source with EVEX.b set gives L'L a rounding meaning.
+    let embedded = match bytes {
+        [.., 0x62, _, _, p2, _, modrm]
+            if base != mnemonic
+                && *p2 & 0x10 != 0
+                && *modrm & 0xc0 == 0xc0
+                && ops.get(1).is_some_and(|s| s.starts_with("xmm")) =>
+        {
+            Some(rounding_direction(*p2 >> 5))
+        }
+        _ => None,
     };
     let (dest, source) = match ops {
         [d, s] if !to_float || base == mnemonic => (*d, *s),
         [d, upper, s] if to_float && base != mnemonic && upper.starts_with("xmm") => (*d, *s),
+        [d, s, modifier] if !to_float && embedded.is_some() && modifier.ends_with("sae}") => {
+            (*d, *s)
+        }
         _ => return None,
     };
     let (fp, gp) = if to_float {
@@ -391,8 +449,10 @@ fn scalar_conversion(func: &mut LlilFunction, mnemonic: &str, ops: &[&str]) -> O
     } else {
         (source, dest)
     };
-    if (!fp.starts_with("xmm") && (to_float || !fp.contains('[')))
-        || ops.iter().any(|op| op.contains('{'))
+    if (!fp.starts_with("xmm") && (to_float || !is_mem_operand(fp)))
+        || dest.contains('{')
+        || source.contains('{')
+        || (to_float && embedded.is_some())
     {
         return None;
     }
@@ -403,17 +463,17 @@ fn scalar_conversion(func: &mut LlilFunction, mnemonic: &str, ops: &[&str]) -> O
     };
     let integer = ConversionInt::new(wide, base.contains('u'));
     let bits = if base.contains("ss") { 32 } else { 64 };
-    let op = if to_float {
-        UnaryOp::FromInt { integer, bits }
-    } else {
-        UnaryOp::Truncate {
-            integer,
-            bits,
-            saturate: false,
-        }
-    };
     let operand = parse_operand(func, source);
-    Some(func.conversion(dest, operand, op))
+    if to_float {
+        Some(func.conversion(dest, operand, UnaryOp::FromInt { integer, bits }))
+    } else {
+        let mode = if base.starts_with("cvtt") {
+            RoundingMode::TowardZero
+        } else {
+            embedded.unwrap_or(RoundingMode::Current)
+        };
+        Some(func.convert_to_integer(dest, operand, integer, bits, mode, false))
+    }
 }
 
 /// Parse an operand string into an LLIL expression.

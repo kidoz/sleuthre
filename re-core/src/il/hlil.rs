@@ -3,7 +3,9 @@
 //! Structured representation with if/else, while, for, switch constructs.
 //! Generates C-like pseudocode.
 
-use crate::il::llil::{BinOp, ConversionInt, UnaryOp, VectorElementType, VectorOpKind};
+use crate::il::llil::{
+    BinOp, ConversionInt, RoundingMode, UnaryOp, VectorElementType, VectorOpKind,
+};
 use crate::il::mlil::{MlilExpr, SsaVar};
 use std::fmt;
 
@@ -272,6 +274,7 @@ struct SourceWriter {
     expressions: super::origins::Expressions,
     path: u64,
     helpers_at: usize,
+    needs_math: bool,
     conversions: std::collections::BTreeMap<String, String>,
 }
 
@@ -286,6 +289,7 @@ impl SourceWriter {
             expressions: Default::default(),
             path: 0,
             helpers_at: 0,
+            needs_math: false,
             conversions: Default::default(),
         }
     }
@@ -322,8 +326,13 @@ impl SourceWriter {
     }
 
     fn finish(mut self) -> DecompiledCode {
-        if !self.conversions.is_empty() {
-            let helpers = self.conversions.into_values().collect::<String>();
+        // Expression-only displays have no header or function body.
+        if self.helpers_at != 0 && (self.needs_math || !self.conversions.is_empty()) {
+            let mut helpers = String::new();
+            if self.needs_math {
+                helpers.push_str("#include <math.h>\n\n");
+            }
+            helpers.extend(self.conversions.into_values());
             self.code.text.insert_str(self.helpers_at, &helpers);
             for a in &mut self.code.annotations {
                 if a.start >= self.helpers_at {
@@ -333,6 +342,38 @@ impl SourceWriter {
             }
         }
         self.code
+    }
+
+    fn rounding(&mut self, mode: RoundingMode, bits: u8) {
+        self.needs_math = true;
+        let suffix = if bits == 32 { "f" } else { "" };
+        let function = match mode {
+            RoundingMode::Floor => "floor",
+            RoundingMode::Ceiling => "ceil",
+            RoundingMode::TowardZero => "trunc",
+            RoundingMode::NearestAway => "round",
+            RoundingMode::Current => "nearbyint",
+            RoundingMode::NearestEven => {
+                // C11 remainder uses the nearest even quotient independent
+                // of the current rounding mode. Preserve the sign of zero.
+                let name = format!("sleuthre_roundeven_f{bits}");
+                self.write(&name);
+                self.conversions.entry(name.clone()).or_insert_with(|| {
+                    let ty = if bits == 32 { "float" } else { "double" };
+                    format!(
+                        "static inline {ty} {name}({ty} x) {{
+    if (!isfinite(x)) return x;
+    return copysign{suffix}(x - remainder{suffix}(x, 1.0{suffix}), x);
+}}
+
+"
+                    )
+                });
+                return;
+            }
+        };
+        self.write(function);
+        self.write(suffix);
     }
 
     /// The C cast is defined only for a representable truncated result.
@@ -1159,6 +1200,13 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
                     let fp = if *bits == 32 { "float" } else { "double" };
                     w.write(&format!("({fp})({})", integer.primitive().display_name()));
                     write_child(w, operand, 11, false);
+                    return None;
+                }
+                UnaryOp::Round { mode, bits } => {
+                    w.rounding(*mode, *bits);
+                    w.write("(");
+                    write_child(w, operand, 0, false);
+                    w.write(")");
                     return None;
                 }
                 UnaryOp::Truncate {

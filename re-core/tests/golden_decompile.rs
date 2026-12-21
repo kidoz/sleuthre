@@ -475,13 +475,16 @@ fn run_generated_c(source: String) {
     let input = dir.join("loop.c");
     let exe = dir.join(format!("loop{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&input, source).unwrap();
-    let output = std::process::Command::new(cc)
+    let mut compiler = std::process::Command::new(cc);
+    compiler
         .args(["-std=c11", "-Werror=uninitialized", "-Werror=return-type"])
         .arg(&input)
         .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
+        .arg(&exe);
+    if cfg!(unix) {
+        compiler.arg("-lm");
+    }
+    let output = compiler.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -873,6 +876,53 @@ int main(void) {
         || arm_unsigned(0x1.fffffffffffffp63) != UINT64_MAX - 2047
         || x86_signed(2.75) != 2 || x86_signed(NAN) != INT32_MIN
         || x86_signed(INFINITY) != INT32_MIN || x86_signed(0x1p31) != INT32_MIN;
+}
+"#,
+    );
+}
+
+#[test]
+fn generated_rounding_distinguishes_fixed_and_current_directions() {
+    use re_core::analysis::functions::CallingConvention as CC;
+    let arm = |name: &str, word: u32| {
+        let bytes = [word, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
+        common::code(&mut p).replace("sub_1000", name)
+    };
+    let x86 = |name: &str, bytes: Vec<u8>| {
+        let mut p = common::fixture(Architecture::X86_64, CC::SysVAmd64, bytes, 0);
+        common::code(&mut p).replace("sub_1000", name)
+    };
+    let source = [
+        arm("even", 0x1e644000),
+        arm("away", 0x1e664000),
+        arm("ceil_unsigned", 0x1e690000),
+        x86("down", vec![0x66, 0x0f, 0x3a, 0x0a, 0xc0, 1, 0xc3]),
+        x86("up", vec![0x66, 0x0f, 0x3a, 0x0b, 0xc0, 2, 0xc3]),
+        x86("current", vec![0x66, 0x0f, 0x3a, 0x0b, 0xc0, 7, 0xc3]),
+        x86("as_int", vec![0xf2, 0x0f, 0x2d, 0xc0, 0xc3]),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+#include <fenv.h>
+int main(void) {
+    if (even(2.5) != 2 || even(-3.5) != -4 || away(2.5) != 3 || away(-2.5) != -3) return 1;
+    if (even(-0.5) != 0 || !signbit(even(-0.5)) || signbit(even(0.5))) return 2;
+    if (even(INFINITY) != INFINITY || !isnan(even(NAN))) return 3;
+    if (down(-2.25f) != -3 || up(-2.25) != -2 || ceil_unsigned(-4.75) != 0) return 4;
+    if (ceil_unsigned(0.25) != 1 || ceil_unsigned(0x1p32) != UINT32_MAX) return 5;
+    if (as_int(2147483647.5) != INT32_MIN || as_int(NAN) != INT32_MIN) return 6;
+#if defined(FE_DOWNWARD) && defined(FE_UPWARD)
+    if (fesetround(FE_DOWNWARD) || current(-1.25) != -2 || as_int(2.75) != 2) return 7;
+    if (fesetround(FE_UPWARD) || current(-1.25) != -1 || as_int(2.25) != 3) return 8;
+    if (even(2.5) != 2 || even(-3.5) != -4 || away(-2.5) != -3) return 9;
+#endif
+    return 0;
 }
 "#,
     );

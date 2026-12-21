@@ -212,9 +212,39 @@ limits. With masked exceptions, x86-64 returns the signed minimum or
 unsigned maximum for an invalid conversion. For example, truncating
 `-0.5` to an unsigned integer yields zero on both architectures.
 
-These rules cover result values under the default floating-point environment.
-The decompiler does not reproduce exception flags, traps, fixed-point scaling
-or instructions that round to an integer using a selectable rounding mode.
+#### Scalar rounding
+
+Rounding to an integral `float` or `double` preserves the input precision.
+For an integer destination the decompiler rounds first, then checks the
+range and applies the architecture's invalid-conversion rule.
+
+| Direction | AArch64 floating result | AArch64 signed / unsigned integer | Examples for 2.5 and −2.5 |
+| --- | --- | --- | --- |
+| Nearest, ties to even | `FRINTN` | `FCVTNS` / `FCVTNU` | 2 and −2 |
+| Nearest, ties away from zero | `FRINTA` | `FCVTAS` / `FCVTAU` | 3 and −3 |
+| Floor | `FRINTM` | `FCVTMS` / `FCVTMU` | 2 and −3 |
+| Ceiling | `FRINTP` | `FCVTPS` / `FCVTPU` | 3 and −2 |
+| Toward zero | `FRINTZ` | `FCVTZS` / `FCVTZU` | 2 and −2 |
+| Current direction | `FRINTI` / `FRINTX` | — | Depends on FPCR |
+
+The examples show values before integer range checks. On x86-64, bits
+0–1 of the `ROUNDSS` or `ROUNDSD` immediate select nearest-even, floor,
+ceiling or truncation. Bit 2 selects MXCSR and overrides those two bits.
+The same rules apply to `VROUNDSS`, `VROUNDSD` and unmasked
+`VRNDSCALESS` or `VRNDSCALESD` with zero scale. `CVTSS2SI` and
+`CVTSD2SI` use the current direction. The decompiler also recognizes
+their vector-encoded scalar forms, unsigned variants and embedded
+rounding controls.
+
+Generated C uses `nearbyint` or `nearbyintf` for the current direction.
+A nearest-even helper preserves signed zero independently of that
+direction. When running generated C, match the target's rounding mode
+in the C floating-point environment and enable compiler support for
+dynamic rounding. Some systems require linking with `-lm`. The output
+models values only. It does not reproduce exception flags, traps, changes
+to control registers, packed rounding or fixed-point scaling.
+
+#### Integer promotions
 
 When an integer argument reaches a typed call through a sign or zero extension,
 Sleuthre can recover the narrower input type. For example, sign-extending a byte
