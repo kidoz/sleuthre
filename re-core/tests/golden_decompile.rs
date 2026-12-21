@@ -1298,3 +1298,50 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_zero_branch_preserves_width_flags_and_loop_results() {
+    let arm = arm_comparisons;
+    const RET: u32 = 0xd65f03c0;
+    let source = [
+        // CBZ W0 falls through to return 0 for a nonzero low word. CBZ X0 separates
+        // a full zero (2) from a nonzero upper word (1).
+        arm(
+            "which_zero",
+            &[
+                0x34000060, 0x52800000, RET, 0xb4000060, 0x52800020, RET, 0x52800040, RET,
+            ],
+        ),
+        // The fallthrough CSET still reads the preceding CMP or FCMP.
+        arm(
+            "keep_eq",
+            &[0xeb01001f, 0x34000060, 0x1a9f17e0, RET, 0x52800020, RET],
+        ),
+        arm(
+            "keep_mi",
+            &[0x1e612000, 0xb5000060, 0x1a9f57e0, RET, 0x52800020, RET],
+        ),
+        arm("skip_increment", &[0xb4000040, 0x11000400, RET]),
+        arm("select_double", &[0x35000040, 0x1e604020, RET]),
+        arm("count_down", &[0x51000400, 0x35ffffe0, RET]),
+        arm("while_nonzero", &[0xb4000060, 0xd1000400, 0x17fffffe, RET]),
+        arm("skip_zero", &[0x91000400, 0xb4ffffe0, RET]),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    uint64_t upper = UINT64_C(1) << 32;
+    if (which_zero(0) != 2 || which_zero(upper) != 1 || which_zero(upper + 1) != 0) return 1;
+    if (keep_eq(1, 2) || !keep_eq(1, 1) || !keep_eq(upper, 7)) return 2;
+    if (keep_mi(0, 2, 1) || !keep_mi(0, 1, 2) || !keep_mi(upper, 2, 1)) return 3;
+    if (skip_increment(0) || skip_increment(upper) != 1 || skip_increment(UINT64_MAX)) return 4;
+    if (select_double(0, 3, 5) != 5 || select_double(1, 3, 5) != 3) return 5;
+    if (count_down(7) || count_down(1) || while_nonzero(0) || while_nonzero(5)) return 6;
+    if (skip_zero(UINT64_MAX) != 1 || skip_zero(8) != 9) return 7;
+    return 0;
+}
+"#,
+    );
+}

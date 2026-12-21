@@ -1336,6 +1336,37 @@ mod branch_signatures {
     }
 
     #[test]
+    fn zero_branch_defers_to_forwarded_pointer_types_and_reports_conflicts() {
+        let mut p = choose(Architecture::Arm64, false, "uint32_t");
+        for offset in [32, 36] {
+            let sig = p
+                .types
+                .function_signatures
+                .get_mut(&(ENTRY + offset))
+                .unwrap();
+            sig.parameters[0].type_ref = parse_type_str("char *");
+        }
+        propagate(&mut p);
+        let sig = &p.types.function_signatures[&ENTRY];
+        assert_eq!(sig.parameters[0].type_ref, parse_type_str("char *"));
+        let text = code(&mut p);
+        assert!(
+            text.contains("sub_1020(arg0)") && text.contains("sub_1024(arg0)"),
+            "{text}"
+        );
+
+        let other = p.types.function_signatures.get_mut(&(ENTRY + 36)).unwrap();
+        other.parameters[0].type_ref = parse_type_str("uint64_t");
+        propagate(&mut p);
+        let evidence = p.signature_evidence[&ENTRY]
+            .iter()
+            .find(|e| e.parameter == Some(0))
+            .unwrap();
+        assert!(!evidence.applied && evidence.conflict.is_some());
+        assert_eq!(evidence.sources, 2);
+    }
+
+    #[test]
     fn conflicting_or_void_return_keeps_independent_argument() {
         for arch in [Architecture::X86_64, Architecture::Arm64] {
             for separate in [false, true] {

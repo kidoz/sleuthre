@@ -500,9 +500,21 @@ pub(crate) fn forwarding<'s>(
         }
     }
     if abi.ret_reg == "x0" {
-        report.floats.bit_branch_result(il, abi);
+        report.floats.guarded_result(il, abi);
     }
-    report.floats.finish_predicates();
+    report.floats.finish_predicates(|slot| {
+        abi.ret_reg == "x0"
+            && report
+                .arguments
+                .iter()
+                .any(|(&(_, index), (callee, values))| {
+                    values.len() == 1
+                        && values.contains(&Value::Input(slot))
+                        && signature(*callee)
+                            .and_then(|sig| sig.parameters.get(index))
+                            .is_some_and(|p| super::signatures::register_type(&p.type_ref))
+                })
+    });
     if report.incomplete {
         report.results.clear();
         report.call_exits.clear();

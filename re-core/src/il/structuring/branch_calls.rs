@@ -348,7 +348,7 @@ impl BranchCalls {
 
         for inst in &mut mlil.instructions {
             let site = inst.address;
-            if let Some((address, bits)) = report.floats.bit_update
+            if let Some((address, bits)) = report.floats.guarded_update
                 && address == site
                 && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
             {

@@ -1,6 +1,6 @@
 //! Scalar register provenance. Packed writes, other widths and unknown
 //! calls kill the lane, including writes through a wider vector alias.
-mod bit_branch;
+mod guarded_update;
 
 use super::stack::{Layout, Stack, Stored};
 use super::{AbiRegisters, E, LlilFunction, Transfer, Value, Values};
@@ -128,7 +128,7 @@ pub(crate) struct Evidence {
     pub integer_exits: BTreeSet<ConversionInt>,
     pub missing_integer_exit: bool,
     pub retained_integer: Option<u64>,
-    pub bit_update: Option<(u64, u8)>,
+    pub guarded_update: Option<(u64, u8)>,
     pub loads: BTreeMap<Transfer, ScalarLoad>,
     pub stores: BTreeMap<Transfer, PrimitiveType>,
     pub outgoing: BTreeMap<(u64, usize), Transfer>,
@@ -142,7 +142,17 @@ pub(crate) struct Evidence {
 impl Evidence {
     // Wn and Xn can both read the same input. Keep the widest observed
     // register and let each comparison narrow its own operands.
-    pub(super) fn finish_predicates(&mut self) {
+    pub(super) fn finish_predicates(&mut self, forwarded: impl Fn(usize) -> bool) {
+        // A zero test establishes only the width of the tested register.
+        // Leave purely forwarded inputs to the callee signature graph,
+        // which also tracks disagreements between different call paths.
+        if self.reads.is_empty()
+            && self.calls.is_empty()
+            && self.integer_reads.is_empty()
+            && self.predicate_widths.keys().copied().all(forwarded)
+        {
+            return;
+        }
         for (&slot, &bits) in &self.predicate_widths {
             if !self
                 .integer_reads

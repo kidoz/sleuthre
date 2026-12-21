@@ -1,4 +1,4 @@
-//! AArch64 leaf functions with a single bit-guarded update. Normal
+//! AArch64 leaf functions with a single update guarded by a bit or zero test. Normal
 //! forwarding loses the incoming register at a loop backedge.
 use super::{
     AbiRegisters, BinOp, ConversionInt, E, Evidence, Lane, LlilFunction, Location, Origin,
@@ -72,7 +72,7 @@ fn updates_self(il: &LlilFunction, update: &LlilInst, dest: &str, left: ExprId) 
 }
 
 impl Evidence {
-    pub(in super::super) fn bit_branch_result(&mut self, il: &LlilFunction, abi: AbiRegisters) {
+    pub(in super::super) fn guarded_result(&mut self, il: &LlilFunction, abi: AbiRegisters) {
         let Some(Guard {
             condition,
             update,
@@ -83,21 +83,24 @@ impl Evidence {
         else {
             return;
         };
-        let Some(E::BinOp {
-            op:
-                BinOp::TestCmp {
-                    bits,
-                    condition: FlagCondition::E | FlagCondition::Ne,
-                },
-            left,
-            right,
-        }) = il.exprs.get(condition)
-        else {
+        let Some(E::BinOp { op, left, right }) = il.exprs.get(condition) else {
             return;
         };
-        if !matches!(il.exprs.get(*right), Some(E::Const(mask)) if mask.is_power_of_two()) {
+        let Some(E::Const(rhs)) = il.exprs.get(*right) else {
             return;
-        }
+        };
+        let bits = match op {
+            BinOp::TestCmp {
+                bits,
+                condition: FlagCondition::E | FlagCondition::Ne,
+            } if rhs.is_power_of_two() => *bits,
+            BinOp::IntCmp {
+                bits,
+                add: false,
+                condition: FlagCondition::E | FlagCondition::Ne,
+            } if *rhs == 0 => *bits,
+            _ => return,
+        };
         let [.., S::SetReg { dest, src }] = update.stmts.as_slice() else {
             return;
         };
@@ -152,9 +155,9 @@ impl Evidence {
         // The guard can read X0 while the update writes W0, or vice versa.
         // Preserve the actual write width after SSA unifies the aliases.
         if !matches!(value, E::Zx { .. }) {
-            self.bit_update = Some((update.address, width));
+            self.guarded_update = Some((update.address, width));
         }
-        let width = width.max(*bits);
+        let width = width.max(bits);
         self.predicate_widths.insert(0, width);
         self.integer_exits.insert(if width == 32 {
             ConversionInt::U32
