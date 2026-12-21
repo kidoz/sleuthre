@@ -605,7 +605,7 @@ impl super::State<'_> {
                 first_lane: a.first_lane.or(b.first_lane),
             });
         }
-        if let BinOp::IntCmp { bits, .. } = op {
+        if let BinOp::IntCmp { bits, .. } | BinOp::TestCmp { bits, .. } = op {
             if let Some(r) = report {
                 self.predicate_integer(abi, il, site, left, bits, r);
                 self.predicate_integer(abi, il, site, right, bits, r);
@@ -649,6 +649,18 @@ impl super::State<'_> {
                         self.predicate_integer(abi, il, site, no, bits, r);
                     }
                 }
+                E::BinOp {
+                    op: BinOp::Add | BinOp::Sub | BinOp::And,
+                    left,
+                    right,
+                } => {
+                    // ADDS, SUBS and ANDS can return their arithmetic result
+                    // independently of the flag consumer.
+                    if let Some(r) = report {
+                        self.predicate_integer(abi, il, site, left, bits, r);
+                        self.predicate_integer(abi, il, site, right, bits, r);
+                    }
+                }
                 // AL and NV select only the first operand.
                 E::Reg(_) | E::Const(0) => {
                     if let Some(r) = report {
@@ -667,6 +679,7 @@ impl super::State<'_> {
             il.exprs.get(src),
             Some(E::BinOp {
                 op: BinOp::IntCmp { .. }
+                    | BinOp::TestCmp { .. }
                     | BinOp::FloatCmp { .. }
                     | BinOp::LogicalAnd
                     | BinOp::LogicalOr,

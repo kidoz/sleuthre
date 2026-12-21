@@ -130,6 +130,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
         signature: &impl Fn(u64) -> Option<&'s crate::types::FunctionSignature>,
     ) -> Option<[Option<usize>; 2]> {
         let layout = Layout::new(self.abi);
+        let mut flag_result = false;
         for (i, inst) in self.il.instructions.iter().enumerate().skip(start) {
             if i != start && self.leaders.contains(&i) {
                 return Some([Some(i), None]);
@@ -215,7 +216,23 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                             report.stack_address_taken = true;
                         }
                         state.stack.assign(layout, self.il, dest, &reg, *src);
-                        state.wrote_result |= reg == self.abi.ret_reg;
+                        if dest == "__flags" {
+                            flag_result = false;
+                        } else if reg == self.abi.ret_reg {
+                            state.wrote_result = true;
+                            flag_result = self.abi.ret_reg == "x0"
+                                && matches!(inst.stmts.as_slice(), [.., S::SetReg {dest, ..}, S::SetReg {..}] if dest == "__flags");
+                        } else if flag_result
+                            && matches!(dest.as_str(), "d0" | "s0")
+                            && let E::Float { operand, .. } = self.il.exprs.get(*src)?
+                            && matches!(self.il.exprs.get(*operand)?, E::Select(_))
+                            && state.floats.result().is_some()
+                        {
+                            // A later FCSEL into the floating return lane
+                            // consumes the flags from the integer scratch result.
+                            state.wrote_result = false;
+                            flag_result = false;
+                        }
                         state.regs.remove(reg.as_str());
                         if let Some((values, _)) = copy {
                             if let Some(report) = record.as_deref_mut()
@@ -228,6 +245,7 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                         }
                     }
                     S::Call { target } => {
+                        flag_result = false;
                         let site = inst.address;
                         let old = std::mem::take(&mut state.regs);
                         let old_fp = std::mem::take(&mut state.floats);

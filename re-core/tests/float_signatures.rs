@@ -1718,3 +1718,58 @@ fn modified_comparison_uses_one_call_result_across_casts_and_shifts() {
         "{text}"
     );
 }
+
+#[test]
+fn flag_alu_recovers_input_and_result_widths() {
+    // SUBS X1,X0,W1,SXTW #2 / CSET W0,LT
+    let mut p = leaf(Arm64, arm(&[0xeb21c801, 0x1a9fa7e0, 0xd65f03c0]));
+    assert_signature(&p, &["uint64_t", "uint32_t"], "uint32_t");
+    let text = code(&mut p);
+    assert!(text.contains("(uint64_t)((int32_t)arg1) << 2"), "{text}");
+    assert!(!text.contains("arg1_1"), "{text}");
+    propagate(&mut p);
+    assert_eq!(text, code(&mut p));
+
+    // ADDS W2,W0,W1,LSR #1 / FCSEL D0,D0,D1,LT
+    let mut mixed = leaf(Arm64, arm(&[0x2b410402, 0x1e61bc00, 0xd65f03c0]));
+    assert_signature(
+        &mixed,
+        &["uint32_t", "uint32_t", "double", "double"],
+        "double",
+    );
+    let text = code(&mut mixed);
+    assert!(
+        text.contains("sleuthre_cmn32_lt(arg0, (uint32_t)arg1 >> 1) ? d0 : d1"),
+        "{text}"
+    );
+
+    // SUBS X0,X0,X1 with a live result and no flag consumer.
+    let mut result = leaf(Arm64, arm(&[0xeb010000, 0xd65f03c0]));
+    assert_signature(&result, &["uint64_t"; 2], "uint64_t");
+    let text = code(&mut result);
+    assert!(
+        text.contains("return (uint64_t)") && text.contains(" - "),
+        "{text}"
+    );
+}
+
+#[test]
+fn flag_alu_uses_the_pre_write_call_result_once() {
+    // BL / ADDS W0,W0,#1 / CINC W0,W0,HS
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x31000400, 0x1a803400, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "uint32_t"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "uint32_t");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("sleuthre_cmn32_hs(call_value_1000, 1)"),
+        "{text}"
+    );
+    assert!(text.contains("(uint32_t)call_value_1000 + 1"), "{text}");
+}
