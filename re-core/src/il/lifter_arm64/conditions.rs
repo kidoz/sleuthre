@@ -1,5 +1,8 @@
-//! Resolve consumers of scalar floating-point NZCV within a basic block.
-use super::{parse_arm64_immediate, parse_condition, scalar_bits, split_arm64_operands};
+//! Resolve consumers of integer and floating-point NZCV within a basic block.
+use super::{
+    parse_arm64_immediate, parse_condition, parse_operand, scalar_bits, split_arm64_operands,
+};
+use crate::disasm::Instruction;
 use crate::il::llil::*;
 use std::collections::HashSet;
 
@@ -29,6 +32,46 @@ fn float_flags(func: &mut LlilFunction, a: &str, b: &str, allow_zero: bool) -> O
     };
     let left = func.reg(a);
     Some(func.binop(BinOp::FloatFlags(bits), left, right))
+}
+
+fn gp_bits(reg: &str) -> Option<u8> {
+    let n = reg.strip_prefix(['w', 'x'])?;
+    if n != "zr"
+        && !(n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u8>().is_ok_and(|n| n <= 30))
+    {
+        return None;
+    }
+    Some(if reg.starts_with('w') { 32 } else { 64 })
+}
+
+fn unsigned_immediate(s: &str, max: u64) -> Option<u64> {
+    s.strip_prefix('#')?
+        .as_bytes()
+        .first()?
+        .is_ascii_digit()
+        .then_some(())?;
+    parse_arm64_immediate(s).filter(|n| *n <= max)
+}
+
+fn integer_width(a: &str, b: &str, max: u64) -> Option<u8> {
+    let bits = gp_bits(a)?;
+    (gp_bits(b) == Some(bits) || unsigned_immediate(b, max).is_some()).then_some(bits)
+}
+
+fn integer_flags(func: &mut LlilFunction, a: &str, b: &str, add: bool, max: u64) -> Option<ExprId> {
+    let bits = integer_width(a, b, max)?;
+    let left = parse_operand(func, a);
+    let right = parse_operand(func, b);
+    Some(func.binop(BinOp::IntFlags { bits, add }, left, right))
+}
+
+pub(super) fn cmn(func: &mut LlilFunction, ops: &[&str]) -> Option<LlilStmt> {
+    let [a, b] = ops else { return None };
+    let src = integer_flags(func, a, b, true, 4095)?;
+    Some(LlilStmt::SetReg {
+        dest: "__flags".into(),
+        src,
+    })
 }
 
 // Leave room for the consumer and operands in the expression path.
@@ -68,31 +111,61 @@ struct Guard {
 }
 
 #[derive(Clone, Copy)]
+enum Operation {
+    Float,
+    // Plain CMP branches are handled by the existing integer lowering.
+    CompareSeed,
+    Integer { add: bool },
+}
+
+#[derive(Clone, Copy)]
 struct Comparison {
+    op: Operation,
     bits: u8,
     left: ExprId,
     right: ExprId,
     guard: Option<Guard>,
-    inputs: u32,
+    inputs: u64,
     depth: u8,
 }
 
-fn register_mask(name: &str) -> u32 {
-    name.strip_prefix(['b', 'h', 's', 'd', 'q', 'v'])
-        .and_then(|n| n.split('.').next()?.parse().ok())
-        .and_then(|n| 1u32.checked_shl(n))
-        .unwrap_or(0)
+// One bit per physical register. W/X overlap one another but never S/D.
+fn register_mask(name: &str) -> u64 {
+    let (offset, number) = if let Some(n) = name.strip_prefix(['w', 'x']) {
+        (32, n)
+    } else if let Some(n) = name.strip_prefix(['b', 'h', 's', 'd', 'q', 'v']) {
+        (0, n)
+    } else {
+        return 0;
+    };
+    let Some(n) = number
+        .split('.')
+        .next()
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| *n < 32)
+    else {
+        return 0;
+    };
+    1u64 << (offset + n)
 }
 
 impl Comparison {
-    fn new(func: &LlilFunction, src: ExprId) -> Option<Self> {
-        let LlilExpr::BinOp {
-            op: BinOp::FloatFlags(bits),
-            left,
-            right,
-        } = func.exprs[src]
-        else {
+    fn new(func: &LlilFunction, src: ExprId, insn: Option<&Instruction>) -> Option<Self> {
+        let LlilExpr::BinOp { op, left, right } = func.exprs[src] else {
             return None;
+        };
+        let (op, bits) = match op {
+            BinOp::FloatFlags(bits) => (Operation::Float, bits),
+            BinOp::IntFlags { bits, add } => (Operation::Integer { add }, bits),
+            BinOp::Sub => {
+                // SUBS and CBZ also lower to Sub. Only an unmodified CMP
+                // supplies both operands in the form needed here.
+                let insn = insn.filter(|i| i.mnemonic.eq_ignore_ascii_case("cmp"))?;
+                let ops = split_arm64_operands(&insn.op_str);
+                let [a, b] = ops.as_slice() else { return None };
+                (Operation::CompareSeed, integer_width(a, b, 4095)?)
+            }
+            _ => return None,
         };
         let mut inputs = 0;
         for id in [left, right] {
@@ -101,6 +174,7 @@ impl Comparison {
             }
         }
         Some(Self {
+            op,
             bits,
             left,
             right,
@@ -110,7 +184,14 @@ impl Comparison {
         })
     }
 
-    fn predicate(self, func: &mut LlilFunction, cc: FlagCondition, invert: bool) -> ExprId {
+    fn test(self, cc: FlagCondition) -> BinOp {
+        if !matches!(self.op, Operation::Float) {
+            return BinOp::IntCmp {
+                bits: self.bits,
+                add: matches!(self.op, Operation::Integer { add: true }),
+                condition: cc,
+            };
+        }
         use FlagCondition::*;
         use FloatRelation::*;
         // NZCV is 1000 for less, 0110 for equal, 0010 for greater,
@@ -129,19 +210,20 @@ impl Comparison {
             Overflow => (Unordered, false),
             NoOverflow => (Unordered, true),
         };
-        let test = func.binop(
-            BinOp::FloatCmp {
-                bits: self.bits,
-                relation,
-                negated: negated ^ invert,
-            },
-            self.left,
-            self.right,
-        );
+        BinOp::FloatCmp {
+            bits: self.bits,
+            relation,
+            negated,
+        }
+    }
+
+    fn predicate(self, func: &mut LlilFunction, cc: FlagCondition, invert: bool) -> ExprId {
+        let cc = if invert { cc.inverse() } else { cc };
+        let test = func.binop(self.test(cc), self.left, self.right);
         let Some(guard) = self.guard else { return test };
         // If skipping would satisfy the consumer, short-circuit on
         // !guard. Otherwise the comparison must execute and succeed.
-        if test_flags(cc, guard.fallback) ^ invert {
+        if test_flags(cc, guard.fallback) {
             func.binop(BinOp::LogicalOr, guard.skipped, test)
         } else {
             func.binop(BinOp::LogicalAnd, guard.taken, test)
@@ -173,6 +255,20 @@ impl Comparison {
                         let operand = func.add_expr(LlilExpr::Select([cond, yes, no]));
                         func.add_expr(LlilExpr::Float { bits, operand })
                     }
+                    [dest, a, b, cc] if mnemonic.eq_ignore_ascii_case("csel") => {
+                        let bits = gp_bits(dest)?;
+                        if dest.ends_with("zr")
+                            || gp_bits(a) != Some(bits)
+                            || gp_bits(b) != Some(bits)
+                        {
+                            return None;
+                        }
+                        let cond = self.predicate(func, parse_condition(cc)?, false);
+                        let yes = parse_operand(func, a);
+                        let no = parse_operand(func, b);
+                        let operand = func.add_expr(LlilExpr::Select([cond, yes, no]));
+                        func.add_expr(LlilExpr::Zx { bits, operand })
+                    }
                     [dest, cc] if mnemonic.eq_ignore_ascii_case("cset") => {
                         let reg = dest.strip_prefix(['w', 'x'])?.parse::<u8>().ok()?;
                         if reg > 30 {
@@ -197,20 +293,15 @@ impl Comparison {
 fn conditional(
     func: &mut LlilFunction,
     previous: Option<Comparison>,
+    mnemonic: &str,
     op_str: &str,
 ) -> Option<(LlilStmt, Comparison)> {
     let mut ops = op_str.split(',').map(str::trim);
     let (a, b, flags, cc) = (ops.next()?, ops.next()?, ops.next()?, ops.next()?);
-    if ops.next().is_some()
-        || !flags
-            .strip_prefix('#')?
-            .starts_with(|c: char| c.is_ascii_digit())
-    {
+    if ops.next().is_some() {
         return None;
     }
-    let fallback = u8::try_from(parse_arm64_immediate(flags)?)
-        .ok()
-        .filter(|n| *n < 16)?;
+    let fallback = unsigned_immediate(flags, 15)? as u8;
     // Both encodings are unconditional in AArch64.
     let prior = if matches!(cc, "al" | "nv") {
         None
@@ -218,8 +309,15 @@ fn conditional(
         let prev = previous.filter(|p| p.depth < MAX_COMPARISONS)?;
         Some((prev, parse_condition(cc)?))
     };
-    let mut src = float_flags(func, a, b, false)?;
-    let mut next = Comparison::new(func, src)?;
+    let mut src = if mnemonic.eq_ignore_ascii_case("ccmp") || mnemonic.eq_ignore_ascii_case("ccmn")
+    {
+        integer_flags(func, a, b, mnemonic.eq_ignore_ascii_case("ccmn"), 31)?
+    } else if mnemonic.eq_ignore_ascii_case("fccmp") || mnemonic.eq_ignore_ascii_case("fccmpe") {
+        float_flags(func, a, b, false)?
+    } else {
+        return None;
+    };
+    let mut next = Comparison::new(func, src, None)?;
     if let Some((prev, cc)) = prior {
         let taken = prev.predicate(func, cc, false);
         let skipped = prev.predicate(func, cc, true);
@@ -243,8 +341,8 @@ fn conditional(
 }
 
 /// Keep the original flags definition for LLIL. Substitute a comparison
-/// only while both inputs still denote their values at FCMP.
-pub(super) fn resolve(func: &mut LlilFunction) {
+/// only while all inputs still denote their original values.
+pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
     use LlilStmt::*;
     let mut instructions = std::mem::take(&mut func.instructions);
     let targets: HashSet<_> = instructions
@@ -273,29 +371,28 @@ pub(super) fn resolve(func: &mut LlilFunction) {
         .collect();
     let mut pending: Option<Comparison> = None;
     let mut next = None;
-    for inst in &mut instructions {
+    for (inst, insn) in instructions.iter_mut().zip(native) {
         if next != Some(inst.address) || targets.contains(&inst.address) {
             pending = None;
         }
         next = inst.address.checked_add(4);
         for stmt in &mut inst.stmts {
             if let Unimplemented { mnemonic, op_str } = stmt
-                && (mnemonic.eq_ignore_ascii_case("fccmp")
-                    || mnemonic.eq_ignore_ascii_case("fccmpe"))
-                && let Some((write, cmp)) = conditional(func, pending, op_str)
+                && let Some((write, cmp)) = conditional(func, pending, mnemonic, op_str)
             {
                 *stmt = write;
                 pending = Some(cmp);
                 continue;
             }
             if let Some(cmp) = pending
+                && !matches!(cmp.op, Operation::CompareSeed)
                 && let Some(replacement) = cmp.consumer(func, stmt)
             {
                 *stmt = replacement;
             }
             match stmt {
                 SetReg { dest, src } if dest == "__flags" => {
-                    pending = Comparison::new(func, *src);
+                    pending = Comparison::new(func, *src, Some(insn));
                 }
                 SetReg { dest, .. } => {
                     if pending.is_some_and(|cmp| cmp.inputs & register_mask(dest) != 0) {

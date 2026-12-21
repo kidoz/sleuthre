@@ -4,7 +4,7 @@
 //! Generates C-like pseudocode.
 
 use crate::il::llil::{
-    BinOp, ConversionInt, RoundingMode, UnaryOp, VectorElementType, VectorOpKind,
+    BinOp, ConversionInt, FlagCondition, RoundingMode, UnaryOp, VectorElementType, VectorOpKind,
 };
 use crate::il::mlil::{MlilExpr, SsaVar};
 use std::fmt;
@@ -344,6 +344,53 @@ impl SourceWriter {
             }
         }
         self.code
+    }
+
+    /// Compute NZCV from a wrapping unsigned result. In particular CMN
+    /// cannot be expressed as a signed comparison with -b at INT_MIN.
+    fn integer_flags(&mut self, bits: u8, add: bool, condition: FlagCondition) {
+        use FlagCondition::*;
+        let mnemonic = if add { "cmn" } else { "cmp" };
+        let (suffix, test) = match condition {
+            E => ("eq", "r == 0"),
+            Ne => ("ne", "r != 0"),
+            Ult => ("lo", "r >= a"),
+            Uge => ("hs", "r < a"),
+            Ule => ("ls", "r >= a || r == 0"),
+            Ugt => ("hi", "r < a && r != 0"),
+            Slt => ("lt", "n != v"),
+            Sge => ("ge", "n == v"),
+            Sle => ("le", "r == 0 || n != v"),
+            Sgt => ("gt", "r != 0 && n == v"),
+            Neg => ("mi", "n"),
+            NonNegative => ("pl", "!n"),
+            Overflow => ("vs", "v"),
+            NoOverflow => ("vc", "!v"),
+        };
+        let name = format!("sleuthre_{mnemonic}{bits}_{suffix}");
+        self.write(&name);
+        self.conversions.entry(name.clone()).or_insert_with(|| {
+            let ty = format!("uint{bits}_t");
+            let op = if add { "+" } else { "-" };
+            let sign = bits - 1;
+            // Several decompiled functions may use the same test when
+            // combined in one C translation unit.
+            let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            let mut s = format!(
+                "#ifndef {guard}\n#define {guard}\nstatic inline bool {name}({ty} a, {ty} b) {{\n    {ty} r = a {op} b;\n"
+            );
+            if matches!(condition, Neg | NonNegative | Slt | Sle | Sge | Sgt) {
+                s.push_str(&format!("    bool n = (r >> {sign}) != 0;\n"));
+            }
+            if matches!(condition, Overflow | NoOverflow | Slt | Sle | Sge | Sgt) {
+                let signs = if add { "~(a ^ b)" } else { "(a ^ b)" };
+                s.push_str(&format!(
+                    "    bool v = (({signs} & (a ^ r)) >> {sign}) != 0;\n"
+                ));
+            }
+            s.push_str(&format!("    return {test};\n}}\n#endif\n\n"));
+            s
+        });
     }
 
     fn rounding(&mut self, mode: RoundingMode, bits: u8) {
@@ -1227,6 +1274,48 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         }
         HlilExpr::BinOp {
             op:
+                BinOp::IntCmp {
+                    bits,
+                    add,
+                    condition,
+                },
+            left,
+            right,
+        } => {
+            use FlagCondition::*;
+            if *add || matches!(condition, Neg | NonNegative | Overflow | NoOverflow) {
+                w.integer_flags(*bits, *add, *condition);
+                w.write("(");
+                write_child(w, left, 0, false);
+                w.write(", ");
+                write_child(w, right, 0, true);
+                w.write(")");
+            } else {
+                let signed = matches!(condition, Slt | Sle | Sgt | Sge);
+                let cast = format!("({}int{bits}_t)", if signed { "" } else { "u" });
+                if parent_prec >= 7 {
+                    w.write("(");
+                }
+                w.write(&cast);
+                write_child(w, left, 11, false);
+                w.write(match condition {
+                    E => " == ",
+                    Ne => " != ",
+                    Ult | Slt => " < ",
+                    Ule | Sle => " <= ",
+                    Uge | Sge => " >= ",
+                    Ugt | Sgt => " > ",
+                    _ => unreachable!(),
+                });
+                w.write(&cast);
+                write_child(w, right, 11, true);
+                if parent_prec >= 7 {
+                    w.write(")");
+                }
+            }
+        }
+        HlilExpr::BinOp {
+            op:
                 BinOp::FloatCmp {
                     relation,
                     negated,
@@ -1485,7 +1574,9 @@ fn op_precedence(op: &BinOp) -> u8 {
         | BinOp::FDiv => 10,
         BinOp::Add | BinOp::Sub | BinOp::FAdd | BinOp::FSub => 9,
         BinOp::Shl | BinOp::Shr | BinOp::Sar => 8,
-        BinOp::FloatFlags(_)
+        BinOp::IntFlags { .. }
+        | BinOp::IntCmp { .. }
+        | BinOp::FloatFlags(_)
         | BinOp::FloatCmp { .. }
         | BinOp::CmpEq
         | BinOp::CmpNe

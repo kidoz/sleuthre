@@ -288,6 +288,16 @@ pub enum BinOp {
         relation: FloatRelation,
         negated: bool,
     },
+    /// AArch64 comparison flags from subtraction (CMP) or addition (CMN).
+    IntFlags {
+        bits: u8,
+        add: bool,
+    },
+    IntCmp {
+        bits: u8,
+        add: bool,
+        condition: FlagCondition,
+    },
 }
 
 /// Integer format explicitly selected by a scalar conversion instruction.
@@ -378,7 +388,7 @@ pub enum UnaryOp {
 }
 
 /// CPU flag conditions used for conditional branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlagCondition {
     /// Equal / zero flag set
     E,
@@ -408,6 +418,28 @@ pub enum FlagCondition {
     Overflow,
     /// Overflow flag clear
     NoOverflow,
+}
+
+impl FlagCondition {
+    pub(super) fn inverse(self) -> Self {
+        use FlagCondition::*;
+        match self {
+            E => Ne,
+            Ne => E,
+            Ult => Uge,
+            Uge => Ult,
+            Ule => Ugt,
+            Ugt => Ule,
+            Slt => Sge,
+            Sge => Slt,
+            Sle => Sgt,
+            Sgt => Sle,
+            Neg => NonNegative,
+            NonNegative => Neg,
+            Overflow => NoOverflow,
+            NoOverflow => Overflow,
+        }
+    }
 }
 
 /// An LLIL statement — the unit of execution.
@@ -557,6 +589,24 @@ impl LlilFunction {
 impl fmt::Display for BinOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            BinOp::IntFlags { add, .. } => {
+                if *add {
+                    "cmn"
+                } else {
+                    "cmp"
+                }
+            }
+            BinOp::IntCmp {
+                bits,
+                add,
+                condition,
+            } => {
+                return write!(
+                    f,
+                    "{}{bits}.{condition:?}",
+                    if *add { "cmn" } else { "cmp" }
+                );
+            }
             BinOp::FloatFlags(_) => "fcmp",
             BinOp::FloatCmp {
                 relation, negated, ..

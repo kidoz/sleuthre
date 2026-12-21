@@ -268,15 +268,50 @@ literal to `#4` sets the zero flag on the skipped path, producing
 the first version returns 0 and the second returns 1. Both skip the
 comparison of `d2` and `d3`.
 
-Chains can feed another conditional comparison, a branch, a selection
-or a `CSET`. Recovery requires a known floating-point comparison in
-the same basic block. The always-true `al` and `nv` encodings start a
-new comparison independently. Overwriting any earlier operand or its
-register alias invalidates the chain. The decompiler expands at most
-32 comparisons per chain to bound expression depth. Unresolved guards,
-including guards supplied by integer comparisons, remain explicit
-unsupported instructions. As with `FCMP`, signaling exceptions are
-outside the generated C value model.
+As with `FCMP`, signaling exceptions are outside the generated C value model.
+
+#### AArch64 integer and mixed comparison chains
+
+`CCMP` sets NZCV from subtraction and `CCMN` sets it from addition.
+Both accept two same-width registers or a register and an immediate
+from 0 to 31. If the guard fails, the instruction loads the specified
+four-bit NZCV value. The next condition tests those flags regardless
+of which instruction produced them.
+
+For example, the following sequence returns 1 when the signed integer
+comparison fails or the two floating-point values compare equal.
+
+```asm
+cmp   x0, x1
+fccmp d0, d1, #4, gt
+cset  w0, eq
+```
+
+The generated expression is
+`(int64_t)arg0 <= (int64_t)arg1 || d0 == d1`. Reversing the order of
+the register banks also works. A floating-point comparison can guard
+`CCMP` or `CCMN`, including when the guard tests for NaN.
+
+The decompiler keeps raw integer inputs unsigned and applies signed
+casts at each signed comparison. A helper uses wrapping unsigned
+arithmetic for addition and for tests of the sign or overflow flag.
+For example, adding 1 to `UINT32_MAX` sets carry and zero, while adding
+1 to `INT32_MAX` sets signed overflow and the sign flag.
+
+A declared or forwarded prototype determines argument order. Without
+one, the original interleaving of general-purpose and floating-point
+arguments cannot be recovered from AAPCS64 register use alone. The
+decompiler lists contiguous integer inputs first, then floating-point
+inputs. It keeps the widest observed input when a chain reads both
+`Wn` and `Xn`, and preserves zero extension from a 32-bit copy.
+
+Chains can start with an unmodified `CMP`, `CMN`, `FCMP` or `FCMPE`
+and feed another comparison, `B.cond`, `CSET`, `CSEL` or `FCSEL`.
+The always-true `al` and `nv` encodings start a comparison independently.
+Recovery stays within a basic block and stops at calls, unknown effects,
+overwrites of earlier operands or their aliases, and unresolved guards.
+The decompiler expands up to 32 comparisons per chain to bound expression
+depth. Shifted and extended integer operands remain unsupported as guards.
 
 #### Scalar rounding
 

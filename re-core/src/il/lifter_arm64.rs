@@ -28,11 +28,11 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
     }
 
     if instructions.iter().any(|i| {
-        ["fcmp", "fcmpe", "fccmp", "fccmpe"]
+        ["fcmp", "fcmpe", "fccmp", "fccmpe", "ccmp", "ccmn", "cmn"]
             .iter()
             .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
     }) {
-        conditions::resolve(&mut func);
+        conditions::resolve(&mut func, instructions);
     }
     func
 }
@@ -242,6 +242,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         // --- Comparison / test ---
         "fcmp" | "fcmpe" => conditions::compare(func, &ops_raw).into_iter().collect(),
         "cmp" => lift_cmp(func, &ops_raw),
+        "cmn" => conditions::cmn(func, &ops_raw).into_iter().collect(),
         "tst" => lift_tst(func, &ops_raw),
 
         // --- Loads / stores ---
@@ -1066,7 +1067,19 @@ fn lift_mov(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
             op_str: ops.join(", "),
         }];
     }
-    let src = parse_operand(func, ops[1]);
+    let mut src = parse_operand(func, ops[1]);
+    // MOV Wn,Wn explicitly clears the upper half of Xn. Keep the
+    // narrowing when SSA propagation would erase a self-copy.
+    if ops[0] == ops[1]
+        && ops[0]
+            .strip_prefix('w')
+            .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| n <= 30))
+    {
+        src = func.add_expr(LlilExpr::Zx {
+            bits: 32,
+            operand: src,
+        });
+    }
     vec![LlilStmt::SetReg {
         dest: ops[0].trim().to_string(),
         src,
@@ -1741,6 +1754,82 @@ mod tests {
     }
 
     #[test]
+    fn conditional_integer_comparison_rejects_bad_operands_and_stale_sources() {
+        for args in [
+            "w2, x3, #4, gt",
+            "x2, sp, #4, eq",
+            "x2, x31, #0, ne",
+            "x2, #32, #0, eq",
+            "x2, #-1, #0, eq",
+            "x2, 1, #0, eq",
+            "x2, x3, #16, eq",
+            "x2, x3, #4, bad",
+            "x2,,x3,#0,eq",
+        ] {
+            let ins = [
+                make_insn(0, "cmp", "w0, w1"),
+                make_insn(4, "ccmn", args),
+                make_insn(8, "cset", "w0, eq"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                il.instructions[1..]
+                    .iter()
+                    .all(|i| matches!(i.stmts.as_slice(), [LlilStmt::Unimplemented { .. }])),
+                "{args}"
+            );
+        }
+
+        for (mn, args) in [
+            ("mov", "w0, w5"),
+            ("mov", "x1, x6"),
+            ("mov", "x2, x5"),
+            ("mov", "w3, w7"),
+            ("bl", "#0x100"),
+            ("tst", "x0, x1"),
+        ] {
+            let ins = [
+                make_insn(0, "cmp", "x0, x1"),
+                make_insn(4, "ccmp", "w2, w3, #0, gt"),
+                make_insn(8, mn, args),
+                make_insn(12, "cset", "w0, eq"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(
+                    il.instructions[3].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_integer_comparison_distinguishes_register_banks() {
+        for (mn, args) in [("ccmn", "w2, #31, #0xf, lo"), ("ccmp", "wzr, w2, #4, eq")] {
+            let ins = [
+                make_insn(0, "cmn", "x0, #1"),
+                make_insn(4, mn, args),
+                make_insn(8, "fmov", "d0, d1"),
+                make_insn(12, "cset", "x0, gt"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(matches!(il.instructions[3].stmts.as_slice(),
+                [LlilStmt::SetReg { src, .. }] if matches!(il.exprs[*src], LlilExpr::BinOp { op: BinOp::LogicalAnd | BinOp::LogicalOr, .. })));
+        }
+        let ins = [
+            make_insn(0, "cmp", "w0, w1, lsl #1"),
+            make_insn(4, "ccmp", "x2, x3, #0, ne"),
+        ];
+        let il = lift_function("t", 0, &ins);
+        assert!(matches!(
+            il.instructions[1].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
+    }
+
+    #[test]
     fn conditional_float_comparison_validates_operands_and_flag_source() {
         for args in [
             "d2, d3, #16, eq",
@@ -1796,7 +1885,7 @@ mod tests {
         use crate::il::mlil::{MlilExpr, MlilStmt, lower_to_mlil};
         let ins = [
             make_insn(0, "cmp", "x0, x1"),
-            make_insn(4, "fccmp", "s0, s1, #4, gt"),
+            make_insn(4, "fccmp", "s0, d1, #4, gt"),
             make_insn(8, "b.eq", "#16"),
         ];
         let il = lower_to_mlil(&lift_function("t", 0, &ins));

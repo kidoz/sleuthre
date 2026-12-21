@@ -2404,6 +2404,15 @@ fn negate_branch_condition(mut cond: HlilExpr) -> HlilExpr {
                 relation: *relation,
                 negated: !*negated,
             }),
+            BinOp::IntCmp {
+                bits,
+                add,
+                condition,
+            } => Some(BinOp::IntCmp {
+                bits: *bits,
+                add: *add,
+                condition: condition.inverse(),
+            }),
             BinOp::CmpEq => Some(BinOp::CmpNe),
             BinOp::CmpNe => Some(BinOp::CmpEq),
             BinOp::CmpLt => Some(BinOp::CmpGe),
@@ -3182,6 +3191,15 @@ pub(crate) fn decompile_with_calls(
         {
             use crate::il::llil::{LlilExpr, UnaryOp};
             let ty = match llil.exprs.get(*src) {
+                Some(LlilExpr::Zx { bits, operand })
+                    if matches!(llil.exprs.get(*operand), Some(LlilExpr::Select(_))) =>
+                {
+                    if *bits == 32 {
+                        PrimitiveType::U32
+                    } else {
+                        PrimitiveType::U64
+                    }
+                }
                 Some(LlilExpr::Float { bits: 32, .. }) => PrimitiveType::F32,
                 Some(LlilExpr::Float { bits: 64, .. }) => PrimitiveType::F64,
                 Some(LlilExpr::UnaryOp {

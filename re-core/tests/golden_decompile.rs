@@ -1032,3 +1032,60 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_conditional_integer_comparison_preserves_carry_overflow_and_nan() {
+    let arm = arm_comparisons;
+    let source = [
+        arm(
+            "add_carry",
+            &[0x6b01001f, 0x3a430040, 0x1a9f37e0, 0xd65f03c0],
+        ),
+        arm(
+            "add_overflow",
+            &[0xeb01001f, 0xba430040, 0x1a9f77e0, 0xd65f03c0],
+        ),
+        arm(
+            "add_signed",
+            &[0xeb01001f, 0xba430040, 0x1a9fa7e0, 0xd65f03c0],
+        ),
+        arm(
+            "sub_overflow",
+            &[0xeb01001f, 0xfa430040, 0x1a9f77e0, 0xd65f03c0],
+        ),
+        arm("limit", &[0x7100001f, 0x7a5f1820, 0x1a9f17e0, 0xd65f03c0]),
+        arm(
+            "word_copy",
+            &[0x2a0003e8, 0xeb01001f, 0xfa411100, 0x1a9f17e0, 0xd65f03c0],
+        ),
+        arm("mixed", &[0xeb01001f, 0x1e61c414, 0x9a816000, 0xd65f03c0]),
+        arm(
+            "choose_fp",
+            &[0x1e612000, 0xba414000, 0x1e616c00, 0xd65f03c0],
+        ),
+        arm(
+            "branch",
+            &[
+                0xeb01001f, 0xfa43c040, 0x54000060, 0xd2800000, 0xd65f03c0, 0xd2800020, 0xd65f03c0,
+            ],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (!add_carry(1,1,UINT32_MAX,1) || add_carry(0,1,UINT32_MAX,1)) return 1;
+    if (!add_overflow(1,1,INT64_MAX,1) || add_overflow(1,1,UINT64_MAX,1)) return 2;
+    if (!add_signed(0,0,INT64_MIN,UINT64_MAX) || add_signed(0,0,INT64_MAX,1)) return 3;
+    if (!sub_overflow(1,1,INT64_MIN,1) || sub_overflow(1,1,0,1)) return 4;
+    if (!limit(1,31) || limit(0,31) || limit(1,30)) return 5;
+    if (mixed(4,3,NAN,0) != 4 || mixed(1,3,NAN,0) != 3 || mixed(4,3,1,2) != 3) return 6;
+    if (choose_fp(INT64_MAX,1,1,2) != 1 || choose_fp(INT64_MAX,1,NAN,2) != 2) return 7;
+    if (!branch(2,1,3,3) || branch(UINT64_MAX,1,3,3) || branch(2,1,3,4)) return 8;
+    if (!word_copy(UINT64_C(0x100000001),1) || word_copy(1,1) || word_copy(1,2)) return 9;
+    return 0;
+}
+"#,
+    );
+}
