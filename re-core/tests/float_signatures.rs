@@ -1310,3 +1310,117 @@ fn fixed_point_preserves_spills_extension_and_intermediate_types() {
         assert_eq!(code(&mut p), text);
     }
 }
+
+#[test]
+fn float_comparison_conditions_preserve_unordered_outcomes() {
+    // The condition field occupies bits 15:12 of FCSEL. The same
+    // predicates must be inverted logically when structuring B.cond.
+    let outcomes = [
+        "d0 == d1",
+        "d0 != d1",
+        "!(d0 < d1)",
+        "d0 < d1",
+        "d0 < d1",
+        "!(d0 < d1)",
+        "isunordered(d0, d1)",
+        "!isunordered(d0, d1)",
+        "!(d0 <= d1)",
+        "d0 <= d1",
+        "d0 >= d1",
+        "!(d0 >= d1)",
+        "d0 > d1",
+        "!(d0 > d1)",
+    ];
+    for (cc, predicate) in outcomes.iter().enumerate() {
+        let mut select = leaf(
+            Arm64,
+            arm(&[0x1e612000, 0x1e610c00 | ((cc as u32) << 12), 0xd65f03c0]),
+        );
+        assert_signature(&select, &["double", "double"], "double");
+        let text = code(&mut select);
+        assert!(
+            text.contains(&format!("return {predicate} ? d0 : d1;")),
+            "{text}"
+        );
+        assert_eq!(text.contains("#include <math.h>"), matches!(cc, 6 | 7));
+
+        let mut branch = leaf(
+            Arm64,
+            arm(&[0x1e612000, 0x54000040 | cc as u32, 0x1e604020, 0xd65f03c0]),
+        );
+        assert_signature(&branch, &["double", "double"], "double");
+        let text = code(&mut branch);
+        assert!(
+            text.contains(&format!("if ({})", outcomes[cc ^ 1])) && text.contains("return d0;"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn float_comparison_tracks_zero_four_inputs_and_call_results() {
+    for (words, params, result, expression) in [
+        (
+            vec![0x1e602018, 0x1a9f77e0],
+            vec!["double"],
+            "uint32_t",
+            "isunordered(d0, 0.0)",
+        ),
+        (
+            vec![0x1e212000, 0x9a9f57e0],
+            vec!["float"; 2],
+            "uint64_t",
+            "s0 < s1",
+        ),
+        (
+            vec![0x1e612000, 0x1e636c40],
+            vec!["double"; 4],
+            "double",
+            "isunordered(d0, d1) ? d2 : d3",
+        ),
+        (
+            vec![0x1e202018, 0x1e207c20],
+            vec!["float"; 2],
+            "float",
+            "!isunordered(s0, 0.0f) ? s1 : s0",
+        ),
+    ] {
+        let mut words = words;
+        words.push(0xd65f03c0);
+        let mut p = leaf(Arm64, arm(&words));
+        assert_signature(&p, &params, result);
+        let text = code(&mut p);
+        assert!(text.contains(expression), "{text}");
+        propagate(&mut p);
+        assert_eq!(code(&mut p), text);
+    }
+    // A call supplies both the predicate and both arms of the selection.
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x1e602008, 0x1e60dc00, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "double"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "double");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("!(call_value_1000 > 0.0) ? call_value_1000 : call_value_1000"),
+        "{text}"
+    );
+}
+
+#[test]
+fn float_comparison_alone_or_conflicting_widths_do_not_prove_a_return() {
+    for body in [
+        vec![0x1e612000, 0x54000040, 0xd503201f, 0xd65f03c0],
+        vec![0x1e612000, 0x54000040, 0x1e204020, 0xd65f03c0],
+    ] {
+        let p = leaf(Arm64, arm(&body));
+        if let Some(sig) = p.types.function_signatures.get(&ENTRY) {
+            assert_eq!(sig.return_type, parse_type_str("void"));
+        }
+    }
+}

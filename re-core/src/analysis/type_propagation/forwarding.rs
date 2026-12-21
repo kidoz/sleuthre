@@ -327,7 +327,14 @@ impl<'a, F: Fn(u64, u64) -> Option<AbiRegisters>> Blocks<'a, F> {
                         return Some([None, None]);
                     }
                     S::Jump { target } => return Some([Some(self.target(*target)?), None]),
-                    S::BranchIf { target, .. } => {
+                    S::BranchIf { cond, target } => {
+                        state.branch_predicate(
+                            self.abi,
+                            self.il,
+                            transfer,
+                            *cond,
+                            record.as_deref_mut().map(|r| &mut r.floats),
+                        );
                         if i + 1 == self.il.instructions.len() {
                             return None;
                         }

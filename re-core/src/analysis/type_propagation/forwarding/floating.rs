@@ -3,7 +3,7 @@
 use super::stack::{Layout, Stack, Stored};
 use super::{AbiRegisters, E, LlilFunction, Transfer, Value, Values};
 use crate::analysis::abi::{ScalarLocation as Location, float_bits};
-use crate::il::llil::{ConversionInt, UnaryOp};
+use crate::il::llil::{BinOp, ConversionInt, UnaryOp};
 use crate::types::{FunctionSignature, PrimitiveType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,6 +23,9 @@ enum Origin {
     Input(Location),
     Call { site: u64, callee: u64 },
     Computed,
+    // A compared input may still be the return value on one branch.
+    Retained,
+    Conditional,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,10 @@ impl Lane {
             bits,
             origin: Origin::Input(Location::Stack(offset)),
         }
+    }
+
+    pub fn retained(self) -> bool {
+        matches!(self.origin, Origin::Retained | Origin::Conditional)
     }
 
     pub fn call(self) -> Option<Value> {
@@ -96,7 +103,10 @@ pub(crate) struct Evidence {
 impl Evidence {
     pub fn result_bits(&self) -> Option<u8> {
         let bits = self.exits.values().next()?.bits;
-        (!self.bad_exit && self.exits.values().all(|l| l.bits == bits)).then_some(bits)
+        (self.exits.values().any(|l| l.origin != Origin::Retained)
+            && !self.bad_exit
+            && self.exits.values().all(|l| l.bits == bits))
+        .then_some(bits)
     }
 
     pub fn slot(
@@ -138,11 +148,29 @@ impl Evidence {
 
 impl Registers {
     pub fn merge(&mut self, other: &Self) -> bool {
-        let before = (self.defined, self.lanes.len());
+        let before = (self.defined, self.lanes.len(), self.result());
         self.defined |= other.defined;
-        self.lanes
-            .retain(|i, lane| other.lanes.get(i) == Some(lane));
-        before != (self.defined, self.lanes.len())
+        self.lanes.retain(|i, lane| {
+            let Some(rhs) = other.lanes.get(i) else {
+                return false;
+            };
+            if lane == rhs {
+                return true;
+            }
+            // A branch can retain the compared input on one path and
+            // replace it on another. The width survives, the origin does not.
+            if *i == 0
+                && lane.bits == rhs.bits
+                && (lane.retained() || rhs.retained())
+                && lane.call().is_none()
+                && rhs.call().is_none()
+            {
+                lane.origin = Origin::Conditional;
+                return true;
+            }
+            false
+        });
+        before != (self.defined, self.lanes.len(), self.result())
     }
 
     pub fn clear(&mut self) {
@@ -208,6 +236,10 @@ impl Registers {
             );
         }
         Some(lane)
+    }
+
+    pub fn wrote_result(&self) -> bool {
+        self.defined & 1 != 0
     }
 
     pub fn result(&self) -> Option<Lane> {
@@ -414,6 +446,58 @@ impl super::State<'_> {
         }
     }
 
+    pub(super) fn branch_predicate(
+        &mut self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        site: Transfer,
+        id: usize,
+        report: Option<&mut Evidence>,
+    ) {
+        if let Some(E::BinOp {
+            op: BinOp::FloatCmp { bits, .. },
+            left,
+            right,
+        }) = il.exprs.get(id)
+            && self.read_predicate(abi, il, site, id, report).is_some()
+            && !self.floats.wrote_result()
+            && [*left, *right]
+                .iter()
+                .any(|&i| matches!(il.exprs.get(i), Some(E::Reg(r)) if index(r) == Some(0)))
+        {
+            self.floats.lanes.insert(
+                0,
+                Lane {
+                    bits: *bits,
+                    origin: Origin::Retained,
+                },
+            );
+        }
+    }
+
+    fn read_predicate(
+        &self,
+        abi: AbiRegisters,
+        il: &LlilFunction,
+        site: Transfer,
+        id: usize,
+        mut report: Option<&mut Evidence>,
+    ) -> Option<()> {
+        let E::BinOp {
+            op: BinOp::FloatCmp { bits, .. },
+            left,
+            right,
+        } = *il.exprs.get(id)?
+        else {
+            return None;
+        };
+        self.read_scalar(abi, il, site, left, bits, report.as_deref_mut())?;
+        if !matches!(il.exprs.get(right), Some(E::Const(0))) {
+            self.read_scalar(abi, il, site, right, bits, report)?;
+        }
+        Some(())
+    }
+
     pub(super) fn assign_scalar(
         &mut self,
         abi: AbiRegisters,
@@ -423,6 +507,20 @@ impl super::State<'_> {
         src: usize,
         mut report: Option<&mut Evidence>,
     ) -> Option<ConversionInt> {
+        if matches!(
+            il.exprs.get(src),
+            Some(E::BinOp {
+                op: BinOp::FloatCmp { .. },
+                ..
+            })
+        ) {
+            self.read_predicate(abi, il, site, src, report)?;
+            return Some(if dest.starts_with('w') {
+                ConversionInt::U32
+            } else {
+                ConversionInt::U64
+            });
+        }
         if let E::UnaryOp {
             op: UnaryOp::Truncate { integer, bits, .. } | UnaryOp::ToFixed { integer, bits, .. },
             operand,
@@ -468,6 +566,11 @@ impl super::State<'_> {
                 |id, width| self.read_scalar(abi, il, site, id, width, report.as_deref_mut());
             match il.exprs.get(operand)? {
                 E::Reg(_) | E::Load { .. } => return read(operand, bits),
+                E::Select([predicate, yes, no]) => {
+                    read(*yes, bits)?;
+                    read(*no, bits)?;
+                    self.read_predicate(abi, il, site, *predicate, report)?;
+                }
                 E::BinOp { left, right, .. } => {
                     read(*left, bits)?;
                     read(*right, bits)?;

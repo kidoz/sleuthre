@@ -79,6 +79,7 @@ pub(super) struct BranchCalls {
     spills: BTreeMap<String, TypeRef>,
     result: Option<(&'static str, String)>,
     call_exits: BTreeSet<u64>,
+    retained: BTreeMap<u64, &'static str>,
     initial: Option<&'static str>,
 }
 
@@ -283,6 +284,9 @@ impl BranchCalls {
         {
             result_reg = reg;
             for (&exit, lane) in &report.floats.exits {
+                if lane.retained() {
+                    plan.retained.insert(exit, reg);
+                }
                 if let Some(value @ Value::Call { .. }) = lane.call() {
                     report.results.insert(value);
                     report.call_exits.insert(exit);
@@ -349,8 +353,9 @@ impl BranchCalls {
                 // Scalar arithmetic may consume the result more than once.
                 // Refer to one captured producer at its original call site.
                 if let Some(reads) = report.floats.operands.get(&transfer)
-                    && let MlilStmt::Assign { src, .. } | MlilStmt::Store { value: src, .. } =
-                        &mut *stmt
+                    && let MlilStmt::Assign { src, .. }
+                    | MlilStmt::BranchIf { cond: src, .. }
+                    | MlilStmt::Store { value: src, .. } = &mut *stmt
                 {
                     let mut bind = |expr: &mut MlilExpr| {
                         if let MlilExpr::Var(reg) = expr
@@ -364,6 +369,13 @@ impl BranchCalls {
                                 version: VER_UNKNOWN,
                             };
                         }
+                    };
+                    let src = if let MlilExpr::Select(args) = src {
+                        bind(&mut args[1]);
+                        bind(&mut args[2]);
+                        &mut args[0]
+                    } else {
+                        src
                     };
                     match src {
                         MlilExpr::BinOp { left, right, .. } => {
@@ -791,6 +803,19 @@ impl BranchCalls {
                         args,
                     },
                 };
+            }
+            // Supply the implicit input at an exit where a conditional
+            // write may have left the original FP argument in place.
+            if let Some(reg) = self.retained.get(&inst.address)
+                && matches!(inst.stmts.as_slice(), [MlilStmt::Return])
+            {
+                inst.stmts.insert(
+                    0,
+                    MlilStmt::Assign {
+                        dest: var(reg),
+                        src: MlilExpr::Var(var(reg)),
+                    },
+                );
             }
             if let Some((reg, name)) = &self.result
                 && self.call_exits.contains(&inst.address)
