@@ -1517,6 +1517,26 @@ fn resolve_symbols_in_stmt(stmt: &mut HlilStmt, symbols: &HashMap<u64, String>) 
     }
 }
 
+// An integer flag test can contain an immediate equal to a symbol
+// address (e.g. CMP X0, #1, LSL #12 in a function at 0x1000).
+// Keep numeric operands and shift counts literal in both resolution passes.
+fn resolve_binary_operands(
+    op: &crate::il::llil::BinOp,
+    left: &mut HlilExpr,
+    right: &mut HlilExpr,
+    mut resolve: impl FnMut(&mut HlilExpr),
+) {
+    use crate::il::llil::BinOp;
+    let flags = matches!(op, BinOp::IntCmp { .. });
+    let shift = matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Sar);
+    if !flags || !matches!(left, HlilExpr::Const(_)) {
+        resolve(left);
+    }
+    if !(flags || shift) || !matches!(right, HlilExpr::Const(_)) {
+        resolve(right);
+    }
+}
+
 fn resolve_symbols_in_expr(expr: &mut HlilExpr, symbols: &HashMap<u64, String>) {
     match expr {
         HlilExpr::Cast { operand, .. } => resolve_symbols_in_expr(operand, symbols),
@@ -1526,9 +1546,10 @@ fn resolve_symbols_in_expr(expr: &mut HlilExpr, symbols: &HashMap<u64, String>) 
             }
         }
         HlilExpr::Deref { addr, .. } => resolve_symbols_in_expr(addr, symbols),
-        HlilExpr::BinOp { left, right, .. } => {
-            resolve_symbols_in_expr(left, symbols);
-            resolve_symbols_in_expr(right, symbols);
+        HlilExpr::BinOp { op, left, right } => {
+            resolve_binary_operands(op, left, right, |child| {
+                resolve_symbols_in_expr(child, symbols)
+            });
         }
         HlilExpr::UnaryOp { operand, .. } => resolve_symbols_in_expr(operand, symbols),
         HlilExpr::Call { target, args } => {
@@ -1689,9 +1710,10 @@ fn resolve_globals_in_expr(expr: &mut HlilExpr, types: &TypeManager) {
                 *expr = g;
             }
         }
-        HlilExpr::BinOp { left, right, .. } => {
-            resolve_globals_in_expr(left, types);
-            resolve_globals_in_expr(right, types);
+        HlilExpr::BinOp { op, left, right } => {
+            resolve_binary_operands(op, left, right, |child| {
+                resolve_globals_in_expr(child, types)
+            });
         }
         HlilExpr::UnaryOp { operand, .. } => resolve_globals_in_expr(operand, types),
         HlilExpr::Call { target, args } => {
@@ -5712,6 +5734,45 @@ mod tests {
     }
 
     // ---- Tests for Global Variable Resolution ----
+
+    #[test]
+    fn modified_comparison_literals_survive_symbol_and_global_resolution() {
+        use crate::il::llil::{BinOp, FlagCondition};
+        let mut types = TypeManager::default();
+        for address in [12, 0x1000] {
+            types.global_variables.insert(
+                address,
+                crate::types::VariableInfo {
+                    name: "data".into(),
+                    type_ref: TypeRef::Primitive(PrimitiveType::I32),
+                    location: crate::types::VariableLocation::Address(address),
+                },
+            );
+        }
+        let symbols = HashMap::from([(12, "count".into()), (0x1000, "entry".into())]);
+        let mut expr = HlilExpr::BinOp {
+            op: BinOp::IntCmp {
+                bits: 64,
+                add: false,
+                condition: FlagCondition::E,
+            },
+            left: Box::new(HlilExpr::BinOp {
+                op: BinOp::Shl,
+                left: Box::new(HlilExpr::Var("arg0".into())),
+                right: Box::new(HlilExpr::Const(12)),
+            }),
+            right: Box::new(HlilExpr::Const(0x1000)),
+        };
+        resolve_symbols_in_expr(&mut expr, &symbols);
+        resolve_globals_in_expr(&mut expr, &types);
+        let HlilExpr::BinOp { left, right, .. } = expr else {
+            panic!("expected comparison")
+        };
+        assert!(matches!(*right, HlilExpr::Const(0x1000)));
+        assert!(
+            matches!(*left, HlilExpr::BinOp { right, .. } if matches!(*right, HlilExpr::Const(12)))
+        );
+    }
 
     #[test]
     fn resolve_globals_deref_const() {

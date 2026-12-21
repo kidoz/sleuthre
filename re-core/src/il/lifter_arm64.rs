@@ -1,6 +1,7 @@
 //! ARM64 (AArch64) lifter: converts native instructions to LLIL.
 
 mod conditions;
+pub(crate) use conditions::comparison_register;
 
 use crate::disasm::Instruction;
 use crate::il::llil::*;
@@ -34,6 +35,7 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
         ]
         .iter()
         .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
+            || (i.mnemonic.eq_ignore_ascii_case("cmp") && i.op_str.matches(',').nth(1).is_some())
     }) {
         conditions::resolve(&mut func, instructions);
     }
@@ -244,8 +246,9 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
 
         // --- Comparison / test ---
         "fcmp" | "fcmpe" => conditions::compare(func, &ops_raw).into_iter().collect(),
-        "cmp" => lift_cmp(func, &ops_raw),
-        "cmn" => conditions::cmn(func, &ops_raw).into_iter().collect(),
+        "cmp" | "cmn" => conditions::integer_compare(func, &insn.op_str, mn == "cmn")
+            .into_iter()
+            .collect(),
         "tst" => lift_tst(func, &ops_raw),
 
         // --- Loads / stores ---
@@ -1212,19 +1215,6 @@ fn lift_unary(func: &mut LlilFunction, op: UnaryOp, ops: &[&str]) -> Vec<LlilStm
     }]
 }
 
-fn lift_cmp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
-    if ops.len() < 2 {
-        return vec![LlilStmt::Nop];
-    }
-    let left = parse_operand(func, ops[0]);
-    let right = parse_operand(func, ops[1]);
-    let result = func.binop(BinOp::Sub, left, right);
-    vec![LlilStmt::SetReg {
-        dest: "__flags".into(),
-        src: result,
-    }]
-}
-
 fn lift_tst(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     if ops.len() < 2 {
         return vec![LlilStmt::Nop];
@@ -1870,15 +1860,81 @@ mod tests {
             assert!(matches!(il.instructions[3].stmts.as_slice(),
                 [LlilStmt::SetReg { src, .. }] if matches!(il.exprs[*src], LlilExpr::BinOp { op: BinOp::LogicalAnd | BinOp::LogicalOr, .. })));
         }
-        let ins = [
-            make_insn(0, "cmp", "w0, w1, lsl #1"),
-            make_insn(4, "ccmp", "x2, x3, #0, ne"),
-        ];
-        let il = lift_function("t", 0, &ins);
-        assert!(matches!(
-            il.instructions[1].stmts.as_slice(),
-            [LlilStmt::Unimplemented { .. }]
-        ));
+    }
+
+    #[test]
+    fn modified_comparison_validates_widths_counts_and_operands() {
+        for mn in ["cmp", "cmn"] {
+            for args in [
+                "w0, w1, lsl #32",
+                "x0, x1, asr #64",
+                "x0, w1, lsr #3",
+                "x0, x1, ror #1",
+                "w0, w1, asr",
+                "x0, x1, lsl #-1",
+                "w0, w1, lsl #0x10000000000000000",
+                "x0, x1, sxtw #1",
+                "x0, w1, uxtx",
+                "w0, x1, sxtx #2",
+                "x0, w1, sxth #5",
+                "x0, w1, uxtb 2",
+                "x0, w1, sxtb #1 extra",
+                "x0, w1, sxtb,",
+                "x0,, w1, uxtw",
+                "x0, w31, uxth",
+                "xzr, w1, sxtw",
+                "x0, #4096, lsl #12",
+                "w0, #1, lsl #11",
+                "w0, #1, lsr #12",
+                "x0, x1, lsl #-0x-8000000000000000",
+            ] {
+                let ins = [
+                    make_insn(0, "cmp", "w0, w1"),
+                    make_insn(4, mn, args),
+                    make_insn(8, "cset", "w0, eq"),
+                ];
+                let il = lift_function("t", 0, &ins);
+                assert!(
+                    il.instructions[1..]
+                        .iter()
+                        .all(|i| matches!(i.stmts.as_slice(), [LlilStmt::Unimplemented { .. }])),
+                    "{mn} {args}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modified_comparison_tracks_the_original_register_through_a_chain() {
+        for (mn, args, clobber) in [
+            ("cmp", "w0, w1, lsl #1", "x1, x6"),
+            ("cmn", "x0, x1, asr #63", "w1, w6"),
+            ("cmp", "x0, w1, sxtb #4", "x1, x6"),
+            ("cmn", "x0, w1, uxth", "w1, w6"),
+        ] {
+            let ins = [
+                make_insn(0, mn, args),
+                make_insn(4, "ccmp", "x2, x3, #0, ne"),
+                make_insn(8, "fmov", "d1, d0"),
+                make_insn(12, "cset", "w4, ge"),
+                make_insn(16, "mov", clobber),
+                make_insn(20, "cset", "w5, eq"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(il.instructions[3].stmts.as_slice(),
+                [LlilStmt::SetReg { src, .. }] if matches!(il.exprs[*src],
+                    LlilExpr::BinOp { op: BinOp::LogicalAnd | BinOp::LogicalOr, .. })),
+                "{mn} {args}"
+            );
+            assert!(
+                matches!(
+                    il.instructions[5].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn} {args}"
+            );
+        }
     }
 
     #[test]

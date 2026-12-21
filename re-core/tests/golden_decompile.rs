@@ -1130,3 +1130,52 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_modified_comparison_extends_before_shifting_and_setting_flags() {
+    let arm = arm_comparisons;
+    let source = [
+        arm("left32", &[0x6b017c1f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("logical64", &[0xeb41fc1f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("signed64", &[0xeb81fc1f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("carry32", &[0x2b41401f, 0x1a9f37e0, 0xd65f03c0]),
+        arm("carry64", &[0xab01fc1f, 0x1a9f37e0, 0xd65f03c0]),
+        arm("half_overflow", &[0xab21b01f, 0x1a9f77e0, 0xd65f03c0]),
+        arm("half_unsigned", &[0xeb21301f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("word_signed", &[0xeb21c01f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("word_unsigned", &[0xeb21481f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("imm_cmp", &[0xf17ffc1f, 0x1a9f17e0, 0xd65f03c0]),
+        arm("imm_cmn", &[0x3140041f, 0x1a9f17e0, 0xd65f03c0]),
+        arm(
+            "byte_chain",
+            &[0xeb21901f, 0xfa43b040, 0x1a9f37e0, 0xd65f03c0],
+        ),
+        arm(
+            "shift_branch",
+            &[
+                0xeb81101f, 0x5400006a, 0x52800000, 0xd65f03c0, 0x52800020, 0xd65f03c0,
+            ],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (!left32(0x80000000u,3) || !left32(0,2)) return 1;
+    if (!logical64(1,UINT64_MAX) || logical64(UINT64_MAX,UINT64_MAX)) return 2;
+    if (!signed64(UINT64_MAX,INT64_MIN) || signed64(1,INT64_MIN)) return 3;
+    if (!carry32(UINT32_MAX,65536) || carry32(UINT32_MAX,65535)) return 4;
+    if (!carry64(INT64_MIN,1) || carry64(UINT64_MAX,2)) return 5;
+    if (!half_overflow(INT64_MIN,0xffff) || half_overflow(1,0xffff)) return 6;
+    if (!half_unsigned(0xffff0,UINT32_MAX) || half_unsigned(UINT64_MAX-15,0xffff)) return 7;
+    if (!word_signed(UINT64_MAX,UINT32_MAX) || word_signed(UINT32_MAX,UINT32_MAX)) return 8;
+    if (!word_unsigned(UINT64_C(0x3fffffffc),UINT32_MAX)) return 9;
+    if (!imm_cmp(0xfff000) || imm_cmp(0xfff) || !imm_cmn(UINT32_MAX-4095)) return 10;
+    if (!byte_chain(-17,255,1,1) || byte_chain(-16,255,1,1) || byte_chain(-17,255,0,1)) return 11;
+    if (!shift_branch(-1,-16) || shift_branch(-2,-16)) return 12;
+    return 0;
+}
+"#,
+    );
+}

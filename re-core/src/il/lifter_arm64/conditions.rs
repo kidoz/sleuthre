@@ -65,9 +65,139 @@ fn integer_flags(func: &mut LlilFunction, a: &str, b: &str, add: bool, max: u64)
     Some(func.binop(BinOp::IntFlags { bits, add }, left, right))
 }
 
-pub(super) fn cmn(func: &mut LlilFunction, ops: &[&str]) -> Option<LlilStmt> {
-    let [a, b] = ops else { return None };
-    let src = integer_flags(func, a, b, true, 4095)?;
+/// Lift the second source of an A64 shifted or extended comparison.
+/// Shift amounts are bounded by the encoding, never masked into range.
+fn modified_rhs(
+    func: &mut LlilFunction,
+    bits: u8,
+    zero_left: bool,
+    b: &str,
+    modifier: &str,
+) -> Option<ExprId> {
+    let mut fields = modifier.split_ascii_whitespace();
+    let kind = fields.next()?;
+    let amount = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
+    if let Some(imm) = unsigned_immediate(b, 4095) {
+        let shift = unsigned_immediate(amount?, 12)?;
+        if zero_left || kind != "lsl" || !matches!(shift, 0 | 12) {
+            return None;
+        }
+        return Some(func.const_val(imm << shift));
+    }
+
+    let source_bits = gp_bits(b)?;
+    let (op, shift, width, signed) = match kind {
+        "lsl" | "lsr" | "asr" => {
+            if source_bits != bits {
+                return None;
+            }
+            let shift = unsigned_immediate(amount?, u64::from(bits - 1))?;
+            let op = match kind {
+                "lsl" => BinOp::Shl,
+                "lsr" => BinOp::Shr,
+                _ => BinOp::Sar,
+            };
+            (op, shift, bits, kind == "asr")
+        }
+        _ => {
+            let width = match kind {
+                "uxtb" | "sxtb" => 8,
+                "uxth" | "sxth" => 16,
+                "uxtw" | "sxtw" => 32,
+                "uxtx" | "sxtx" => bits,
+                _ => return None,
+            };
+            // Extended forms encode SP instead of ZR in the first field.
+            // Even UXTX/SXTX use Wm in the 32-bit encoding.
+            if zero_left || source_bits != width.max(32) {
+                return None;
+            }
+            let shift = unsigned_immediate(amount.unwrap_or("#0"), 4)?;
+            (BinOp::Shl, shift, width, kind.starts_with('s'))
+        }
+    };
+    let operand = parse_operand(func, b);
+    if b.ends_with("zr") {
+        return Some(operand);
+    }
+    let mut value = func.add_expr(if signed {
+        LlilExpr::Sx {
+            bits: width,
+            operand,
+        }
+    } else {
+        LlilExpr::Zx {
+            bits: width,
+            operand,
+        }
+    });
+    if shift == 0 {
+        return Some(value);
+    }
+    // Sign-extend first, then shift as an unsigned word. This also
+    // prevents C integer promotion of a narrow source to signed int.
+    if op == BinOp::Shl && (signed || width < bits) {
+        value = func.add_expr(LlilExpr::Zx {
+            bits,
+            operand: value,
+        });
+    }
+    let count = func.const_val(shift);
+    Some(func.binop(op, value, count))
+}
+
+/// Comparison sources are either bare registers or a constant shift
+/// over at most two casts. Track the physical input through both casts.
+pub(crate) fn comparison_register(func: &LlilFunction, id: ExprId) -> Option<&str> {
+    let mut id = match *func.exprs.get(id)? {
+        LlilExpr::BinOp {
+            op: BinOp::Shl | BinOp::Shr | BinOp::Sar,
+            left,
+            right,
+        } if matches!(func.exprs.get(right)?, LlilExpr::Const(_)) => left,
+        _ => id,
+    };
+    for _ in 0..2 {
+        match *func.exprs.get(id)? {
+            LlilExpr::Zx { operand, .. } | LlilExpr::Sx { operand, .. } => id = operand,
+            _ => break,
+        }
+    }
+    match func.exprs.get(id)? {
+        LlilExpr::Reg(name) => Some(name),
+        _ => None,
+    }
+}
+
+pub(super) fn integer_compare(
+    func: &mut LlilFunction,
+    op_str: &str,
+    add: bool,
+) -> Option<LlilStmt> {
+    let mut fields = op_str.split(',').map(str::trim);
+    let (a, b) = (fields.next()?, fields.next()?);
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let src = if let Some(modifier) = fields.next() {
+        if fields.next().is_some() {
+            return None;
+        }
+        let bits = gp_bits(a)?;
+        let right = modified_rhs(func, bits, a.ends_with("zr"), b, modifier)?;
+        let left = parse_operand(func, a);
+        func.binop(BinOp::IntFlags { bits, add }, left, right)
+    } else if add {
+        integer_flags(func, a, b, true, 4095)?
+    } else {
+        // Preserve the existing lowering of plain CMP branches.
+        let left = parse_operand(func, a);
+        let right = parse_operand(func, b);
+        func.binop(BinOp::Sub, left, right)
+    };
     Some(LlilStmt::SetReg {
         dest: "__flags".into(),
         src,
@@ -169,7 +299,7 @@ impl Comparison {
         };
         let mut inputs = 0;
         for id in [left, right] {
-            if let LlilExpr::Reg(r) = &func.exprs[id] {
+            if let Some(r) = comparison_register(func, id) {
                 inputs |= register_mask(r);
             }
         }

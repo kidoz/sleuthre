@@ -305,13 +305,43 @@ decompiler lists contiguous integer inputs first, then floating-point
 inputs. It keeps the widest observed input when a chain reads both
 `Wn` and `Xn`, and preserves zero extension from a 32-bit copy.
 
-Chains can start with an unmodified `CMP`, `CMN`, `FCMP` or `FCMPE`
+Chains can start with `CMP`, `CMN`, `FCMP` or `FCMPE`
 and feed another comparison, `B.cond`, `CSET`, `CSEL` or `FCSEL`.
 The always-true `al` and `nv` encodings start a comparison independently.
 Recovery stays within a basic block and stops at calls, unknown effects,
 overwrites of earlier operands or their aliases, and unresolved guards.
 The decompiler expands up to 32 comparisons per chain to bound expression
-depth. Shifted and extended integer operands remain unsupported as guards.
+depth.
+
+#### AArch64 shifted and extended comparisons
+
+`CMP` and `CMN` can modify the second operand before producing NZCV.
+The resulting flags feed branches, conditional comparisons and selects.
+The decompiler follows the A64 encodings for
+[shifted registers](https://www.scs.stanford.edu/~zyedidia/arm64/cmn_adds_addsub_shift.html),
+[extended registers](https://www.scs.stanford.edu/~zyedidia/arm64/cmp_subs_addsub_ext.html)
+and [immediates](https://www.scs.stanford.edu/~zyedidia/arm64/cmp_subs_addsub_imm.html)
+when comparing general-purpose registers.
+
+| Second operand | Operation | Shift range |
+| --- | --- | --- |
+| Same-width register | `LSL`, `LSR`, `ASR` | 0–31 for W, 0–63 for X |
+| Register with zero extension | `UXTB`, `UXTH`, `UXTW`, `UXTX` | Optional left shift by 0–4 |
+| Register with sign extension | `SXTB`, `SXTH`, `SXTW`, `SXTX` | Optional left shift by 0–4 |
+| 12-bit immediate | `LSL` | 0 or 12 |
+
+For example, `cmp x0, w1, sxtb #4` sign-extends the low byte of `w1`
+and then shifts it left by four bits. The C expression
+`(uint64_t)((int8_t)arg1) << 4` uses unsigned arithmetic for the shift
+even when the byte is negative. The input remains a 32-bit argument
+unless another use requires the full `x1` register. Arithmetic right
+shifts use a signed operand and assume the C compiler propagates the
+sign bit.
+
+A write to either `w1` or `x1` invalidates that comparison. Shift counts
+and comparison immediates stay numeric even if their values match known
+addresses. Unsupported modifiers, out-of-range counts and modified
+comparisons against the stack pointer remain unresolved.
 
 #### AArch64 conditional arithmetic
 
