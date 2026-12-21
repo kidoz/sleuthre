@@ -20,6 +20,21 @@ fn scalar_operand(mut expr: &mut MlilExpr) -> &mut MlilExpr {
     expr
 }
 
+fn bind_scalar_inputs(expr: &mut MlilExpr, bind: &mut impl FnMut(&mut MlilExpr)) {
+    match expr {
+        MlilExpr::BinOp { left, right, .. } => {
+            bind_scalar_inputs(left, bind);
+            bind_scalar_inputs(right, bind);
+        }
+        MlilExpr::Select(args) => {
+            for arg in args.as_mut() {
+                bind_scalar_inputs(arg, bind);
+            }
+        }
+        _ => bind(scalar_operand(expr)),
+    }
+}
+
 pub(super) fn stack_input(slot: usize) -> String {
     format!("__stack_input_{slot}")
 }
@@ -370,20 +385,7 @@ impl BranchCalls {
                             };
                         }
                     };
-                    let src = if let MlilExpr::Select(args) = src {
-                        bind(&mut args[1]);
-                        bind(&mut args[2]);
-                        &mut args[0]
-                    } else {
-                        src
-                    };
-                    match src {
-                        MlilExpr::BinOp { left, right, .. } => {
-                            bind(left);
-                            bind(right);
-                        }
-                        _ => bind(scalar_operand(src)),
-                    }
+                    bind_scalar_inputs(src, &mut bind);
                 }
                 if let Some((name, ty)) = spills.get(&transfer)
                     && matches!(stmt, MlilStmt::Store { .. })

@@ -1424,3 +1424,93 @@ fn float_comparison_alone_or_conflicting_widths_do_not_prove_a_return() {
         }
     }
 }
+
+#[test]
+fn conditional_float_comparison_checks_every_fallback_and_condition() {
+    // Each bit in a mask answers the consumer for the corresponding
+    // NZCV literal, in the architecture's condition-code order.
+    let masks = [
+        0xf0f0u16, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555, 0x0c0c, 0xf3f3, 0xaa55,
+        0x55aa, 0x0a05, 0xf5fa,
+    ];
+    for (cc, mask) in masks.into_iter().enumerate() {
+        // CSET encodes the opposite condition in bits 15:12.
+        let cset = 0x1a9f07e0 | (((cc as u32) ^ 1) << 12);
+        for nzcv in 0..16 {
+            let mut p = leaf(
+                Arm64,
+                arm(&[
+                    0x1e612000,        // fcmp d0,d1
+                    0x1e634440 | nzcv, // fccmp d2,d3,#nzcv,mi
+                    cset,
+                    0xd65f03c0,
+                ]),
+            );
+            assert_signature(&p, &["double"; 4], "uint32_t");
+            let text = code(&mut p);
+            let prefix = if mask & (1 << nzcv) == 0 {
+                "return d0 < d1 && "
+            } else {
+                "return !(d0 < d1) || "
+            };
+            assert!(text.contains(prefix), "cc={cc} nzcv={nzcv} {text}");
+        }
+    }
+}
+
+#[test]
+fn conditional_float_comparison_tracks_chains_and_typed_inputs() {
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x1e612000, 0x1e63c440, 0x1e63c434, 0x1a9f17e0, 0xd65f03c0]),
+    );
+    assert_signature(&p, &["double"; 4], "uint32_t");
+    let text = code(&mut p);
+    assert!(
+        text.contains("return (d0 > d1 && !(d2 > d3)) || d1 == d3;"),
+        "{text}"
+    );
+    propagate(&mut p);
+    assert_eq!(code(&mut p), text);
+
+    // Precision belongs to each comparison separately.
+    let mut mixed = leaf(
+        Arm64,
+        arm(&[0x1e212000, 0x1e631450, 0x1a9f17e0, 0xd65f03c0]),
+    );
+    assert_signature(&mixed, &["float", "float", "double", "double"], "uint32_t");
+    let text = code(&mut mixed);
+    assert!(text.contains("return s0 != s1 && d2 == d3;"), "{text}");
+
+    // The guard and the guarded relation both use the same call result.
+    let mut call = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x1e602008, 0x1e601404, 0x1a9f17e0, 0xd65f03c0]),
+    );
+    call.types
+        .function_signatures
+        .insert(LEAF, signature(0, "double"));
+    propagate(&mut call);
+    assert_signature(&call, &[], "uint32_t");
+    let text = code(&mut call);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("return call_value_1000 == 0.0 || call_value_1000 == call_value_1000;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn conditional_float_comparison_negates_branch_and_retains_first_input() {
+    // fcmp d0,d1 / fccmp d2,d3,#8,vs / b.gt ret / fmov d0,d1 / ret
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x1e612000, 0x1e636448, 0x5400004c, 0x1e604020, 0xd65f03c0]),
+    );
+    assert_signature(&p, &["double"; 4], "double");
+    let text = code(&mut p);
+    assert!(
+        text.contains("if (!isunordered(d0, d1) || !(d2 > d3))") && text.contains("return d0;"),
+        "{text}"
+    );
+}

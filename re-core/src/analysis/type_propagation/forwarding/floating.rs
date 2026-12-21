@@ -61,6 +61,12 @@ impl Lane {
     }
 }
 
+#[derive(Default)]
+struct PredicateInputs {
+    // Width of an incoming S0/D0 used anywhere in the comparison chain.
+    first_lane: Option<u8>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Registers {
     defined: u32,
@@ -454,21 +460,15 @@ impl super::State<'_> {
         id: usize,
         report: Option<&mut Evidence>,
     ) {
-        if let Some(E::BinOp {
-            op: BinOp::FloatCmp { bits, .. },
-            left,
-            right,
-        }) = il.exprs.get(id)
-            && self.read_predicate(abi, il, site, id, report).is_some()
+        if let Some(PredicateInputs {
+            first_lane: Some(bits),
+        }) = self.read_predicate(abi, il, site, id, report)
             && !self.floats.wrote_result()
-            && [*left, *right]
-                .iter()
-                .any(|&i| matches!(il.exprs.get(i), Some(E::Reg(r)) if index(r) == Some(0)))
         {
             self.floats.lanes.insert(
                 0,
                 Lane {
-                    bits: *bits,
+                    bits,
                     origin: Origin::Retained,
                 },
             );
@@ -482,20 +482,34 @@ impl super::State<'_> {
         site: Transfer,
         id: usize,
         mut report: Option<&mut Evidence>,
-    ) -> Option<()> {
-        let E::BinOp {
-            op: BinOp::FloatCmp { bits, .. },
-            left,
-            right,
-        } = *il.exprs.get(id)?
-        else {
+    ) -> Option<PredicateInputs> {
+        let E::BinOp { op, left, right } = *il.exprs.get(id)? else {
             return None;
         };
-        self.read_scalar(abi, il, site, left, bits, report.as_deref_mut())?;
-        if !matches!(il.exprs.get(right), Some(E::Const(0))) {
-            self.read_scalar(abi, il, site, right, bits, report)?;
+        if matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr) {
+            let a = self.read_predicate(abi, il, site, left, report.as_deref_mut())?;
+            let b = self.read_predicate(abi, il, site, right, report)?;
+            if a.first_lane.is_some() && b.first_lane.is_some() && a.first_lane != b.first_lane {
+                return None;
+            }
+            return Some(PredicateInputs {
+                first_lane: a.first_lane.or(b.first_lane),
+            });
         }
-        Some(())
+        let BinOp::FloatCmp { bits, .. } = op else {
+            return None;
+        };
+        let mut inputs = PredicateInputs::default();
+        for operand in [left, right] {
+            if matches!(il.exprs.get(operand), Some(E::Const(0))) {
+                continue;
+            }
+            self.read_scalar(abi, il, site, operand, bits, report.as_deref_mut())?;
+            if matches!(il.exprs.get(operand), Some(E::Reg(r)) if index(r) == Some(0)) {
+                inputs.first_lane = Some(bits);
+            }
+        }
+        Some(inputs)
     }
 
     pub(super) fn assign_scalar(
@@ -510,7 +524,7 @@ impl super::State<'_> {
         if matches!(
             il.exprs.get(src),
             Some(E::BinOp {
-                op: BinOp::FloatCmp { .. },
+                op: BinOp::FloatCmp { .. } | BinOp::LogicalAnd | BinOp::LogicalOr,
                 ..
             })
         ) {
