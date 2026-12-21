@@ -265,7 +265,6 @@ struct Guard {
 #[derive(Clone, Copy)]
 enum Operation {
     Float,
-    // Plain CMP branches are handled by the existing integer lowering.
     CompareSeed,
     Test,
     Integer { add: bool },
@@ -312,8 +311,8 @@ impl Comparison {
             BinOp::TestFlags(bits) => (Operation::Test, bits),
             BinOp::IntFlags { bits, add } => (Operation::Integer { add }, bits),
             BinOp::Sub => {
-                // CBZ also lowers to Sub. Only an unmodified CMP
-                // supplies both operands in the form needed here.
+                // Plain CMP is a subtraction. Keep the operand width for
+                // B.cond before generic lowering drops the W/X distinction.
                 let insn = insn.filter(|i| i.mnemonic.eq_ignore_ascii_case("cmp"))?;
                 let ops = split_arm64_operands(&insn.op_str);
                 let [a, b] = ops.as_slice() else { return None };
@@ -402,7 +401,8 @@ impl Comparison {
                 })
             }
             LlilStmt::Unimplemented { mnemonic, op_str }
-                if mnemonic.eq_ignore_ascii_case("fcsel") =>
+                if mnemonic.eq_ignore_ascii_case("fcsel")
+                    && !matches!(self.op, Operation::CompareSeed) =>
             {
                 let ops = split_arm64_operands(op_str);
                 let [dest, a, b, cc] = ops.as_slice() else {
@@ -588,10 +588,8 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
             Unimplemented { mnemonic, op_str }
                 if mnemonic.starts_with("b.") || mnemonic.starts_with("bc.") =>
             {
-                let target = op_str.rsplit(',').next()?.trim();
-                parse_arm64_immediate(target)
-                    .or_else(|| u64::from_str_radix(target.strip_prefix("0x")?, 16).ok())
-                    .or_else(|| target.parse().ok())
+                // B.cond and BC.cond use the same signed 19-bit offset.
+                crate::disasm::arm64::conditional_target(address, op_str)
             }
             _ => None,
         })
@@ -616,7 +614,6 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
             {
                 *stmt = replacement;
             } else if let Some(cmp) = pending
-                && !matches!(cmp.op, Operation::CompareSeed)
                 && let Some(replacement) = cmp.consumer(func, stmt)
             {
                 *stmt = replacement;

@@ -1345,3 +1345,39 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_direct_branches_preserve_cmp_width_and_flags() {
+    // cmp w0,w1; b.lo yes; mov w0,#0; b end; yes: mov w0,#1; end: ret
+    let arm = arm_comparisons;
+    const RET: u32 = 0xd65f03c0;
+    let source = [
+        arm(
+            "below32",
+            &[
+                0x6b01001f, 0x54000063, 0x52800000, 0x14000002, 0x52800020, RET,
+            ],
+        ),
+        // B.MI tests the sign of the truncated difference, including on overflow.
+        arm(
+            "negative32",
+            &[0x6b01001f, 0x54000064, 0x52800000, RET, 0x52800020, RET],
+        ),
+        arm(
+            "overflow64",
+            &[0xeb01001f, 0x54000066, 0x52800000, RET, 0x52800020, RET],
+        ),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (below32(UINT32_MAX, 1) || !below32(1, UINT32_MAX)) return 1;
+    if (negative32(0x80000000u, 1) || !negative32(0, 1)) return 2;
+    if (!overflow64(UINT64_C(1) << 63, 1) || overflow64(0, 1)) return 3;
+    return 0;
+}
+"#,
+    );
+}

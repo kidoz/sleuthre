@@ -33,11 +33,10 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
         [
             "fcmp", "fcmpe", "fccmp", "fccmpe", "ccmp", "ccmn", "cmn", "csel", "csinc", "csinv",
             "csneg", "cinc", "cinv", "cneg", "cset", "csetm", "adds", "subs", "negs", "ands",
-            "tst",
+            "tst", "cmp",
         ]
         .iter()
         .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
-            || (i.mnemonic.eq_ignore_ascii_case("cmp") && i.op_str.matches(',').nth(1).is_some())
     }) {
         conditions::resolve(&mut func, instructions);
     }
@@ -89,13 +88,6 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
     } else {
         split_arm64_operands(&insn.op_str)
     };
-
-    // Check for conditional branches: b.eq, b.ne, b.lt, etc.
-    if let Some(cond_str) = mn.strip_prefix("b.")
-        && let Some(cond) = parse_condition(cond_str)
-    {
-        return lift_branch_cond(func, cond, &ops_raw);
-    }
 
     if let [dest, source] = ops_raw.as_slice()
         && let Some(bits) = scalar_bits(source)
@@ -264,8 +256,10 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "stp" => lift_stp(func, &ops_raw),
 
         // --- Branches ---
-        "b" => lift_branch(func, &ops_raw),
-        "bl" | "blr" => lift_call(func, &ops_raw),
+        _ if matches!(mn.as_str(), "b" | "bl") || mn.starts_with("b.") => {
+            lift_direct_branch(func, insn, &mn)
+        }
+        "blr" => lift_call(func, &ops_raw),
         "br" => lift_branch(func, &ops_raw),
         "ret" => vec![LlilStmt::Return],
 
@@ -1420,13 +1414,27 @@ fn lift_branch(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     vec![LlilStmt::Jump { target }]
 }
 
-fn lift_branch_cond(func: &mut LlilFunction, cond: FlagCondition, ops: &[&str]) -> Vec<LlilStmt> {
-    if ops.is_empty() {
-        return vec![LlilStmt::Nop];
-    }
-    let target = parse_operand(func, ops[0]);
-    let flag = func.add_expr(LlilExpr::Flag(cond));
-    vec![LlilStmt::BranchIf { cond: flag, target }]
+fn lift_direct_branch(func: &mut LlilFunction, insn: &Instruction, mn: &str) -> Vec<LlilStmt> {
+    use crate::arch::Architecture;
+    use crate::disasm::arm64::{BranchKind, direct_branch};
+    let Some(branch) = direct_branch(Architecture::Arm64, insn.address, mn, &insn.op_str) else {
+        return Vec::new();
+    };
+    let Some(address) = branch.target else {
+        return Vec::new();
+    };
+    let target = func.const_val(address);
+    vec![match branch.kind {
+        BranchKind::Call => LlilStmt::Call { target },
+        BranchKind::Jump => LlilStmt::Jump { target },
+        BranchKind::Conditional => {
+            let Some(cc) = mn.strip_prefix("b.").and_then(parse_condition) else {
+                return Vec::new();
+            };
+            let cond = func.add_expr(LlilExpr::Flag(cc));
+            LlilStmt::BranchIf { cond, target }
+        }
+    }]
 }
 
 fn lift_call(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
