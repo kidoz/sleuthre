@@ -241,51 +241,115 @@ impl Comparison {
                     target: *target,
                 })
             }
-            LlilStmt::Unimplemented { mnemonic, op_str } => {
+            LlilStmt::Unimplemented { mnemonic, op_str }
+                if mnemonic.eq_ignore_ascii_case("fcsel") =>
+            {
                 let ops = split_arm64_operands(op_str);
-                let src = match ops.as_slice() {
-                    [dest, a, b, cc] if mnemonic.eq_ignore_ascii_case("fcsel") => {
-                        let bits = scalar_bits(dest)?;
-                        if scalar_bits(a) != Some(bits) || scalar_bits(b) != Some(bits) {
-                            return None;
-                        }
-                        let cond = self.predicate(func, parse_condition(cc)?, false);
-                        let yes = func.reg(a);
-                        let no = func.reg(b);
-                        let operand = func.add_expr(LlilExpr::Select([cond, yes, no]));
-                        func.add_expr(LlilExpr::Float { bits, operand })
-                    }
-                    [dest, a, b, cc] if mnemonic.eq_ignore_ascii_case("csel") => {
-                        let bits = gp_bits(dest)?;
-                        if dest.ends_with("zr")
-                            || gp_bits(a) != Some(bits)
-                            || gp_bits(b) != Some(bits)
-                        {
-                            return None;
-                        }
-                        let cond = self.predicate(func, parse_condition(cc)?, false);
-                        let yes = parse_operand(func, a);
-                        let no = parse_operand(func, b);
-                        let operand = func.add_expr(LlilExpr::Select([cond, yes, no]));
-                        func.add_expr(LlilExpr::Zx { bits, operand })
-                    }
-                    [dest, cc] if mnemonic.eq_ignore_ascii_case("cset") => {
-                        let reg = dest.strip_prefix(['w', 'x'])?.parse::<u8>().ok()?;
-                        if reg > 30 {
-                            return None;
-                        }
-                        self.predicate(func, parse_condition(cc)?, false)
-                    }
-                    _ => return None,
+                let [dest, a, b, cc] = ops.as_slice() else {
+                    return None;
                 };
+                let bits = scalar_bits(dest)?;
+                if scalar_bits(a) != Some(bits) || scalar_bits(b) != Some(bits) {
+                    return None;
+                }
+                let cond = self.predicate(func, parse_condition(cc)?, false);
+                let yes = func.reg(a);
+                let no = func.reg(b);
+                let operand = func.add_expr(LlilExpr::Select([cond, yes, no]));
+                let src = func.add_expr(LlilExpr::Float { bits, operand });
                 Some(LlilStmt::SetReg {
-                    dest: ops[0].into(),
+                    dest: (*dest).into(),
                     src,
                 })
             }
             _ => None,
         }
     }
+}
+
+fn select_rhs(func: &mut LlilFunction, mn: &str, reg: &str, bits: u8) -> Option<ExprId> {
+    if reg.ends_with("zr") {
+        return Some(func.const_val(match mn {
+            "csinc" | "cinc" => 1,
+            "csinv" | "cinv" | "csetm" => u64::MAX >> (64 - bits),
+            _ => 0,
+        }));
+    }
+    let raw = func.reg(reg);
+    if mn == "csel" {
+        return Some(raw);
+    }
+    // Cast before arithmetic so signed parameters cannot cause C overflow,
+    // including negation of the signed minimum.
+    let operand = func.add_expr(LlilExpr::Zx { bits, operand: raw });
+    let op = match mn {
+        "csinc" | "cinc" => {
+            let one = func.const_val(1);
+            return Some(func.binop(BinOp::Add, operand, one));
+        }
+        "csinv" | "cinv" => UnaryOp::Not,
+        "csneg" | "cneg" => UnaryOp::Neg,
+        _ => return None,
+    };
+    Some(func.add_expr(LlilExpr::UnaryOp { op, operand }))
+}
+
+/// The base instructions transform the false arm. Aliases spell the
+/// inverse condition, so their transformed value belongs on the true arm.
+fn integer_select(
+    func: &mut LlilFunction,
+    previous: Option<Comparison>,
+    mnemonic: &str,
+    op_str: &str,
+) -> Option<LlilStmt> {
+    let mut ops = op_str.split(',').map(str::trim);
+    let dest = ops.next()?;
+    let bits = gp_bits(dest)?;
+    if dest.ends_with("zr") {
+        return None;
+    }
+    let mn = mnemonic.to_ascii_lowercase();
+    let (a, b, alias) = match mn.as_str() {
+        "csel" | "csinc" | "csinv" | "csneg" => (ops.next()?, ops.next()?, false),
+        "cinc" | "cinv" | "cneg" => {
+            let a = ops.next()?;
+            (a, a, true)
+        }
+        "cset" | "csetm" => {
+            let zero = if bits == 32 { "wzr" } else { "xzr" };
+            (zero, zero, true)
+        }
+        _ => return None,
+    };
+    let cc = ops.next()?;
+    if ops.next().is_some() || gp_bits(a) != Some(bits) || gp_bits(b) != Some(bits) {
+        return None;
+    }
+    let operand = if !alias && matches!(cc, "al" | "nv") {
+        // Both encodings select Rn, even without a known flag producer.
+        parse_operand(func, a)
+    } else {
+        let cond = previous?.predicate(func, parse_condition(cc)?, false);
+        if mn == "cset" {
+            return Some(LlilStmt::SetReg {
+                dest: dest.into(),
+                src: cond,
+            });
+        }
+        let first = parse_operand(func, a);
+        let second = select_rhs(func, &mn, b, bits)?;
+        let (yes, no) = if alias {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        func.add_expr(LlilExpr::Select([cond, yes, no]))
+    };
+    let src = func.add_expr(LlilExpr::Zx { bits, operand });
+    Some(LlilStmt::SetReg {
+        dest: dest.into(),
+        src,
+    })
 }
 
 /// When the guard is known, retain the conditional flags write in LLIL
@@ -384,7 +448,11 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
                 pending = Some(cmp);
                 continue;
             }
-            if let Some(cmp) = pending
+            if let Unimplemented { mnemonic, op_str } = stmt
+                && let Some(replacement) = integer_select(func, pending, mnemonic, op_str)
+            {
+                *stmt = replacement;
+            } else if let Some(cmp) = pending
                 && !matches!(cmp.op, Operation::CompareSeed)
                 && let Some(replacement) = cmp.consumer(func, stmt)
             {

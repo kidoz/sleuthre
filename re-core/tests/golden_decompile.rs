@@ -1089,3 +1089,44 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_conditional_arithmetic_wraps_at_register_width() {
+    let arm = arm_comparisons;
+    let source = [
+        arm("inc_else", &[0x6b01001f, 0x1a830440, 0xd65f03c0]),
+        arm("inv_else", &[0xeb01001f, 0xda831040, 0xd65f03c0]),
+        arm("neg_else", &[0x6b01001f, 0x5a832440, 0xd65f03c0]),
+        arm("inc_lo", &[0xeb01001f, 0x9a812420, 0xd65f03c0]),
+        arm("inv_gt", &[0x6b01001f, 0x5a80d000, 0xd65f03c0]),
+        arm("neg_lt", &[0xeb01001f, 0xda80a400, 0xd65f03c0]),
+        arm("mask_eq", &[0x6b01001f, 0xfa43c044, 0x5a9f13e0, 0xd65f03c0]),
+        arm("mask_nan", &[0x1e612000, 0xda9f73e0, 0xd65f03c0]),
+        arm(
+            "word_inv",
+            &[0x2a0003e8, 0xeb01001f, 0xda88c020, 0xd65f03c0],
+        ),
+        arm("reuse", &[0x6b01001f, 0x1a801402, 0x5a813440, 0xd65f03c0]),
+        arm("zero_inv", &[0x6b01001f, 0x5a9f0000, 0xd65f03c0]),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (inc_else(1,1,7,9) != 7 || inc_else(0,1,7,UINT32_MAX) != 0) return 1;
+    if (inv_else(1,0,9,3) != 9 || inv_else(1,1,9,3) != UINT64_MAX-3) return 2;
+    if (neg_else(1,0,3,7) != 3 || neg_else(0,1,3,7) != UINT32_MAX-6) return 3;
+    if (inc_lo(1,UINT64_MAX) != 0 || inc_lo(3,2) != 2) return 4;
+    if (inv_gt(1,0) != UINT32_MAX-1 || inv_gt(UINT32_MAX,0) != UINT32_MAX) return 5;
+    if (neg_lt(INT64_MIN,0) != (UINT64_C(1)<<63) || neg_lt(2,1) != 2) return 6;
+    if (mask_eq(0,1,1,2) != UINT32_MAX || mask_eq(1,0,1,2)) return 7;
+    if (mask_nan(NAN,0) != UINT64_MAX || mask_nan(-0.,0.)) return 8;
+    if (word_inv(UINT64_C(0x100000001), UINT64_C(0x200000000)) != UINT64_MAX-1) return 9;
+    if (reuse(1,2) != 1 || reuse(2,2) != UINT32_MAX-1) return 10;
+    if (zero_inv(2,2) != 2 || zero_inv(1,2) != UINT32_MAX) return 11;
+    return 0;
+}
+"#,
+    );
+}

@@ -28,9 +28,12 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
     }
 
     if instructions.iter().any(|i| {
-        ["fcmp", "fcmpe", "fccmp", "fccmpe", "ccmp", "ccmn", "cmn"]
-            .iter()
-            .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
+        [
+            "fcmp", "fcmpe", "fccmp", "fccmpe", "ccmp", "ccmn", "cmn", "csel", "csinc", "csinv",
+            "csneg", "cinc", "cinv", "cneg", "cset", "csetm",
+        ]
+        .iter()
+        .any(|name| i.mnemonic.eq_ignore_ascii_case(name))
     }) {
         conditions::resolve(&mut func, instructions);
     }
@@ -1751,6 +1754,55 @@ mod tests {
                 "{cmp} {select}"
             );
         }
+    }
+
+    #[test]
+    fn conditional_arithmetic_rejects_malformed_operands_and_missing_flags() {
+        for (mn, args) in [
+            ("csinc", "w0, w1, x2, gt"),
+            ("csinv", "x0, x1, sp, eq"),
+            ("csneg", "w0, w1, w31, hs"),
+            ("cinc", "xzr, x1, eq"),
+            ("cinv", "w0, w1, al"),
+            ("cneg", "w0,, w1, ne"),
+            ("csetm", "x0, bad"),
+            ("csetm", "w0, eq, gt"),
+            ("csneg", "x0, x1, x2, nv,"),
+        ] {
+            let ins = [make_insn(0, "cmp", "x0, x1"), make_insn(4, mn, args)];
+            let il = lift_function("t", 0, &ins);
+            assert!(
+                matches!(
+                    il.instructions[1].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn} {args}"
+            );
+        }
+        let il = lift_function("t", 0, &[make_insn(0, "csetm", "x0, eq")]);
+        assert!(matches!(
+            il.instructions[0].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
+    }
+
+    #[test]
+    fn conditional_arithmetic_reuses_flags_until_a_comparison_input_changes() {
+        let ins = [
+            make_insn(0, "cmp", "x0, x1"),
+            make_insn(4, "csinc", "w2, w2, w3, eq"),
+            make_insn(8, "csinv", "x3, x2, x3, cc"),
+            make_insn(12, "csneg", "w1, w2, w3, cs"),
+            make_insn(16, "cneg", "x0, x0, lt"),
+        ];
+        let il = lift_function("t", 0, &ins);
+        for inst in &il.instructions[1..4] {
+            assert!(matches!(inst.stmts.as_slice(), [LlilStmt::SetReg { .. }]));
+        }
+        assert!(matches!(
+            il.instructions[4].stmts.as_slice(),
+            [LlilStmt::Unimplemented { .. }]
+        ));
     }
 
     #[test]

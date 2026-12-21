@@ -313,6 +313,36 @@ overwrites of earlier operands or their aliases, and unresolved guards.
 The decompiler expands up to 32 comparisons per chain to bound expression
 depth. Shifted and extended integer operands remain unsupported as guards.
 
+#### AArch64 conditional arithmetic
+
+An integer select can consume a plain `CMP` or any of the comparison
+chains above. The base instructions transform the second source when
+the condition fails. The assembler inverts the condition when printing
+an alias, so the decompiler applies the operation when the displayed
+condition succeeds.
+
+| Instruction | Condition true | Condition false |
+| --- | --- | --- |
+| `CSEL Rd, Rn, Rm, cc` | `Rn` | `Rm` |
+| `CSINC Rd, Rn, Rm, cc` | `Rn` | `Rm + 1` |
+| `CSINV Rd, Rn, Rm, cc` | `Rn` | `~Rm` |
+| `CSNEG Rd, Rn, Rm, cc` | `Rn` | `-Rm` |
+| `CINC Rd, Rn, cc` | `Rn + 1` | `Rn` |
+| `CINV Rd, Rn, cc` | `~Rn` | `Rn` |
+| `CNEG Rd, Rn, cc` | `-Rn` | `Rn` |
+| `CSET Rd, cc` | `1` | `0` |
+| `CSETM Rd, cc` | All bits set | `0` |
+
+The generated C uses unsigned 32-bit or 64-bit arithmetic. Incrementing
+the largest unsigned value wraps to zero. Negating the most negative
+signed value preserves its bit pattern. A write to `Wd` clears the upper
+half of `Xd`. The base forms with `al` or `nv` always select `Rn` and
+need no preceding comparison.
+
+Selects leave NZCV unchanged, so several can share a comparison.
+The decompiler stops reusing the comparison if a select overwrites a
+comparison operand or its register alias.
+
 #### Scalar rounding
 
 Rounding to an integral `float` or `double` preserves the input precision.
