@@ -112,8 +112,8 @@ impl ControlFlowGraph {
             if !accept(addr, next) {
                 continue;
             }
-            let bit_branch = crate::disasm::arm64::bit_branch(addr, &insn.mnemonic, &insn.op_str);
-            let is_branch = bit_branch.is_some()
+            let test_branch = crate::disasm::arm64::test_branch(addr, &insn.mnemonic, &insn.op_str);
+            let is_branch = test_branch.is_some()
                 || insn
                     .groups
                     .iter()
@@ -156,7 +156,7 @@ impl ControlFlowGraph {
                     // particular not a fall-through edge.
                 } else {
                     // Conditional: branch target (true) and fall-through (false).
-                    if let Some(target) = bit_branch.map(|b| b.target).or_else(|| parse_target(op))
+                    if let Some(target) = test_branch.map(|b| b.target).or_else(|| parse_target(op))
                     {
                         succ.push((target, EdgeKind::ConditionalTrue));
                     }

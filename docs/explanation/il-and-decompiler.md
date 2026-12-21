@@ -380,6 +380,43 @@ writes X0 and a subsequent `FCSEL` uses those flags to write S0 or D0,
 inference favors the floating-point selection as the return value.
 A declared signature takes precedence.
 
+#### AArch64 zero-test branches
+
+[`CBZ`](https://www.scs.stanford.edu/~zyedidia/arm64/cbz.html) takes
+the branch when a register is zero.
+[`CBNZ`](https://www.scs.stanford.edu/~zyedidia/arm64/cbnz.html) takes
+it when the register is nonzero. The tested width matters. If X0 holds
+`0x100000000`, then `CBZ W0` takes the branch and `CBZ X0` falls through.
+
+The lifter compares the register directly with zero. Both instructions
+preserve NZCV, so a later instruction on the fallthrough path can still
+use an earlier comparison. A branch target ends that reuse. The decoder
+validates the signed 19-bit instruction displacement and uses the second
+operand for the control-flow graph, function discovery and jump references.
+
+This countdown tests W0 after the subtraction.
+
+```asm
+again:
+    sub w0, w0, #1
+    cbnz w0, again
+    ret
+```
+
+```c
+uint32_t sub_1000(uint32_t arg0) {
+    do {
+        arg0 = (uint32_t)((uint32_t)arg0 - 1);
+    } while ((uint32_t)arg0 != (uint32_t)0);
+    return arg0;
+}
+```
+
+For a simple guard or loop with one update, return inference can retain
+the original argument or the updated counter. When a wrapper forwards
+the tested argument unchanged to typed callees, their signatures can
+identify a pointer and reveal conflicting argument types.
+
 #### AArch64 bit-test branches
 
 [`TBZ`](https://www.scs.stanford.edu/~zyedidia/arm64/tbz.html) takes

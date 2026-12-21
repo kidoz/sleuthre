@@ -3,7 +3,8 @@ use super::{
     parse_arm64_immediate, parse_condition, parse_operand, scalar_bits, split_arm64_operands,
 };
 use crate::disasm::Instruction;
-use crate::disasm::arm64::{bit_target, gp_bits};
+use crate::disasm::arm64::{gp_bits, is_test_branch, test_target};
+use crate::disasm::lower_text;
 use crate::il::llil::*;
 use std::collections::HashSet;
 
@@ -576,13 +577,13 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
                 LlilExpr::Const(addr) => Some(addr),
                 _ => None,
             },
-            // Test-bit branches still have a direct incoming edge even
-            // when the instruction itself could not be lifted.
-            Unimplemented { mnemonic, op_str }
-                if mnemonic.eq_ignore_ascii_case("tbz")
-                    || mnemonic.eq_ignore_ascii_case("tbnz") =>
-            {
-                bit_target(address, op_str.rsplit_once(',')?.1.trim())
+            // Keep the incoming edge even if the register or bit was invalid.
+            Unimplemented { mnemonic, op_str } if is_test_branch(&lower_text(mnemonic)) => {
+                test_target(
+                    address,
+                    &lower_text(mnemonic),
+                    op_str.rsplit_once(',')?.1.trim(),
+                )
             }
             Unimplemented { mnemonic, op_str }
                 if mnemonic.starts_with("b.") || mnemonic.starts_with("bc.") =>
@@ -629,11 +630,9 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
                         pending = None;
                     }
                 }
-                // TBZ/TBNZ read the bit directly and leave NZCV intact.
-                // A separate incoming edge still clears pending at the next PC.
-                BranchIf { .. }
-                    if insn.mnemonic.eq_ignore_ascii_case("tbz")
-                        || insn.mnemonic.eq_ignore_ascii_case("tbnz") => {}
+                // Register tests leave NZCV intact on the fallthrough path.
+                // An incoming edge still clears pending at the next PC.
+                BranchIf { .. } if is_test_branch(&lower_text(&insn.mnemonic)) => {}
                 Nop | Store { .. } => {}
                 _ => pending = None,
             }

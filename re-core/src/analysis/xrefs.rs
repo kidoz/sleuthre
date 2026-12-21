@@ -343,7 +343,7 @@ pub(crate) fn collect_range_xrefs(
 
         // Code xrefs: call/jump targets
         if let Some(branch) =
-            crate::disasm::arm64::bit_branch(insn.address, &mnemonic, &insn.op_str)
+            crate::disasm::arm64::test_branch(insn.address, &mnemonic, &insn.op_str)
         {
             out.push(Xref {
                 from_address: insn.address,

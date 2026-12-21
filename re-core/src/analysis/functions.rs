@@ -653,17 +653,17 @@ impl Step {
 fn classify(insn: crate::disasm::InstructionRef<'_>) -> Step {
     let mnemonic = crate::disasm::lower_text(insn.mnemonic);
     let is_jmp = mnemonic == "jmp";
-    let bit_branch = crate::disasm::arm64::bit_branch(insn.address, &mnemonic, insn.op_str);
+    let test_branch = crate::disasm::arm64::test_branch(insn.address, &mnemonic, insn.op_str);
     Step {
         address: insn.address,
         length: insn.bytes.len() as u64,
-        target: bit_branch
+        target: test_branch
             .as_ref()
             .map(|b| b.target)
             .or_else(|| parse_target(insn.op_str)),
         is_call: is_call_mnemonic(&mnemonic),
         is_unconditional_jump: is_jmp || mnemonic == "b",
-        is_conditional_branch: bit_branch.is_some() || is_conditional_branch(&mnemonic),
+        is_conditional_branch: test_branch.is_some() || is_conditional_branch(&mnemonic),
         is_return: mnemonic == "ret" || mnemonic == "retn" || mnemonic == "bx",
         is_padding: is_padding(insn.mnemonic, insn.bytes),
     }

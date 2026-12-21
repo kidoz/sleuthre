@@ -270,28 +270,33 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "ret" => vec![LlilStmt::Return],
 
         // --- Compare-and-branch ---
-        "cbz" => lift_cbz(func, &ops_raw, FlagCondition::E),
-        "cbnz" => lift_cbz(func, &ops_raw, FlagCondition::Ne),
-        "tbz" | "tbnz" => {
-            let Some(branch) = crate::disasm::arm64::bit_branch(insn.address, &mn, &insn.op_str)
+        "cbz" | "cbnz" | "tbz" | "tbnz" => {
+            let Some(branch) = crate::disasm::arm64::test_branch(insn.address, &mn, &insn.op_str)
             else {
                 return Vec::new();
             };
-            let condition = if mn == "tbz" {
+            let condition = if matches!(mn.as_str(), "cbz" | "tbz") {
                 FlagCondition::E
             } else {
                 FlagCondition::Ne
             };
             let left = parse_operand(func, branch.reg);
-            let mask = func.const_val(1u64 << branch.bit);
-            let cond = func.binop(
-                BinOp::TestCmp {
-                    bits: branch.bits,
-                    condition,
-                },
-                left,
-                mask,
-            );
+            let bits = branch.bits;
+            let (op, right) = match branch.bit {
+                Some(bit) => (
+                    BinOp::TestCmp { bits, condition },
+                    func.const_val(1u64 << bit),
+                ),
+                None => (
+                    BinOp::IntCmp {
+                        bits,
+                        add: false,
+                        condition,
+                    },
+                    func.const_val(0),
+                ),
+            };
+            let cond = func.binop(op, left, right);
             let target = func.const_val(branch.target);
             vec![LlilStmt::BranchIf { cond, target }]
         }
@@ -1432,26 +1437,6 @@ fn lift_call(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     vec![LlilStmt::Call { target }]
 }
 
-fn lift_cbz(func: &mut LlilFunction, ops: &[&str], cond: FlagCondition) -> Vec<LlilStmt> {
-    // cbz x0, #0x1234
-    // First set flags by comparing the register with zero, then branch.
-    if ops.len() < 2 {
-        return vec![LlilStmt::Nop];
-    }
-    let reg = parse_operand(func, ops[0]);
-    let zero = func.const_val(0);
-    let cmp_result = func.binop(BinOp::Sub, reg, zero);
-    let target = parse_operand(func, ops[1]);
-    let flag = func.add_expr(LlilExpr::Flag(cond));
-    vec![
-        LlilStmt::SetReg {
-            dest: "__flags".into(),
-            src: cmp_result,
-        },
-        LlilStmt::BranchIf { cond: flag, target },
-    ]
-}
-
 fn lift_adr(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     if ops.len() < 2 {
         return vec![LlilStmt::Nop];
@@ -2388,64 +2373,106 @@ mod tests {
     }
 
     #[test]
-    fn bit_branch_preserves_fallthrough_flags_but_stops_at_a_join() {
-        let ins = [
-            make_insn(0, "cmp", "x0, x1"),
-            make_insn(4, "tbnz", "w2, #0xc, 0xC"),
-            make_insn(8, "cset", "w3, eq"),
-            make_insn(12, "cset", "w4, ne"),
-        ];
-        let f = lift_function("t", 0, &ins);
-        let LlilStmt::SetReg { src, .. } = f.instructions[2].stmts[0] else {
-            panic!("lost the comparison on the fallthrough path");
-        };
-        assert!(matches!(
-            f.exprs[src],
-            LlilExpr::BinOp {
-                op: BinOp::IntCmp {
-                    bits: 64,
-                    condition: FlagCondition::E,
-                    ..
-                },
-                ..
+    fn zero_branch_compares_the_selected_width_without_writing_flags() {
+        for (mn, condition) in [("cbz", FlagCondition::E), ("cbnz", FlagCondition::Ne)] {
+            for (reg, bits, operand) in [
+                ("w1", 32, LlilExpr::Reg("w1".into())),
+                ("x1", 64, LlilExpr::Reg("x1".into())),
+                ("wzr", 32, LlilExpr::Const(0)),
+                ("xzr", 64, LlilExpr::Const(0)),
+                ("fp", 64, LlilExpr::Reg("x29".into())),
+                ("lr", 64, LlilExpr::Reg("x30".into())),
+            ] {
+                let ins = make_insn(0x1000, mn, &format!("{reg}, #0x91000"));
+                let il = lift_function("t", 0x1000, &[ins]);
+                let [LlilStmt::BranchIf { cond, target }] = il.instructions[0].stmts.as_slice()
+                else {
+                    panic!("expected a single {mn} branch on {reg}");
+                };
+                assert_eq!(il.exprs[*target], LlilExpr::Const(0x91000));
+                let LlilExpr::BinOp { op, left, right } = il.exprs[*cond] else {
+                    panic!("expected a direct comparison");
+                };
+                assert_eq!(
+                    op,
+                    BinOp::IntCmp {
+                        bits,
+                        add: false,
+                        condition
+                    }
+                );
+                assert_eq!(il.exprs[left], operand);
+                assert_eq!(il.exprs[right], LlilExpr::Const(0));
             }
-        ));
-        assert!(matches!(
-            f.instructions[3].stmts[0],
-            LlilStmt::Unimplemented { .. }
-        ));
-    }
-
-    #[test]
-    fn lift_cbz() {
-        let insns = [make_insn(0x1000, "cbz", "x0, #0x1234")];
-        let func = lift_function("test", 0x1000, &insns);
-        assert_eq!(func.instructions[0].stmts.len(), 2);
-        // First: set flags
-        assert!(matches!(
-            &func.instructions[0].stmts[0],
-            LlilStmt::SetReg { dest, .. } if dest == "__flags"
-        ));
-        // Second: branch if equal
-        match &func.instructions[0].stmts[1] {
-            LlilStmt::BranchIf { cond, target } => {
-                assert_eq!(func.exprs[*cond], LlilExpr::Flag(FlagCondition::E));
-                assert_eq!(func.exprs[*target], LlilExpr::Const(0x1234));
-            }
-            other => panic!("Expected BranchIf, got {:?}", other),
         }
     }
 
     #[test]
-    fn lift_cbnz() {
-        let insns = [make_insn(0x1000, "cbnz", "x0, #0x1234")];
-        let func = lift_function("test", 0x1000, &insns);
-        assert_eq!(func.instructions[0].stmts.len(), 2);
-        match &func.instructions[0].stmts[1] {
-            LlilStmt::BranchIf { cond, .. } => {
-                assert_eq!(func.exprs[*cond], LlilExpr::Flag(FlagCondition::Ne));
-            }
-            other => panic!("Expected BranchIf with Ne, got {:?}", other),
+    fn zero_branch_rejects_malformed_operands_and_targets() {
+        for args in [
+            "",
+            "x0",
+            "w0,",
+            "x0, x1",
+            "x0, #1, #0x1008",
+            "x0, #0x1008,",
+            "x31, #0x1008",
+            "sp, #0x1008",
+            "wsp, #0x1008",
+            "s0, #0x1008",
+            "r1, #0x1008",
+            "x0, #0x1002",
+            "x0, #0x101000",
+            "x0, #-0x-8000000000000000",
+            "x0, #0x10000000000000000",
+        ] {
+            let ins = make_insn(0x1000, "cbnz", args);
+            let il = lift_function("t", 0x1000, &[ins]);
+            assert!(
+                matches!(
+                    il.instructions[0].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_branch_keeps_flags_only_on_the_fallthrough_path() {
+        for (mn, args) in [
+            ("cbz", "w2, #0xc"),
+            ("cbnz", "x2, 12"),
+            ("tbz", "x2, #32, #0xc"),
+            ("tbnz", "w2, #0xc, 0xC"),
+        ] {
+            let ins = [
+                make_insn(0, "cmp", "x0, x1"),
+                make_insn(4, mn, args),
+                make_insn(8, "cset", "w3, eq"),
+                make_insn(12, "cset", "w4, ne"),
+            ];
+            let il = lift_function("t", 0, &ins);
+            let LlilStmt::SetReg { src, .. } = il.instructions[2].stmts[0] else {
+                panic!("lost CMP across {mn}");
+            };
+            let LlilExpr::BinOp { op, left, right } = il.exprs[src] else {
+                panic!("expected a comparison");
+            };
+            assert_eq!(
+                op,
+                BinOp::IntCmp {
+                    bits: 64,
+                    add: false,
+                    condition: FlagCondition::E
+                }
+            );
+            assert_eq!(il.exprs[left], LlilExpr::Reg("x0".into()));
+            assert_eq!(il.exprs[right], LlilExpr::Reg("x1".into()));
+            assert!(matches!(
+                il.instructions[3].stmts[0],
+                LlilStmt::Unimplemented { .. }
+            ));
         }
     }
 
