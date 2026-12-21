@@ -424,7 +424,7 @@ impl super::State<'_> {
         mut report: Option<&mut Evidence>,
     ) -> Option<ConversionInt> {
         if let E::UnaryOp {
-            op: UnaryOp::Truncate { integer, bits, .. },
+            op: UnaryOp::Truncate { integer, bits, .. } | UnaryOp::ToFixed { integer, bits, .. },
             operand,
         } = *il.exprs.get(src)?
         {
@@ -491,7 +491,7 @@ impl super::State<'_> {
                     read(*operand, 64)?;
                 }
                 E::UnaryOp {
-                    op: UnaryOp::FromInt { integer, .. },
+                    op: UnaryOp::FromInt { integer, .. } | UnaryOp::FromFixed { integer, .. },
                     operand,
                 } => {
                     self.integer_source(abi, il, *operand, *integer, site, report)?;

@@ -336,7 +336,9 @@ impl BranchCalls {
                     && let MlilStmt::Assign {
                         src:
                             MlilExpr::UnaryOp {
-                                op: crate::il::llil::UnaryOp::FromInt { integer, .. },
+                                op:
+                                    crate::il::llil::UnaryOp::FromInt { integer, .. }
+                                    | crate::il::llil::UnaryOp::FromFixed { integer, .. },
                                 ..
                             },
                         ..

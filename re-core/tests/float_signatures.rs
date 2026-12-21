@@ -873,12 +873,12 @@ fn x64_conversions_distinguish_truncation_from_rounding() {
             assert!(text.contains(&format!("return ({dst})({src})")), "{text}");
         }
     }
-    // Packed vectors and scaled conversions cannot use the scalar rules.
+    // Packed vectors and nonzero x86 rounding scales cannot use the scalar rules.
     for (arch, body) in [
         (X86_64, vec![0x66, 0x0f, 0x3a, 0x09, 0xc0, 3, 0xc3]),
         (X86_64, vec![0x62, 0xf3, 0xf5, 0x08, 0x0b, 0xc0, 0x12, 0xc3]),
         (Arm64, arm(&[0x4e618800, 0xd65f03c0])),
-        (Arm64, arm(&[0x1e58f800, 0xd65f03c0])),
+        (Arm64, arm(&[0x4f7efc00, 0xd65f03c0])),
     ] {
         let mut p = leaf(arch, body);
         assert!(!p.types.function_signatures.contains_key(&ENTRY));
@@ -923,6 +923,18 @@ fn conversions_preserve_intermediates_and_consume_a_call_once() {
     }
 
     for (arch, body, src, dst) in [
+        (
+            Arm64,
+            arm(&[0x94000010, 0x9e430000, 0xd65f03c0]),
+            "uint64_t",
+            "double",
+        ),
+        (
+            Arm64,
+            arm(&[0x94000010, 0x1e58f800, 0xd65f03c0]),
+            "double",
+            "int32_t",
+        ),
         (
             Arm64,
             arm(&[0x94000010, 0x9e630000, 0xd65f03c0]),
@@ -1221,5 +1233,80 @@ fn rounding_binds_spilled_and_returned_values_once() {
         );
         propagate(&mut p);
         assert_eq!(output.text, code(&mut p));
+    }
+}
+
+#[test]
+fn fixed_point_signatures_cover_every_legal_scale() {
+    // AArch64 encodes 64 - fbits in bits 15:10. The GPR determines
+    // the legal range independently of the floating-point precision.
+    for (width, int, flags) in [
+        (32, "int32_t", 0),
+        (32, "uint32_t", 1 << 16),
+        (64, "int64_t", 1 << 31),
+        (64, "uint64_t", (1 << 31) | (1 << 16)),
+    ] {
+        for (fp, precision, scale) in [("float", 0, "ldexpf"), ("double", 1 << 22, "ldexp")] {
+            for frac in 1..=width {
+                let fields = flags | precision | ((64 - frac) << 10);
+                let mut from = leaf(Arm64, arm(&[0x1e020000 | fields, 0xd65f03c0]));
+                assert_signature(&from, &[int], fp);
+                let text = code(&mut from);
+                assert!(
+                    text.contains(&format!("return {scale}(({fp})({int})arg0, -{frac});")),
+                    "{text}"
+                );
+
+                let mut to = leaf(Arm64, arm(&[0x1e180000 | fields, 0xd65f03c0]));
+                assert_signature(&to, &[fp], int);
+                let text = code(&mut to);
+                let exp = width as i32 - i32::from(int.starts_with('i')) - frac as i32;
+                assert!(
+                    text.contains(&format!("x >= 0x1p{exp})"))
+                        && text.contains(&format!("return ({int}){scale}(x, {frac});")),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_point_preserves_spills_extension_and_intermediate_types() {
+    for (words, src, dst, expression) in [
+        (
+            vec![0xfc1f0fe0, 0xfc4107e1, 0x1e58e020],
+            "double",
+            "int32_t",
+            "sleuthre_fcvtz_f64_int32_t_frac8(d0)",
+        ),
+        (
+            vec![0x2a0003e8, 0x9e420100],
+            "uint32_t",
+            "double",
+            "ldexp((double)(uint32_t)arg0, -64)",
+        ),
+        (
+            vec![0x1e18d008, 0x1e42e100],
+            "float",
+            "double",
+            "ldexp((double)(int32_t)x8, -8)",
+        ),
+        (
+            vec![0x9e42c000, 0x9e58c000],
+            "int64_t",
+            "int64_t",
+            "sleuthre_fcvtz_f64_int64_t_frac16(d0)",
+        ),
+    ] {
+        let mut words = words;
+        words.push(0xd65f03c0);
+        let mut p = leaf(Arm64, arm(&words));
+        assert_signature(&p, &[src], dst);
+        let text = code(&mut p);
+        assert!(text.contains(expression), "{text}");
+        propagate(&mut p);
+        assert_signature(&p, &[src], dst);
+        assert_eq!(code(&mut p), text);
     }
 }
