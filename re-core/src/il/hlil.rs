@@ -3,7 +3,7 @@
 //! Structured representation with if/else, while, for, switch constructs.
 //! Generates C-like pseudocode.
 
-use crate::il::llil::{BinOp, VectorElementType, VectorOpKind};
+use crate::il::llil::{BinOp, ConversionInt, UnaryOp, VectorElementType, VectorOpKind};
 use crate::il::mlil::{MlilExpr, SsaVar};
 use std::fmt;
 
@@ -271,6 +271,8 @@ struct SourceWriter {
     call_site: Option<u64>,
     expressions: super::origins::Expressions,
     path: u64,
+    helpers_at: usize,
+    conversions: std::collections::BTreeMap<String, String>,
 }
 
 impl SourceWriter {
@@ -283,6 +285,8 @@ impl SourceWriter {
             call_site: None,
             expressions: Default::default(),
             path: 0,
+            helpers_at: 0,
+            conversions: Default::default(),
         }
     }
 
@@ -317,8 +321,59 @@ impl SourceWriter {
         self.current_indent = self.current_indent.saturating_sub(1);
     }
 
-    fn finish(self) -> DecompiledCode {
+    fn finish(mut self) -> DecompiledCode {
+        if !self.conversions.is_empty() {
+            let helpers = self.conversions.into_values().collect::<String>();
+            self.code.text.insert_str(self.helpers_at, &helpers);
+            for a in &mut self.code.annotations {
+                if a.start >= self.helpers_at {
+                    a.start += helpers.len();
+                    a.end += helpers.len();
+                }
+            }
+        }
         self.code
+    }
+
+    /// The C cast is defined only for a representable truncated result.
+    /// Guard it in a helper so the original expression is evaluated once.
+    fn truncate(&mut self, integer: ConversionInt, bits: u8, saturate: bool) {
+        use ConversionInt::*;
+        let ty = integer.primitive().display_name();
+        let fp = if bits == 32 { "float" } else { "double" };
+        let mode = if saturate { "fcvtz" } else { "cvtt" };
+        let name = format!("sleuthre_{mode}_f{bits}_{ty}");
+        self.write(&name);
+        self.conversions.entry(name.clone()).or_insert_with(|| {
+            let (exp, min, max) = match integer {
+                I32 => (31, "INT32_MIN", "INT32_MAX"),
+                U32 => (32, "0", "UINT32_MAX"),
+                I64 => (63, "INT64_MIN", "INT64_MAX"),
+                U64 => (64, "0", "UINT64_MAX"),
+            };
+            let mut s = format!("static inline {ty} {name}({fp} x) {{\n");
+            if saturate {
+                s.push_str("    if (x != x) return 0;\n");
+                let lower = if min == "0" {
+                    "0".into()
+                } else {
+                    format!("-0x1p{exp}")
+                };
+                s.push_str(&format!(
+                    "    if (x <= {lower}) return {min};\n    if (x >= 0x1p{exp}) return {max};\n"
+                ));
+            } else if min == "0" {
+                s.push_str(&format!(
+                    "    if (!(x > -1 && x < 0x1p{exp})) return {max};\n"
+                ));
+            } else {
+                s.push_str(&format!(
+                    "    if (!(x >= -0x1p{exp} && x < 0x1p{exp})) return {min};\n"
+                ));
+            }
+            s.push_str(&format!("    return ({ty})x;\n}}\n\n"));
+            s
+        });
     }
 }
 
@@ -478,6 +533,7 @@ pub fn render_pseudocode(name: &str, stmts: &[HlilStmt]) -> DecompiledCode {
     w.write("// Decompiled with Sleuthre\n");
     w.write("#include <stdint.h>\n");
     w.write("#include <stdbool.h>\n\n");
+    w.helpers_at = w.code.text.len();
     w.write("int ");
     w.write(name);
     w.write("(void) {\n");
@@ -564,6 +620,7 @@ pub(super) fn render_with_origins(
     }
 
     // Function signature
+    w.helpers_at = w.code.text.len();
     w.write_annotated(
         &info.return_type,
         AnnotationKind::Type(info.return_type.clone()),
@@ -1098,10 +1155,27 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         }
         HlilExpr::UnaryOp { op, operand } => {
             let prefix = match op {
-                crate::il::llil::UnaryOp::ToFloat => "(float)",
-                crate::il::llil::UnaryOp::ToDouble => "(double)",
-                crate::il::llil::UnaryOp::Not => "~",
-                crate::il::llil::UnaryOp::Neg => "-",
+                UnaryOp::FromInt { integer, bits } => {
+                    let fp = if *bits == 32 { "float" } else { "double" };
+                    w.write(&format!("({fp})({})", integer.primitive().display_name()));
+                    write_child(w, operand, 11, false);
+                    return None;
+                }
+                UnaryOp::Truncate {
+                    integer,
+                    bits,
+                    saturate,
+                } => {
+                    w.truncate(*integer, *bits, *saturate);
+                    w.write("(");
+                    write_child(w, operand, 0, false);
+                    w.write(")");
+                    return None;
+                }
+                UnaryOp::ToFloat => "(float)",
+                UnaryOp::ToDouble => "(double)",
+                UnaryOp::Not => "~",
+                UnaryOp::Neg => "-",
             };
             w.write(prefix);
             write_child(w, operand, 11, false);

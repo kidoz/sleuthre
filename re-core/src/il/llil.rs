@@ -269,6 +269,43 @@ pub enum BinOp {
     CmpUge,
 }
 
+/// Integer format explicitly selected by a scalar conversion instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConversionInt {
+    I32,
+    U32,
+    I64,
+    U64,
+}
+
+impl ConversionInt {
+    pub(super) fn new(wide: bool, unsigned: bool) -> Self {
+        match (wide, unsigned) {
+            (false, false) => Self::I32,
+            (false, true) => Self::U32,
+            (true, false) => Self::I64,
+            (true, true) => Self::U64,
+        }
+    }
+
+    pub(crate) fn bits(self) -> u8 {
+        match self {
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::U64 => 64,
+        }
+    }
+
+    pub(crate) fn primitive(self) -> crate::types::PrimitiveType {
+        use crate::types::PrimitiveType as P;
+        match self {
+            Self::I32 => P::I32,
+            Self::U32 => P::U32,
+            Self::I64 => P::I64,
+            Self::U64 => P::U64,
+        }
+    }
+}
+
 /// Unary operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -278,6 +315,17 @@ pub enum UnaryOp {
     ToFloat,
     /// Widen a scalar single to double precision.
     ToDouble,
+    FromInt {
+        integer: ConversionInt,
+        bits: u8,
+    },
+    /// Round toward zero. AArch64 saturates on overflow, whereas x86
+    /// produces the integer indefinite value with masked exceptions.
+    Truncate {
+        integer: ConversionInt,
+        bits: u8,
+        saturate: bool,
+    },
 }
 
 /// CPU flag conditions used for conditional branches.
@@ -351,6 +399,17 @@ pub struct LlilFunction {
 }
 
 impl LlilFunction {
+    pub(super) fn conversion(&mut self, dest: &str, operand: ExprId, op: UnaryOp) -> LlilStmt {
+        let mut src = self.add_expr(LlilExpr::UnaryOp { op, operand });
+        if let UnaryOp::FromInt { bits, .. } = op {
+            src = self.add_expr(LlilExpr::Float { bits, operand: src });
+        }
+        LlilStmt::SetReg {
+            dest: dest.to_owned(),
+            src,
+        }
+    }
+
     pub fn new(name: String, entry: u64) -> Self {
         Self {
             name,

@@ -3114,16 +3114,20 @@ pub(crate) fn decompile_with_calls(
     // hardware register is reused for different precisions.
     for ins in &llil.instructions {
         if let [crate::il::llil::LlilStmt::SetReg { src, .. }] = ins.stmts.as_slice()
-            && let Some(crate::il::llil::LlilExpr::Float { bits, .. }) = llil.exprs.get(*src)
             && let Ok(i) = mlil
                 .instructions
                 .binary_search_by_key(&ins.address, |m| m.address)
             && let [MlilStmt::Assign { dest, .. }] = mlil.instructions[i].stmts.as_slice()
         {
-            let ty = if *bits == 32 {
-                PrimitiveType::F32
-            } else {
-                PrimitiveType::F64
+            use crate::il::llil::{LlilExpr, UnaryOp};
+            let ty = match llil.exprs.get(*src) {
+                Some(LlilExpr::Float { bits: 32, .. }) => PrimitiveType::F32,
+                Some(LlilExpr::Float { bits: 64, .. }) => PrimitiveType::F64,
+                Some(LlilExpr::UnaryOp {
+                    op: UnaryOp::Truncate { integer, .. },
+                    ..
+                }) => integer.primitive(),
+                _ => continue,
             };
             inferred_types.insert(hlil::pretty_var_name(dest), TypeRef::Primitive(ty));
         }

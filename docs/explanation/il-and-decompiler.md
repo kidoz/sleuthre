@@ -193,6 +193,29 @@ separate floating-point arguments on the AAPCS64 stack occupy two
 eight-byte slots. The analysis skips variadic lists, packed vectors and
 aggregate layouts.
 
+Scalar integer conversions preserve the 32-bit or 64-bit integer type,
+its signedness and the floating-point precision. For example, AArch64
+`ucvtf s0, x0` produces `(float)(uint64_t)arg0`. The unscaled AArch64
+forms and unmasked x86-64 forms below use the following rules.
+On x86-64, `mov eax, edi` clears the upper 32 bits of RAX. A subsequent
+`cvtsi2sd xmm0, rax` therefore converts a `uint32_t` value. Using
+`movsxd rax, edi` instead preserves the sign of the original `int32_t`.
+
+| Direction | AArch64 | x86-64 |
+| --- | --- | --- |
+| Integer to floating point | `SCVTF`, `UCVTF` | `CVTSI2SS`, `CVTSI2SD`, their VEX forms and `VCVTUSI2SS/SD` |
+| Truncate toward zero | `FCVTZS`, `FCVTZU` | `CVTTSS2SI`, `CVTTSD2SI`, their VEX forms and `VCVTTSS/SD2USI` |
+
+A generated helper evaluates the source once and checks the range before
+casting. AArch64 returns zero for NaN and clamps overflow to the integer
+limits. With masked exceptions, x86-64 returns the signed minimum or
+unsigned maximum for an invalid conversion. For example, truncating
+`-0.5` to an unsigned integer yields zero on both architectures.
+
+These rules cover result values under the default floating-point environment.
+The decompiler does not reproduce exception flags, traps, fixed-point scaling
+or instructions that round to an integer using a selectable rounding mode.
+
 When an integer argument reaches a typed call through a sign or zero extension,
 Sleuthre can recover the narrower input type. For example, sign-extending a byte
 for an `int32_t` parameter gives `int8_t → int32_t` in the evidence view.

@@ -835,3 +835,45 @@ int main(void) {
 "#,
     );
 }
+
+mod common;
+
+#[test]
+fn generated_conversions_guard_nan_and_out_of_range_casts() {
+    use re_core::analysis::functions::CallingConvention as CC;
+    let arm = |word: u32| {
+        let bytes = [word, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0)
+    };
+    let mut signed = arm(0x1e780000); // fcvtzs w0,d0
+    let mut unsigned = arm(0x9e790000); // fcvtzu x0,d0
+    let mut x86 = common::fixture(
+        Architecture::X86_64,
+        CC::SysVAmd64,
+        vec![0xf2, 0x0f, 0x2c, 0xc0, 0xc3],
+        0,
+    );
+    let source = [
+        common::code(&mut signed).replace("sub_1000", "arm_signed"),
+        common::code(&mut unsigned).replace("sub_1000", "arm_unsigned"),
+        common::code(&mut x86).replace("sub_1000", "x86_signed"),
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+#include <math.h>
+int main(void) {
+    return arm_signed(-2.75) != -2 || arm_signed(NAN) != 0
+        || arm_signed(0x1p31) != INT32_MAX || arm_signed(-INFINITY) != INT32_MIN
+        || arm_unsigned(-1.5) != 0 || arm_unsigned(0x1p64) != UINT64_MAX
+        || arm_unsigned(0x1.fffffffffffffp63) != UINT64_MAX - 2047
+        || x86_signed(2.75) != 2 || x86_signed(NAN) != INT32_MIN
+        || x86_signed(INFINITY) != INT32_MIN || x86_signed(0x1p31) != INT32_MIN;
+}
+"#,
+    );
+}

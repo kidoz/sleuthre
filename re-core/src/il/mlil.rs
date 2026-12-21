@@ -619,7 +619,10 @@ pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
             let operand = fold_constants(operand);
             if let MlilExpr::Const(v) = &operand {
                 let result = match op {
-                    UnaryOp::ToFloat | UnaryOp::ToDouble => {
+                    UnaryOp::ToFloat
+                    | UnaryOp::ToDouble
+                    | UnaryOp::FromInt { .. }
+                    | UnaryOp::Truncate { .. } => {
                         return MlilExpr::UnaryOp {
                             op: *op,
                             operand: Box::new(operand),
@@ -718,9 +721,7 @@ pub(super) fn eliminate_unused_definitions(
     // In a straight-line leaf, an unversioned scalar read is the input,
     // never a later definition. After propagating a register swap, retaining
     // those copies would overwrite one input before reading the other.
-    let scalar_leaf = fp_return
-        .and_then(super::lifter_arm64::scalar_bits)
-        .is_some()
+    let scalar_leaf = fp_return.is_some()
         && func.instructions.iter().flat_map(|i| &i.stmts).all(|s| {
             !matches!(
                 s,
@@ -786,8 +787,13 @@ pub(super) fn eliminate_unused_definitions(
                 // copy. It can become dead when a call consumes a whole pair.
                 let copy = matches!(src, MlilExpr::Var(_))
                     || matches!(src, MlilExpr::Cast { operand, .. } if matches!(operand.as_ref(), MlilExpr::Var(_)));
-                if scalar_leaf && matches!(src, MlilExpr::Var(_))
-                    && super::lifter_arm64::scalar_bits(&dest.name).is_some()
+                // Compilers also clear XMM0 before CVTSI2S* to avoid
+                // a false dependency. The scalar write supersedes that zero.
+                if scalar_leaf
+                    && ((matches!(src, MlilExpr::Var(_))
+                        && (super::lifter_arm64::scalar_bits(&dest.name).is_some()
+                            || matches!(dest.name.as_str(), "rax" | "x0")))
+                        || matches!(src, MlilExpr::VectorOp { kind: crate::il::llil::VectorOpKind::Zero, .. }))
                 {
                     return used.contains(dest) || (implicit_return && final_fp.as_ref() == Some(dest));
                 }

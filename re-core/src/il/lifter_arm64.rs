@@ -44,6 +44,35 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         return lift_branch_cond(func, cond, &ops_raw);
     }
 
+    // A third immediate selects a scaled fixed-point conversion.
+    if matches!(mn.as_str(), "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu")
+        && let [dest, source] = ops_raw.as_slice()
+    {
+        let to_float = mn.ends_with('f');
+        let (fp, gp) = if to_float {
+            (*dest, *source)
+        } else {
+            (*source, *dest)
+        };
+        if let Some(bits) = scalar_bits(fp)
+            && let Some(number) = gp.strip_prefix(['w', 'x'])
+            && (number == "zr" || number.parse::<u8>().is_ok_and(|n| n <= 30))
+        {
+            let integer = ConversionInt::new(gp.starts_with('x'), mn.contains('u'));
+            let op = if to_float {
+                UnaryOp::FromInt { integer, bits }
+            } else {
+                UnaryOp::Truncate {
+                    integer,
+                    bits,
+                    saturate: true,
+                }
+            };
+            let operand = parse_operand(func, source);
+            return vec![func.conversion(dest, operand, op)];
+        }
+    }
+
     if mn == "fcvt"
         && let [dest, source] = ops_raw.as_slice()
         && let (Some(bits), Some(input)) = (scalar_bits(dest), scalar_bits(source))

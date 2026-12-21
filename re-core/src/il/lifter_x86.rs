@@ -161,6 +161,12 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction, word: u8) -> Ve
         ops_src.split(',').map(|s| s.trim()).collect()
     };
 
+    if word == 8
+        && let Some(stmt) = scalar_conversion(func, &mn, &ops)
+    {
+        return vec![stmt];
+    }
+
     match mn.as_ref() {
         "nop" | "endbr64" | "endbr32" => vec![LlilStmt::Nop],
 
@@ -364,6 +370,50 @@ pub(crate) fn x86_operand_width_bits(op: &str) -> Option<u8> {
         r if r.starts_with('r') && r.ends_with('d') => Some(32),
         _ => None,
     }
+}
+
+/// Scalar SSE and unmasked VEX/EVEX conversions. The middle operand of a
+/// three-operand conversion supplies only the unused upper vector lanes.
+fn scalar_conversion(func: &mut LlilFunction, mnemonic: &str, ops: &[&str]) -> Option<LlilStmt> {
+    let base = mnemonic.strip_prefix('v').unwrap_or(mnemonic);
+    let to_float = match base {
+        "cvtsi2ss" | "cvtsi2sd" | "cvtusi2ss" | "cvtusi2sd" => true,
+        "cvttss2si" | "cvttsd2si" | "cvttss2usi" | "cvttsd2usi" => false,
+        _ => return None,
+    };
+    let (dest, source) = match ops {
+        [d, s] if !to_float || base == mnemonic => (*d, *s),
+        [d, upper, s] if to_float && base != mnemonic && upper.starts_with("xmm") => (*d, *s),
+        _ => return None,
+    };
+    let (fp, gp) = if to_float {
+        (dest, source)
+    } else {
+        (source, dest)
+    };
+    if (!fp.starts_with("xmm") && (to_float || !fp.contains('[')))
+        || ops.iter().any(|op| op.contains('{'))
+    {
+        return None;
+    }
+    let wide = match x86_operand_width_bits(gp) {
+        Some(32) => false,
+        None if gp.starts_with('r') || gp.starts_with("qword ptr") => true,
+        _ => return None,
+    };
+    let integer = ConversionInt::new(wide, base.contains('u'));
+    let bits = if base.contains("ss") { 32 } else { 64 };
+    let op = if to_float {
+        UnaryOp::FromInt { integer, bits }
+    } else {
+        UnaryOp::Truncate {
+            integer,
+            bits,
+            saturate: false,
+        }
+    };
+    let operand = parse_operand(func, source);
+    Some(func.conversion(dest, operand, op))
 }
 
 /// Parse an operand string into an LLIL expression.
