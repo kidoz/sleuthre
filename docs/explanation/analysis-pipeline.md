@@ -68,6 +68,25 @@ Function discovery is evidence-driven:
 Those limits are intentional: guessing broadly produces false functions that pollute xrefs and
 decompilation. When a function is missing, navigate to its address directly or add a symbol.
 
+## AArch64 branch references
+
+The reference scan records the instruction address and its direct destination in both
+the incoming and outgoing indexes. The call graph uses only call references.
+
+| Instruction | Reference | Control flow inside the caller |
+| --- | --- | --- |
+| [`BL`](https://www.scs.stanford.edu/~zyedidia/arm64/bl.html) | Call | Continue at the instruction after the call |
+| [`B`](https://www.scs.stanford.edu/~zyedidia/arm64/b_uncond.html) | Jump | Follow the target |
+| [`B.cond`](https://www.scs.stanford.edu/~zyedidia/arm64/b_cond.html) | Jump | Follow both paths, except for the always conditions `AL` and `NV` |
+| `CBZ`, `CBNZ`, `TBZ`, `TBNZ` | Jump | Follow the target and the fallthrough path |
+
+The scanner checks the signed displacement and instruction alignment. A direct reference
+can point outside mapped memory. Navigation previews require a mapped destination.
+Indirect `BR` and `BLR` operands alone give no fixed destination.
+
+For a project saved before direct branch references were supported, rerun analysis with
+cross-reference scanning enabled and save the project to refresh the stored indexes.
+
 ## Naming
 
 Discovered functions start as `sub_<hex-address>`. Names can be improved by:

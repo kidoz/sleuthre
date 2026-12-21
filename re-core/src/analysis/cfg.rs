@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::disasm::Disassembler;
+use crate::disasm::arm64::{BranchKind, direct_branch};
 use crate::memory::MemoryMap;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
@@ -112,8 +113,8 @@ impl ControlFlowGraph {
             if !accept(addr, next) {
                 continue;
             }
-            let test_branch = crate::disasm::arm64::test_branch(addr, &insn.mnemonic, &insn.op_str);
-            let is_branch = test_branch.is_some()
+            let branch = direct_branch(disasm.arch, addr, &insn.mnemonic, &insn.op_str);
+            let is_branch = branch.is_some()
                 || insn
                     .groups
                     .iter()
@@ -135,13 +136,15 @@ impl ControlFlowGraph {
                     mnemonic.as_str(),
                     "call" | "bl" | "blx" | "blr" | "jal" | "jalr"
                 );
-                let is_unconditional = matches!(mnemonic.as_str(), "jmp" | "b" | "j" | "br" | "bx");
+                let is_unconditional = branch.is_some_and(|b| b.kind == BranchKind::Jump)
+                    || matches!(mnemonic.as_str(), "jmp" | "b" | "j" | "br" | "bx");
+                let target = || branch.map_or_else(|| parse_target(op), |b| b.target);
                 if is_return {
                     // End of path — no successors.
                 } else if is_call {
                     succ.push((next, EdgeKind::CallFallthrough));
                 } else if is_unconditional {
-                    if let Some(target) = parse_target(op) {
+                    if let Some(target) = target() {
                         succ.push((target, EdgeKind::Unconditional));
                     } else if let Some(base) = parse_jump_table_base(op) {
                         // Indirect jump through a compiler-emitted jump table
@@ -156,8 +159,7 @@ impl ControlFlowGraph {
                     // particular not a fall-through edge.
                 } else {
                     // Conditional: branch target (true) and fall-through (false).
-                    if let Some(target) = test_branch.map(|b| b.target).or_else(|| parse_target(op))
-                    {
+                    if let Some(target) = target() {
                         succ.push((target, EdgeKind::ConditionalTrue));
                     }
                     succ.push((next, EdgeKind::ConditionalFalse));

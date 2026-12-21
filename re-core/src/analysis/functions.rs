@@ -2,6 +2,7 @@ use crate::Result;
 use crate::analysis::exception_tables::{ExceptionTableStats, RuntimeFunction};
 use crate::arch::{Architecture, Endianness};
 use crate::disasm::Disassembler;
+use crate::disasm::arm64::{BranchKind, direct_branch};
 use crate::loader::{BinaryFormat, Symbol, SymbolKind};
 use crate::memory::{MemoryMap, Permissions};
 use serde::{Deserialize, Serialize};
@@ -415,13 +416,15 @@ impl FunctionManager {
                     if func_end.is_some_and(|end| addr >= end) || !walked.insert(addr) {
                         break;
                     }
-                    let Ok(step) = disasm.decode_one(memory, addr, classify) else {
+                    let Ok(step) =
+                        disasm.decode_one(memory, addr, |insn| classify(disasm.arch, insn))
+                    else {
                         break;
                     };
                     instructions_seen += 1;
 
                     // Call targets are new functions.
-                    if step.is_call
+                    if step.branch == Some(BranchKind::Call)
                         && let Some(target) = step.target
                         && memory.contains_address(target)
                         && !self.functions.contains_key(&target)
@@ -448,7 +451,7 @@ impl FunctionManager {
                         padding_run = 0;
                     }
 
-                    if step.is_unconditional_jump {
+                    if step.branch == Some(BranchKind::Jump) {
                         match step.target.filter(|t| memory.contains_address(*t)) {
                             Some(target) => {
                                 addr = target;
@@ -458,7 +461,7 @@ impl FunctionManager {
                         }
                     }
 
-                    if step.is_conditional_branch {
+                    if step.branch == Some(BranchKind::Conditional) {
                         if let Some(target) = step.target.filter(|t| memory.contains_address(*t)) {
                             block_queue.push(target);
                         }
@@ -636,10 +639,7 @@ struct Step {
     address: u64,
     length: u64,
     target: Option<u64>,
-    is_call: bool,
-    /// `jmp`, or ARM's `b`.
-    is_unconditional_jump: bool,
-    is_conditional_branch: bool,
+    branch: Option<BranchKind>,
     is_return: bool,
     is_padding: bool,
 }
@@ -650,20 +650,28 @@ impl Step {
     }
 }
 
-fn classify(insn: crate::disasm::InstructionRef<'_>) -> Step {
+fn classify(arch: Architecture, insn: crate::disasm::InstructionRef<'_>) -> Step {
     let mnemonic = crate::disasm::lower_text(insn.mnemonic);
-    let is_jmp = mnemonic == "jmp";
-    let test_branch = crate::disasm::arm64::test_branch(insn.address, &mnemonic, insn.op_str);
+    let (kind, target) =
+        if let Some(branch) = direct_branch(arch, insn.address, &mnemonic, insn.op_str) {
+            (Some(branch.kind), branch.target)
+        } else {
+            let kind = if is_call_mnemonic(&mnemonic) {
+                Some(BranchKind::Call)
+            } else if mnemonic == "jmp" || mnemonic == "b" {
+                Some(BranchKind::Jump)
+            } else if is_conditional_branch(&mnemonic) {
+                Some(BranchKind::Conditional)
+            } else {
+                None
+            };
+            (kind, parse_target(insn.op_str))
+        };
     Step {
         address: insn.address,
         length: insn.bytes.len() as u64,
-        target: test_branch
-            .as_ref()
-            .map(|b| b.target)
-            .or_else(|| parse_target(insn.op_str)),
-        is_call: is_call_mnemonic(&mnemonic),
-        is_unconditional_jump: is_jmp || mnemonic == "b",
-        is_conditional_branch: test_branch.is_some() || is_conditional_branch(&mnemonic),
+        target,
+        branch: kind,
         is_return: mnemonic == "ret" || mnemonic == "retn" || mnemonic == "bx",
         is_padding: is_padding(insn.mnemonic, insn.bytes),
     }

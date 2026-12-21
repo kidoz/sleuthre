@@ -162,18 +162,29 @@ impl Disassembler {
         Ok(cs)
     }
 
-    pub fn disassemble_one(&self, memory: &MemoryMap, address: u64) -> Result<Instruction> {
-        let data = memory
+    // Bound a single decode to the current segment. In particular, a final
+    // A64 instruction needs only four bytes, even in the fast walking paths.
+    fn instruction_bytes<'a>(&self, memory: &'a MemoryMap, address: u64) -> Result<&'a [u8]> {
+        memory
             .segment_at(address)
             .and_then(|segment| {
-                let offset = address - segment.start;
-                let len = (segment.size - offset).min(15) as usize;
+                let offset = address.checked_sub(segment.start)?;
+                let window = if self.arch == Architecture::Arm64 {
+                    4
+                } else {
+                    15
+                };
+                let len = segment.size.checked_sub(offset)?.min(window) as usize;
                 segment
                     .data
                     .get(usize::try_from(offset).ok()?..)?
                     .get(..len)
             })
-            .ok_or_else(|| Error::Analysis(format!("Failed to read memory at 0x{:x}", address)))?;
+            .ok_or_else(|| Error::Analysis(format!("Failed to read memory at 0x{address:x}")))
+    }
+
+    pub fn disassemble_one(&self, memory: &MemoryMap, address: u64) -> Result<Instruction> {
+        let data = self.instruction_bytes(memory, address)?;
 
         let insns = self
             .cs
@@ -217,9 +228,7 @@ impl Disassembler {
         address: u64,
         f: impl FnOnce(InstructionRef<'_>) -> T,
     ) -> Result<T> {
-        let data = memory
-            .get_data(address, 15)
-            .ok_or_else(|| Error::Analysis(format!("Failed to read memory at 0x{:x}", address)))?;
+        let data = self.instruction_bytes(memory, address)?;
 
         let insns = self
             .cs_no_detail
@@ -240,9 +249,7 @@ impl Disassembler {
     /// Length in bytes of the instruction at the start of `data`, or `None`
     /// when it does not decode.
     ///
-    /// Unlike [`Self::decode_one`] this reads no memory and needs no readable
-    /// 15-byte window, so linear sweeps that already own the segment bytes do
-    /// not fall back to byte stepping near the end of a segment.
+    /// Linear sweeps that already own the bytes can skip the memory map lookup.
     pub fn decode_length(&self, data: &[u8]) -> Option<usize> {
         if data.is_empty() {
             return None;
@@ -255,9 +262,7 @@ impl Disassembler {
     /// returned instruction has an empty `groups`; use the detailed variant
     /// when that field is read.
     pub fn disassemble_one_fast(&self, memory: &MemoryMap, address: u64) -> Result<Instruction> {
-        let data = memory
-            .get_data(address, 15)
-            .ok_or_else(|| Error::Analysis(format!("Failed to read memory at 0x{:x}", address)))?;
+        let data = self.instruction_bytes(memory, address)?;
 
         let insns = self
             .cs_no_detail

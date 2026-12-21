@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::disasm::Disassembler;
+use crate::disasm::arm64::{BranchKind, direct_branch};
 use crate::memory::MemoryMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -342,14 +343,17 @@ pub(crate) fn collect_range_xrefs(
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
 
         // Code xrefs: call/jump targets
-        if let Some(branch) =
-            crate::disasm::arm64::test_branch(insn.address, &mnemonic, &insn.op_str)
-        {
-            out.push(Xref {
-                from_address: insn.address,
-                to_address: branch.target,
-                xref_type: XrefType::Jump,
-            });
+        if let Some(branch) = direct_branch(disasm.arch, insn.address, &mnemonic, &insn.op_str) {
+            if let Some(to_address) = branch.target {
+                out.push(Xref {
+                    from_address: insn.address,
+                    to_address,
+                    xref_type: match branch.kind {
+                        BranchKind::Call => XrefType::Call,
+                        BranchKind::Jump | BranchKind::Conditional => XrefType::Jump,
+                    },
+                });
+            }
         } else if mnemonic == "call" || mnemonic.starts_with('j') {
             if let Some(target_addr) = parse_address(&insn.op_str) {
                 let xref_type = if mnemonic == "call" {

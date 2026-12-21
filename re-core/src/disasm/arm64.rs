@@ -1,5 +1,52 @@
 //! AArch64 operands shared by control-flow analysis and the lifter.
 
+use crate::arch::Architecture;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchKind {
+    Call,
+    Jump,
+    Conditional,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectBranch {
+    pub kind: BranchKind,
+    // Preserve the control-flow kind even when the address would wrap.
+    // Generic operand parsing must not reinterpret a rejected target.
+    pub target: Option<u64>,
+}
+
+/// Capstone uses absolute addresses and prints small immediates in decimal.
+/// Restrict this decoder to A64 because other architectures share mnemonics.
+pub(crate) fn direct_branch(
+    arch: Architecture,
+    pc: u64,
+    mnemonic: &str,
+    operands: &str,
+) -> Option<DirectBranch> {
+    use BranchKind::*;
+    if arch != Architecture::Arm64 {
+        return None;
+    }
+    let (kind, target) = match mnemonic {
+        "b" => (Jump, relative_target(pc, operands, 1 << 27)),
+        "bl" => (Call, relative_target(pc, operands, 1 << 27)),
+        // Both A64 always conditions have a 19-bit displacement.
+        "b.al" | "b.nv" => (Jump, conditional_target(pc, operands)),
+        "b.eq" | "b.ne" | "b.cs" | "b.hs" | "b.cc" | "b.lo" | "b.mi" | "b.pl" | "b.vs" | "b.vc"
+        | "b.hi" | "b.ls" | "b.ge" | "b.lt" | "b.gt" | "b.le" => {
+            (Conditional, conditional_target(pc, operands))
+        }
+        _ if is_test_branch(mnemonic) => (
+            Conditional,
+            test_branch(pc, mnemonic, operands).map(|branch| branch.target),
+        ),
+        _ => return None,
+    };
+    Some(DirectBranch { kind, target })
+}
+
 pub(crate) fn gp_bits(reg: &str) -> Option<u8> {
     let n = reg.strip_prefix(['w', 'x'])?;
     if n != "zr"
@@ -45,6 +92,15 @@ pub(crate) fn test_target(pc: u64, mnemonic: &str, text: &str) -> Option<u64> {
         "tbz" | "tbnz" => 1 << 15,
         _ => return None,
     };
+    relative_target(pc, text, limit)
+}
+
+pub(crate) fn conditional_target(pc: u64, text: &str) -> Option<u64> {
+    relative_target(pc, text, 1 << 20)
+}
+
+fn relative_target(pc: u64, text: &str, limit: i128) -> Option<u64> {
+    let text = text.trim();
     let text = text.strip_prefix('#').unwrap_or(text);
     let target = if let Some(s) = text.strip_prefix('-') {
         let magnitude = number(s)?;
@@ -98,6 +154,50 @@ pub(crate) fn test_branch<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_branch_validates_displacements_and_architecture() {
+        let pc = 0x1000_0000;
+        for (mn, limit) in [
+            ("bl", 1 << 27),
+            ("b", 1 << 27),
+            ("b.eq", 1 << 20),
+            ("b.al", 1 << 20),
+        ] {
+            let target = |addr| {
+                direct_branch(Architecture::Arm64, pc, mn, &format!("#0x{addr:x}"))
+                    .unwrap()
+                    .target
+            };
+            assert_eq!(target(pc - limit), Some(pc - limit));
+            assert_eq!(target(pc - limit - 4), None);
+            assert_eq!(target(pc + limit - 4), Some(pc + limit - 4));
+            assert_eq!(target(pc + limit), None);
+            assert_eq!(target(pc + 2), None);
+            assert!(direct_branch(Architecture::Arm, pc, mn, "#0x10000004").is_none());
+        }
+        let branch = |addr, text| {
+            direct_branch(Architecture::Arm64, addr, "bl", text)
+                .unwrap()
+                .target
+        };
+        assert_eq!(branch(0, "#12"), Some(12));
+        assert_eq!(branch(u64::MAX - 7, "#-0x4"), Some(u64::MAX - 3));
+        assert_eq!(branch(u64::MAX - 3, "#0"), None);
+        for bad in [
+            "",
+            "x0",
+            "#-4",
+            "#1, #4",
+            "#0x10000000000000000",
+            "#-0x-8000000000000000",
+        ] {
+            assert_eq!(branch(0, bad), None, "{bad}");
+        }
+        for mn in ["br", "blr", "blraa", "brk", "bic", "b.bad", "b.eq.extra"] {
+            assert!(direct_branch(Architecture::Arm64, pc, mn, "#0x10000004").is_none());
+        }
+    }
 
     #[test]
     fn zero_branch_checks_signed_displacement_limits_and_high_addresses() {
