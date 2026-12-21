@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 // selects without treating arbitrary expressions as register copies.
 fn predicate_register(il: &LlilFunction, id: usize, bits: u8) -> Option<&str> {
     let cast = match *il.exprs.get(id)? {
-        E::Reg(ref name) => return Some(name),
         E::BinOp {
             op: BinOp::Add,
             left,
@@ -21,7 +20,7 @@ fn predicate_register(il: &LlilFunction, id: usize, bits: u8) -> Option<&str> {
             op: UnaryOp::Not | UnaryOp::Neg,
             operand,
         } => operand,
-        _ => return None,
+        _ => return crate::il::lifter_arm64::comparison_register(il, id),
     };
     let E::Zx {
         bits: width,
@@ -555,6 +554,9 @@ impl super::State<'_> {
         let Some(reg) = predicate_register(il, id, bits) else {
             return;
         };
+        // A 64-bit comparison can extend a W register. Its input still
+        // occupies a 32-bit ABI slot, including byte and halfword forms.
+        let bits = if reg.starts_with('w') { 32 } else { bits };
         let name = Layout::new(abi).canonical(reg);
         let Some(values) = self.regs.get(&name) else {
             return;

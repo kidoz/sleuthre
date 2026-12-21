@@ -1658,3 +1658,63 @@ fn conditional_arithmetic_captures_call_results_once() {
         "{text}"
     );
 }
+
+#[test]
+fn modified_comparison_preserves_input_widths_and_mixed_guards() {
+    // CMP X0,W1,SXTW #2 / CCMN X2,X3,#15,LT / CNEG X0,X0,VS
+    let mut p = leaf(
+        Arm64,
+        arm(&[0xeb21c81f, 0xba43b04f, 0xda807400, 0xd65f03c0]),
+    );
+    assert_signature(
+        &p,
+        &["uint64_t", "uint32_t", "uint64_t", "uint64_t"],
+        "uint64_t",
+    );
+    let text = code(&mut p);
+    assert!(text.contains("(uint64_t)((int32_t)arg1) << 2"), "{text}");
+    propagate(&mut p);
+    assert_eq!(text, code(&mut p));
+
+    // CMN X0,W1,SXTW #4 / FCSEL D0,D0,D1,GT
+    let mut mixed = leaf(Arm64, arm(&[0xab21d01f, 0x1e61cc00, 0xd65f03c0]));
+    assert_signature(
+        &mixed,
+        &["uint64_t", "uint32_t", "double", "double"],
+        "double",
+    );
+    let text = code(&mut mixed);
+    assert!(
+        text.contains("sleuthre_cmn64_gt(arg0, (uint64_t)((int32_t)arg1) << 4) ? d0 : d1"),
+        "{text}"
+    );
+
+    // MOV W8,W0 / CMP X1,X8,LSR #31 / CSET W0,LO
+    let mut copy = leaf(
+        Arm64,
+        arm(&[0x2a0003e8, 0xeb487c3f, 0x1a9f27e0, 0xd65f03c0]),
+    );
+    assert_signature(&copy, &["uint32_t", "uint64_t"], "uint32_t");
+    let text = code(&mut copy);
+    assert!(text.contains("(uint64_t)((uint32_t)arg0) >>"), "{text}");
+}
+
+#[test]
+fn modified_comparison_uses_one_call_result_across_casts_and_shifts() {
+    // BL / CMP W0,W0,SXTB #3 / CSET W0,LT
+    let mut p = leaf(
+        Arm64,
+        arm(&[0x94000010, 0x6b208c1f, 0x1a9fa7e0, 0xd65f03c0]),
+    );
+    p.types
+        .function_signatures
+        .insert(LEAF, signature(0, "uint32_t"));
+    propagate(&mut p);
+    assert_signature(&p, &[], "uint32_t");
+    let text = code(&mut p);
+    assert_eq!(text.matches("sub_1040(").count(), 1, "{text}");
+    assert!(
+        text.contains("(uint32_t)((int8_t)call_value_1000) << 3"),
+        "{text}"
+    );
+}
