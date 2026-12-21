@@ -3,6 +3,7 @@ use super::{
     parse_arm64_immediate, parse_condition, parse_operand, scalar_bits, split_arm64_operands,
 };
 use crate::disasm::Instruction;
+use crate::disasm::arm64::{bit_target, gp_bits};
 use crate::il::llil::*;
 use std::collections::HashSet;
 
@@ -32,16 +33,6 @@ fn float_flags(func: &mut LlilFunction, a: &str, b: &str, allow_zero: bool) -> O
     };
     let left = func.reg(a);
     Some(func.binop(BinOp::FloatFlags(bits), left, right))
-}
-
-pub(super) fn gp_bits(reg: &str) -> Option<u8> {
-    let n = reg.strip_prefix(['w', 'x'])?;
-    if n != "zr"
-        && !(n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u8>().is_ok_and(|n| n <= 30))
-    {
-        return None;
-    }
-    Some(if reg.starts_with('w') { 32 } else { 64 })
 }
 
 pub(super) fn unsigned_immediate(s: &str, max: u64) -> Option<u64> {
@@ -579,8 +570,8 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
     let mut instructions = std::mem::take(&mut func.instructions);
     let targets: HashSet<_> = instructions
         .iter()
-        .flat_map(|i| &i.stmts)
-        .filter_map(|s| match s {
+        .flat_map(|i| i.stmts.iter().map(move |s| (i.address, s)))
+        .filter_map(|(address, s)| match s {
             Jump { target } | BranchIf { target, .. } => match func.exprs[*target] {
                 LlilExpr::Const(addr) => Some(addr),
                 _ => None,
@@ -589,9 +580,12 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
             // when the instruction itself could not be lifted.
             Unimplemented { mnemonic, op_str }
                 if mnemonic.eq_ignore_ascii_case("tbz")
-                    || mnemonic.eq_ignore_ascii_case("tbnz")
-                    || mnemonic.starts_with("b.")
-                    || mnemonic.starts_with("bc.") =>
+                    || mnemonic.eq_ignore_ascii_case("tbnz") =>
+            {
+                bit_target(address, op_str.rsplit_once(',')?.1.trim())
+            }
+            Unimplemented { mnemonic, op_str }
+                if mnemonic.starts_with("b.") || mnemonic.starts_with("bc.") =>
             {
                 let target = op_str.rsplit(',').next()?.trim();
                 parse_arm64_immediate(target)
@@ -635,6 +629,11 @@ pub(super) fn resolve(func: &mut LlilFunction, native: &[Instruction]) {
                         pending = None;
                     }
                 }
+                // TBZ/TBNZ read the bit directly and leave NZCV intact.
+                // A separate incoming edge still clears pending at the next PC.
+                BranchIf { .. }
+                    if insn.mnemonic.eq_ignore_ascii_case("tbz")
+                        || insn.mnemonic.eq_ignore_ascii_case("tbnz") => {}
                 Nop | Store { .. } => {}
                 _ => pending = None,
             }

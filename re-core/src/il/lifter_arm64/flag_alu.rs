@@ -1,7 +1,8 @@
 //! AArch64 flag-setting arithmetic and logical instructions.
-use super::conditions::{gp_bits, modified_rhs, register_mask, unsigned_immediate};
+use super::conditions::{modified_rhs, register_mask, unsigned_immediate};
 use super::parse_operand;
 use crate::disasm::Instruction;
+use crate::disasm::arm64::gp_bits;
 use crate::il::llil::*;
 
 // A logical immediate repeats a rotated run of ones in power-of-two

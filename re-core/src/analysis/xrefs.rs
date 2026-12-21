@@ -342,7 +342,15 @@ pub(crate) fn collect_range_xrefs(
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
 
         // Code xrefs: call/jump targets
-        if mnemonic == "call" || mnemonic.starts_with('j') {
+        if let Some(branch) =
+            crate::disasm::arm64::bit_branch(insn.address, &mnemonic, &insn.op_str)
+        {
+            out.push(Xref {
+                from_address: insn.address,
+                to_address: branch.target,
+                xref_type: XrefType::Jump,
+            });
+        } else if mnemonic == "call" || mnemonic.starts_with('j') {
             if let Some(target_addr) = parse_address(&insn.op_str) {
                 let xref_type = if mnemonic == "call" {
                     XrefType::Call

@@ -380,6 +380,42 @@ writes X0 and a subsequent `FCSEL` uses those flags to write S0 or D0,
 inference favors the floating-point selection as the return value.
 A declared signature takes precedence.
 
+#### AArch64 bit-test branches
+
+[`TBZ`](https://www.scs.stanford.edu/~zyedidia/arm64/tbz.html) takes
+the branch when the selected bit is clear.
+[`TBNZ`](https://www.scs.stanford.edu/~zyedidia/arm64/tbnz.html) takes
+it when the bit is set. Both leave NZCV unchanged, so a later instruction
+on the fallthrough path can still use an earlier comparison. Recovery
+stops reusing that comparison at a branch target.
+
+The lifter, control-flow graph, function discovery and jump references
+use the same decoder. It checks the register width, bit index and
+signed branch displacement before using the third operand as the target.
+The decompiler renders a mask, including when its value matches a symbol
+address. For example, this loop increments W0 until bit 3 is set.
+
+```asm
+again:
+    add w0, w0, #1
+    tbz w0, #3, again
+    ret
+```
+
+```c
+uint32_t sub_1000(uint32_t arg0) {
+    do {
+        arg0 = (uint32_t)((uint32_t)arg0 + 1);
+    } while (((uint32_t)arg0 & (uint32_t)8) == 0);
+    return arg0;
+}
+```
+
+For simple leaf functions with one guarded update, inference can keep
+the original argument on the skipped path or return the loop counter.
+A W0 write clears the upper half of X0 even when the guard tests a high
+bit of X0. More complex loop bodies use the usual data-flow analysis.
+
 #### AArch64 conditional arithmetic
 
 An integer select can consume a plain `CMP` or any of the comparison

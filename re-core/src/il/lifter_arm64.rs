@@ -272,6 +272,29 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         // --- Compare-and-branch ---
         "cbz" => lift_cbz(func, &ops_raw, FlagCondition::E),
         "cbnz" => lift_cbz(func, &ops_raw, FlagCondition::Ne),
+        "tbz" | "tbnz" => {
+            let Some(branch) = crate::disasm::arm64::bit_branch(insn.address, &mn, &insn.op_str)
+            else {
+                return Vec::new();
+            };
+            let condition = if mn == "tbz" {
+                FlagCondition::E
+            } else {
+                FlagCondition::Ne
+            };
+            let left = parse_operand(func, branch.reg);
+            let mask = func.const_val(1u64 << branch.bit);
+            let cond = func.binop(
+                BinOp::TestCmp {
+                    bits: branch.bits,
+                    condition,
+                },
+                left,
+                mask,
+            );
+            let target = func.const_val(branch.target);
+            vec![LlilStmt::BranchIf { cond, target }]
+        }
 
         // --- Address computation ---
         "adr" | "adrp" => lift_adr(func, &ops_raw),
@@ -2281,6 +2304,116 @@ mod tests {
             }
             other => panic!("Expected SetReg __flags, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn bit_branch_lifts_every_position_without_setting_flags() {
+        for (mn, cc) in [("tbz", FlagCondition::E), ("tbnz", FlagCondition::Ne)] {
+            for bit in 0..64 {
+                let (reg, bits) = if bit < 32 { ("w1", 32) } else { ("x1", 64) };
+                let ins = make_insn(0x1000, mn, &format!("{reg}, #{bit}, #0xffc"));
+                let il = lift_function("t", 0x1000, &[ins]);
+                let [LlilStmt::BranchIf { cond, target }] = il.instructions[0].stmts.as_slice()
+                else {
+                    panic!("{mn} {bit}")
+                };
+                assert_eq!(il.exprs[*target], LlilExpr::Const(0xffc));
+                let LlilExpr::BinOp { op, left, right } = il.exprs[*cond] else {
+                    panic!("missing test")
+                };
+                assert_eq!(
+                    op,
+                    BinOp::TestCmp {
+                        bits,
+                        condition: cc
+                    }
+                );
+                assert_eq!(il.exprs[left], LlilExpr::Reg(reg.into()));
+                assert_eq!(il.exprs[right], LlilExpr::Const(1u64 << bit));
+            }
+        }
+    }
+
+    #[test]
+    fn bit_branch_reads_zero_registers_and_frame_aliases() {
+        for (reg, bit, expected) in [
+            ("wzr", 31, LlilExpr::Const(0)),
+            ("xzr", 63, LlilExpr::Const(0)),
+            ("fp", 32, LlilExpr::Reg("x29".into())),
+            ("lr", 63, LlilExpr::Reg("x30".into())),
+        ] {
+            let ins = make_insn(0x1000, "tbz", &format!("{reg}, #{bit}, #0x1008"));
+            let il = lift_function("t", 0x1000, &[ins]);
+            let [LlilStmt::BranchIf { cond, .. }] = il.instructions[0].stmts.as_slice() else {
+                panic!("missing branch for {reg}");
+            };
+            let LlilExpr::BinOp { left, .. } = il.exprs[*cond] else {
+                panic!("missing bit test for {reg}");
+            };
+            assert_eq!(il.exprs[left], expected);
+        }
+    }
+
+    #[test]
+    fn bit_branch_rejects_invalid_operands_and_targets() {
+        for operands in [
+            "w0, #32, #0x1008",
+            "x0, #64, #0x1008",
+            "x0, #-1, #0x1008",
+            "x0, #0x+1, #0x1008",
+            "x0, #1, #0x+1008",
+            "x0, #256, #0x1008",
+            "x31, #1, #0x1008",
+            "sp, #1, #0x1008",
+            "d0, #1, #0x1008",
+            "x0, 1, #0x1008",
+            "x0,, #1, #0x1008",
+            "x0, #1, #0x1008,",
+            "x0, #1",
+            "x0, #1, x2",
+            "x0, #1, #0x1002",
+            "x0, #1, #0x9000",
+            "x0, #1, #-0x-8000000000000000",
+        ] {
+            let ins = make_insn(0x1000, "tbz", operands);
+            let il = lift_function("t", 0x1000, &[ins]);
+            assert!(
+                matches!(
+                    il.instructions[0].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{operands}"
+            );
+        }
+    }
+
+    #[test]
+    fn bit_branch_preserves_fallthrough_flags_but_stops_at_a_join() {
+        let ins = [
+            make_insn(0, "cmp", "x0, x1"),
+            make_insn(4, "tbnz", "w2, #0xc, 0xC"),
+            make_insn(8, "cset", "w3, eq"),
+            make_insn(12, "cset", "w4, ne"),
+        ];
+        let f = lift_function("t", 0, &ins);
+        let LlilStmt::SetReg { src, .. } = f.instructions[2].stmts[0] else {
+            panic!("lost the comparison on the fallthrough path");
+        };
+        assert!(matches!(
+            f.exprs[src],
+            LlilExpr::BinOp {
+                op: BinOp::IntCmp {
+                    bits: 64,
+                    condition: FlagCondition::E,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            f.instructions[3].stmts[0],
+            LlilStmt::Unimplemented { .. }
+        ));
     }
 
     #[test]

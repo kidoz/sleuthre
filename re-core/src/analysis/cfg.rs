@@ -112,10 +112,12 @@ impl ControlFlowGraph {
             if !accept(addr, next) {
                 continue;
             }
-            let is_branch = insn
-                .groups
-                .iter()
-                .any(|g| g == "jump" || g == "call" || g == "ret");
+            let bit_branch = crate::disasm::arm64::bit_branch(addr, &insn.mnemonic, &insn.op_str);
+            let is_branch = bit_branch.is_some()
+                || insn
+                    .groups
+                    .iter()
+                    .any(|g| g == "jump" || g == "call" || g == "ret");
 
             let mut succ: Vec<(u64, EdgeKind)> = Vec::new();
             if is_branch {
@@ -154,7 +156,8 @@ impl ControlFlowGraph {
                     // particular not a fall-through edge.
                 } else {
                     // Conditional: branch target (true) and fall-through (false).
-                    if let Some(target) = parse_target(op) {
+                    if let Some(target) = bit_branch.map(|b| b.target).or_else(|| parse_target(op))
+                    {
                         succ.push((target, EdgeKind::ConditionalTrue));
                     }
                     succ.push((next, EdgeKind::ConditionalFalse));

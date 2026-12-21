@@ -1,3 +1,5 @@
+pub(crate) mod arm64;
+
 use crate::Result;
 use crate::arch::{Architecture, Endianness};
 use crate::error::Error;
