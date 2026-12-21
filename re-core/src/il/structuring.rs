@@ -3124,7 +3124,7 @@ pub(crate) fn decompile_with_calls(
                 Some(LlilExpr::Float { bits: 32, .. }) => PrimitiveType::F32,
                 Some(LlilExpr::Float { bits: 64, .. }) => PrimitiveType::F64,
                 Some(LlilExpr::UnaryOp {
-                    op: UnaryOp::Truncate { integer, .. },
+                    op: UnaryOp::Truncate { integer, .. } | UnaryOp::ToFixed { integer, .. },
                     ..
                 }) => integer.primitive(),
                 _ => continue,

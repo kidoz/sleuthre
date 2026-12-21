@@ -623,6 +623,8 @@ pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
                     | UnaryOp::ToDouble
                     | UnaryOp::Round { .. }
                     | UnaryOp::FromInt { .. }
+                    | UnaryOp::FromFixed { .. }
+                    | UnaryOp::ToFixed { .. }
                     | UnaryOp::Truncate { .. } => {
                         return MlilExpr::UnaryOp {
                             op: *op,

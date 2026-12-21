@@ -335,6 +335,18 @@ pub enum UnaryOp {
         integer: ConversionInt,
         bits: u8,
     },
+    /// Interpret the integer as a fixed-point value with a binary scale.
+    FromFixed {
+        integer: ConversionInt,
+        bits: u8,
+        fractional_bits: u8,
+    },
+    /// Scale by a power of two, truncate toward zero and saturate (AArch64).
+    ToFixed {
+        integer: ConversionInt,
+        bits: u8,
+        fractional_bits: u8,
+    },
     /// Round toward zero. AArch64 saturates on overflow, whereas x86
     /// produces the integer indefinite value with masked exceptions.
     Truncate {
@@ -417,7 +429,10 @@ pub struct LlilFunction {
 impl LlilFunction {
     pub(super) fn conversion(&mut self, dest: &str, operand: ExprId, op: UnaryOp) -> LlilStmt {
         let mut src = self.add_expr(LlilExpr::UnaryOp { op, operand });
-        if let UnaryOp::FromInt { bits, .. } | UnaryOp::Round { bits, .. } = op {
+        if let UnaryOp::FromInt { bits, .. }
+        | UnaryOp::FromFixed { bits, .. }
+        | UnaryOp::Round { bits, .. } = op
+        {
             src = self.add_expr(LlilExpr::Float { bits, operand: src });
         }
         LlilStmt::SetReg {

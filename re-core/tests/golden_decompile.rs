@@ -881,25 +881,56 @@ int main(void) {
     );
 }
 
+fn arm_scalar(name: &str, word: u32) -> String {
+    use re_core::analysis::functions::CallingConvention as CC;
+    let bytes = [word, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
+    common::code(&mut p).replace("sub_1000", name)
+}
+
+#[test]
+fn generated_fixed_point_scales_truncates_and_saturates() {
+    let source = [
+        arm_scalar("from_signed", 0x1e02fc00),   // scvtf s0,w0,#1
+        arm_scalar("from_unsigned", 0x9e430000), // ucvtf d0,x0,#64
+        arm_scalar("quarter", 0x1e58f800),       // fcvtzs w0,d0,#2
+        arm_scalar("signed32", 0x1e188000),      // fcvtzs w0,s0,#32
+        arm_scalar("signed64", 0x9e580000),      // fcvtzs x0,d0,#64
+        arm_scalar("unsigned64", 0x9e590000),    // fcvtzu x0,d0,#64
+    ]
+    .join("\n");
+    run_generated_c(
+        source
+            + r#"
+int main(void) {
+    if (from_signed(-3) != -1.5f || from_unsigned(UINT64_MAX) != 1.0) return 1;
+    if (quarter(-1.99) != -7 || quarter(1.99) != 7 || quarter(NAN) != 0) return 2;
+    if (signed32(-0.5f) != INT32_MIN || signed32(0.5f) != INT32_MAX) return 3;
+    if (signed32(0x1.fffffep-2f) != INT32_MAX - 127 || signed32(-0.0f) != 0) return 4;
+    if (signed64(-INFINITY) != INT64_MIN || signed64(0x1.fffffffffffffp1023) != INT64_MAX) return 5;
+    if (signed64(-0x1.fffffffffffffp-2) != INT64_MIN + 1024 || signed64(0x1p-64) != 1) return 6;
+    if (unsigned64(-1) || unsigned64(NAN) || unsigned64(INFINITY) != UINT64_MAX) return 7;
+    if (unsigned64(1.0) != UINT64_MAX || unsigned64(0x1.fffffffffffffp-1) != UINT64_MAX - 2047) return 8;
+    return 0;
+}
+"#,
+    );
+}
+
 #[test]
 fn generated_rounding_distinguishes_fixed_and_current_directions() {
     use re_core::analysis::functions::CallingConvention as CC;
-    let arm = |name: &str, word: u32| {
-        let bytes = [word, 0xd65f03c0]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let mut p = common::fixture(Architecture::Arm64, CC::ArmAapcs, bytes, 0);
-        common::code(&mut p).replace("sub_1000", name)
-    };
     let x86 = |name: &str, bytes: Vec<u8>| {
         let mut p = common::fixture(Architecture::X86_64, CC::SysVAmd64, bytes, 0);
         common::code(&mut p).replace("sub_1000", name)
     };
     let source = [
-        arm("even", 0x1e644000),
-        arm("away", 0x1e664000),
-        arm("ceil_unsigned", 0x1e690000),
+        arm_scalar("even", 0x1e644000),
+        arm_scalar("away", 0x1e664000),
+        arm_scalar("ceil_unsigned", 0x1e690000),
         x86("down", vec![0x66, 0x0f, 0x3a, 0x0a, 0xc0, 1, 0xc3]),
         x86("up", vec![0x66, 0x0f, 0x3a, 0x0b, 0xc0, 2, 0xc3]),
         x86("current", vec![0x66, 0x0f, 0x3a, 0x0b, 0xc0, 7, 0xc3]),

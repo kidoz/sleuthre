@@ -28,6 +28,43 @@ pub fn lift_function(name: &str, entry: u64, instructions: &[Instruction]) -> Ll
     func
 }
 
+fn lift_fixed_point(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Option<LlilStmt> {
+    let [dest, source, scale] = ops else {
+        return None;
+    };
+    let from_fixed = matches!(mn, "scvtf" | "ucvtf");
+    let (gp, fp) = if from_fixed {
+        (source, dest)
+    } else {
+        (dest, source)
+    };
+    let bits = scalar_bits(fp)?;
+    let number = gp.strip_prefix(['w', 'x'])?;
+    if !(number.parse::<u8>().is_ok_and(|n| n <= 30) || (from_fixed && number == "zr")) {
+        return None;
+    }
+    let integer = ConversionInt::new(gp.starts_with('x'), matches!(mn, "ucvtf" | "fcvtzu"));
+    let fractional_bits = u8::try_from(parse_arm64_immediate(scale)?).ok()?;
+    if !(1..=integer.bits()).contains(&fractional_bits) {
+        return None;
+    }
+    let op = if from_fixed {
+        UnaryOp::FromFixed {
+            integer,
+            bits,
+            fractional_bits,
+        }
+    } else {
+        UnaryOp::ToFixed {
+            integer,
+            bits,
+            fractional_bits,
+        }
+    };
+    let operand = parse_operand(func, source);
+    Some(func.conversion(dest, operand, op))
+}
+
 /// Lift a single native ARM64 instruction into one or more LLIL statements.
 fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt> {
     let mn = insn.mnemonic.to_lowercase();
@@ -61,7 +98,11 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         return vec![func.conversion(dest, operand, UnaryOp::Round { mode, bits })];
     }
 
-    // A third immediate selects a scaled fixed-point conversion.
+    // Unsupported scaled forms must not fall through to unscaled NEON operations.
+    if ops_raw.len() > 2 && matches!(mn.as_str(), "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu") {
+        return lift_fixed_point(func, &mn, &ops_raw).into_iter().collect();
+    }
+
     if let [dest, source] = ops_raw.as_slice()
         && let Some(bits) = scalar_bits(source)
         && let Some(number) = dest.strip_prefix(['w', 'x'])
@@ -1555,6 +1596,31 @@ mod tests {
             "got {:?}",
             stmts
         );
+    }
+
+    #[test]
+    fn invalid_or_unsupported_fixed_point_operands_are_barriers() {
+        for (mn, args) in [
+            ("scvtf", "s0, w0, #0"),
+            ("ucvtf", "d0, w0, #33"),
+            ("scvtf", "s0, x0, #65"),
+            ("fcvtzs", "w0, d0, #-1"),
+            ("fcvtzu", "x0, s0, #0x101"),
+            ("fcvtzs", "w0, s0, 8"),
+            ("scvtf", "s0, w0, #8, #4"),
+            ("fcvtzs", "x0, h0, #2"),
+            ("fcvtzs", "d0, d0, #2"),
+            ("ucvtf", "v0.2d, v0.2d, #8"),
+        ] {
+            let il = lift_function("t", 0, &[make_insn(0, mn, args)]);
+            assert!(
+                matches!(
+                    il.instructions[0].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mn} {args}"
+            );
+        }
     }
 
     fn make_insn(addr: u64, mn: &str, op: &str) -> Instruction {

@@ -242,7 +242,27 @@ direction. When running generated C, match the target's rounding mode
 in the C floating-point environment and enable compiler support for
 dynamic rounding. Some systems require linking with `-lm`. The output
 models values only. It does not reproduce exception flags, traps, changes
-to control registers, packed rounding or fixed-point scaling.
+to control registers or packed rounding.
+
+#### Scaled fixed-point conversions
+
+AArch64 `SCVTF`, `UCVTF`, `FCVTZS` and `FCVTZU` accept a fractional-bit
+count when converting between a general-purpose register and a scalar
+`S` or `D` register. The valid range is 1–32 for a `W` register and 1–64
+for an `X` register. Signatures use the underlying signed or unsigned
+integer type. The scale remains visible in the expression.
+
+For example, `scvtf s0, w0, #8` yields
+`ldexpf((float)(int32_t)arg0, -8)`. An input of 384 produces 1.5.
+Double precision uses `ldexp`. Both forms avoid integer shifts by the
+width of the register.
+
+In the other direction, `fcvtzs w0, d0, #2` multiplies by four and
+truncates toward zero, so −1.99 produces −7. The helper checks NaN
+and saturation bounds before scaling to prevent intermediate overflow.
+With 64 fractional bits, signed 64-bit results clamp at −0.5 and 0.5,
+and unsigned results clamp at 0 and 1. Half-precision and SIMD-register
+integer operands remain unsupported for scaled conversions.
 
 #### Integer promotions
 

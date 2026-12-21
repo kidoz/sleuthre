@@ -378,12 +378,23 @@ impl SourceWriter {
 
     /// The C cast is defined only for a representable truncated result.
     /// Guard it in a helper so the original expression is evaluated once.
-    fn truncate(&mut self, integer: ConversionInt, bits: u8, saturate: bool) {
+    fn truncate(
+        &mut self,
+        integer: ConversionInt,
+        bits: u8,
+        saturate: bool,
+        fractional_bits: u8,
+        operand: &HlilExpr,
+    ) {
         use ConversionInt::*;
         let ty = integer.primitive().display_name();
         let fp = if bits == 32 { "float" } else { "double" };
         let mode = if saturate { "fcvtz" } else { "cvtt" };
-        let name = format!("sleuthre_{mode}_f{bits}_{ty}");
+        let mut name = format!("sleuthre_{mode}_f{bits}_{ty}");
+        if fractional_bits != 0 {
+            self.needs_math = true;
+            name.push_str(&format!("_frac{fractional_bits}"));
+        }
         self.write(&name);
         self.conversions.entry(name.clone()).or_insert_with(|| {
             let (exp, min, max) = match integer {
@@ -392,6 +403,9 @@ impl SourceWriter {
                 I64 => (63, "INT64_MIN", "INT64_MAX"),
                 U64 => (64, "0", "UINT64_MAX"),
             };
+            // Test the unscaled input first. For a full-width signed
+            // fraction the saturation bounds are -0.5 and +0.5.
+            let exp = exp - i32::from(fractional_bits);
             let mut s = format!("static inline {ty} {name}({fp} x) {{\n");
             if saturate {
                 s.push_str("    if (x != x) return 0;\n");
@@ -412,9 +426,19 @@ impl SourceWriter {
                     "    if (!(x >= -0x1p{exp} && x < 0x1p{exp})) return {min};\n"
                 ));
             }
-            s.push_str(&format!("    return ({ty})x;\n}}\n\n"));
+            if fractional_bits == 0 {
+                s.push_str(&format!("    return ({ty})x;\n}}\n\n"));
+            } else {
+                let scale = if bits == 32 { "ldexpf" } else { "ldexp" };
+                s.push_str(&format!(
+                    "    return ({ty}){scale}(x, {fractional_bits});\n}}\n\n"
+                ));
+            }
             s
         });
+        self.write("(");
+        write_child(self, operand, 0, false);
+        self.write(")");
     }
 }
 
@@ -1195,38 +1219,52 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             });
         }
         HlilExpr::UnaryOp { op, operand } => {
-            let prefix = match op {
-                UnaryOp::FromInt { integer, bits } => {
-                    let fp = if *bits == 32 { "float" } else { "double" };
-                    w.write(&format!("({fp})({})", integer.primitive().display_name()));
-                    write_child(w, operand, 11, false);
-                    return None;
+            let cast = |w: &mut SourceWriter, integer: ConversionInt, bits| {
+                let fp = if bits == 32 { "float" } else { "double" };
+                w.write(&format!("({fp})({})", integer.primitive().display_name()));
+                write_child(w, operand, 11, false);
+            };
+            let prefix = |w: &mut SourceWriter, text: &str| {
+                w.write(text);
+                write_child(w, operand, 11, false);
+            };
+            match *op {
+                UnaryOp::FromInt { integer, bits } => cast(w, integer, bits),
+                UnaryOp::FromFixed {
+                    integer,
+                    bits,
+                    fractional_bits,
+                } => {
+                    w.needs_math = true;
+                    w.write(if bits == 32 { "ldexpf(" } else { "ldexp(" });
+                    cast(w, integer, bits);
+                    w.write(&format!(", -{fractional_bits})"));
                 }
                 UnaryOp::Round { mode, bits } => {
-                    w.rounding(*mode, *bits);
+                    w.rounding(mode, bits);
                     w.write("(");
                     write_child(w, operand, 0, false);
                     w.write(")");
-                    return None;
                 }
                 UnaryOp::Truncate {
                     integer,
                     bits,
                     saturate,
                 } => {
-                    w.truncate(*integer, *bits, *saturate);
-                    w.write("(");
-                    write_child(w, operand, 0, false);
-                    w.write(")");
-                    return None;
+                    w.truncate(integer, bits, saturate, 0, operand);
                 }
-                UnaryOp::ToFloat => "(float)",
-                UnaryOp::ToDouble => "(double)",
-                UnaryOp::Not => "~",
-                UnaryOp::Neg => "-",
-            };
-            w.write(prefix);
-            write_child(w, operand, 11, false);
+                UnaryOp::ToFixed {
+                    integer,
+                    bits,
+                    fractional_bits,
+                } => {
+                    w.truncate(integer, bits, true, fractional_bits, operand);
+                }
+                UnaryOp::ToFloat => prefix(w, "(float)"),
+                UnaryOp::ToDouble => prefix(w, "(double)"),
+                UnaryOp::Not => prefix(w, "~"),
+                UnaryOp::Neg => prefix(w, "-"),
+            }
         }
         HlilExpr::Cast {
             signed,
