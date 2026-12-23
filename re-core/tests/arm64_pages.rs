@@ -292,6 +292,10 @@ fn page_symbols_in_decompiled_output() {
     use re_core::il::hlil::AnnotationKind;
 
     for (consumer, expected, target) in [
+        (0x3904c120, "*((uint8_t *)(counter)) = arg0;", 0x3130),
+        (0x79026120, "*((uint16_t *)(counter)) = arg0;", 0x3130),
+        (0xb9013120, "*((uint32_t *)(counter)) = arg0;", 0x3130),
+        (0xf9009920, "*((uint64_t *)(counter)) = arg0;", 0x3130),
         (0x9104c120, "return counter;", 0x3130),
         (0xf9409520, "return *((uint64_t *)(external_item));", 0x3128),
         (0xf9409920, "return *((uint64_t *)(counter));", 0x3130),
@@ -379,4 +383,26 @@ fn stores_scale_offsets_and_require_the_full_transfer() {
             }
         }
     }
+}
+
+#[test]
+fn partial_stores_to_declared_globals_keep_their_width() {
+    use re_core::types::{PrimitiveType, TypeRef, VariableInfo, VariableLocation};
+
+    let mut p = fixture(&[PAGE, 0x3904c120, 0xf9009920, RET]);
+    p.types.global_variables.insert(
+        0x3130,
+        VariableInfo {
+            name: "total".into(),
+            type_ref: TypeRef::Primitive(PrimitiveType::U64),
+            location: VariableLocation::Address(0x3130),
+        },
+    );
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("*((uint8_t *)(&total)) = arg0;"),
+        "{}",
+        code.text
+    );
+    assert!(code.text.contains("total = arg0;"), "{}", code.text);
 }

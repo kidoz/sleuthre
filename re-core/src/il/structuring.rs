@@ -1591,18 +1591,56 @@ fn resolve_symbols_in_expr(expr: &mut HlilExpr, symbols: &HashMap<u64, String>) 
 
 // ---- Global Variable Resolution ----
 
-fn resolve_globals(stmts: &mut [HlilStmt], types: &TypeManager) {
+fn resolve_globals(stmts: &mut [HlilStmt], types: &TypeManager, integer_stores: &HashSet<u64>) {
     for stmt in stmts {
-        resolve_globals_in_stmt(stmt, types);
+        resolve_globals_in_stmt(stmt, types, integer_stores);
     }
 }
 
-fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
+fn resolve_globals_in_stmt(
+    stmt: &mut HlilStmt,
+    types: &TypeManager,
+    integer_stores: &HashSet<u64>,
+) {
+    let integer_store = matches!(stmt.statement(), HlilStmt::Store { .. })
+        && stmt
+            .origins()
+            .iter()
+            .any(|site| integer_stores.contains(site));
     let stmt = stmt.statement_mut();
     match stmt {
-        HlilStmt::Store { addr, value, .. } => {
+        HlilStmt::Store { addr, value, size } => {
             resolve_globals_in_expr(addr, types);
             resolve_globals_in_expr(value, types);
+            let variable = match addr {
+                HlilExpr::Global(address, _) => types.global_variables.get(address),
+                HlilExpr::Const(_) => None,
+                _ => return,
+            };
+            // Only a whole-object store may become a plain assignment.
+            // A symbol denotes an address, a declared variable denotes its value.
+            let dest = if integer_store
+                && matches!(*size, 1 | 2 | 4 | 8)
+                && variable.is_none_or(|v| types.size_of(&v.type_ref) != usize::from(*size))
+            {
+                let pointer = if variable.is_some() {
+                    HlilExpr::AddrOf(Box::new(addr.clone()))
+                } else {
+                    addr.clone()
+                };
+                HlilExpr::Deref {
+                    addr: Box::new(pointer),
+                    size: *size,
+                }
+            } else if variable.is_some() {
+                addr.clone()
+            } else {
+                return;
+            };
+            *stmt = HlilStmt::Assign {
+                dest,
+                src: value.clone(),
+            };
         }
         HlilStmt::Assign { dest, src } => {
             resolve_globals_in_expr(dest, types);
@@ -1621,15 +1659,15 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
             else_body,
         } => {
             resolve_globals_in_expr(cond, types);
-            resolve_globals(then_body, types);
-            resolve_globals(else_body, types);
+            resolve_globals(then_body, types, integer_stores);
+            resolve_globals(else_body, types, integer_stores);
         }
         HlilStmt::While { cond, body } => {
             resolve_globals_in_expr(cond, types);
-            resolve_globals(body, types);
+            resolve_globals(body, types, integer_stores);
         }
         HlilStmt::DoWhile { body, cond } => {
-            resolve_globals(body, types);
+            resolve_globals(body, types, integer_stores);
             resolve_globals_in_expr(cond, types);
         }
         HlilStmt::For {
@@ -1638,12 +1676,12 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
             update,
             body,
         } => {
-            resolve_globals_in_stmt(init, types);
+            resolve_globals_in_stmt(init, types, integer_stores);
             resolve_globals_in_expr(cond, types);
-            resolve_globals_in_stmt(update, types);
-            resolve_globals(body, types);
+            resolve_globals_in_stmt(update, types, integer_stores);
+            resolve_globals(body, types, integer_stores);
         }
-        HlilStmt::Block(inner) => resolve_globals(inner, types),
+        HlilStmt::Block(inner) => resolve_globals(inner, types, integer_stores),
         HlilStmt::Switch {
             cond,
             cases,
@@ -1651,9 +1689,9 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
         } => {
             resolve_globals_in_expr(cond, types);
             for (_, body) in cases {
-                resolve_globals(body, types);
+                resolve_globals(body, types, integer_stores);
             }
-            resolve_globals(default, types);
+            resolve_globals(default, types, integer_stores);
         }
         HlilStmt::Located { .. }
         | HlilStmt::Break
@@ -1661,28 +1699,6 @@ fn resolve_globals_in_stmt(stmt: &mut HlilStmt, types: &TypeManager) {
         | HlilStmt::Label(_)
         | HlilStmt::Goto(_)
         | HlilStmt::Comment(_) => {}
-    }
-
-    // Post-pass: convert Store to Assign when address is a known global variable
-    let replace_with = match &*stmt {
-        HlilStmt::Store { addr, value, .. } => {
-            if let HlilExpr::Global(addr_val, name) = addr {
-                if types.global_variables.contains_key(addr_val) {
-                    Some(HlilStmt::Assign {
-                        dest: HlilExpr::Global(*addr_val, name.clone()),
-                        src: value.clone(),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some(new_stmt) = replace_with {
-        *stmt = new_stmt;
     }
 }
 
@@ -3212,7 +3228,20 @@ pub(crate) fn decompile_with_calls(
     resolve_symbols(&mut hlil_stmts, symbols);
 
     // 2b. Resolve global variables from TypeManager
-    resolve_globals(&mut hlil_stmts, types);
+    // STR also accepts floating-point and vector sources. Retain the
+    // integer width only when the original instruction used a GPR.
+    let mut integer_stores = HashSet::new();
+    if arch == crate::arch::Architecture::Arm64 {
+        for ins in instructions {
+            if matches!(ins.mnemonic.as_str(), "str" | "strb" | "strh")
+                && let Some((reg, _)) = ins.op_str.split_once(',')
+                && (matches!(reg, "fp" | "lr") || crate::disasm::arm64::gp_bits(reg).is_some())
+            {
+                integer_stores.insert(ins.address);
+            }
+        }
+    }
+    resolve_globals(&mut hlil_stmts, types, &integer_stores);
 
     // 3. Infer local types (Phase 3)
     let mut inferred_types = HashMap::new();
@@ -5823,7 +5852,7 @@ mod tests {
             },
         }];
 
-        resolve_globals(&mut stmts, &types);
+        resolve_globals(&mut stmts, &types, &HashSet::new());
 
         if let HlilStmt::Assign { src, .. } = &stmts[0] {
             assert!(
@@ -5855,7 +5884,7 @@ mod tests {
             value: HlilExpr::Const(42),
         }];
 
-        resolve_globals(&mut stmts, &types);
+        resolve_globals(&mut stmts, &types, &HashSet::new());
 
         assert!(
             matches!(
@@ -5889,7 +5918,7 @@ mod tests {
             "data_404000".to_string(),
         ))];
 
-        resolve_globals(&mut stmts, &types);
+        resolve_globals(&mut stmts, &types, &HashSet::new());
 
         if let HlilStmt::Expr(HlilExpr::Global(_, name)) = &stmts[0] {
             assert_eq!(name, "g_my_var", "expected user-defined name");
