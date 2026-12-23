@@ -166,8 +166,16 @@ fn page_offsets_use_the_producer_pc_and_transfer_width() {
 }
 
 #[test]
-fn page_recovery_rejects_clobbers_joins_and_incomplete_reads() {
+fn page_recovery_rejects_clobbers_joins_and_incomplete_transfers() {
     for words in [
+        vec![PAGE, 0xf8008d20, LOAD], // pre-indexed store
+        vec![PAGE, 0xf8008520, LOAD], // post-indexed store
+        vec![PAGE, 0xf8226920],       // register offset store
+        vec![PAGE, 0xf81f8120],       // unscaled store
+        vec![PAGE, 0xf9009be0],       // SP base
+        vec![PAGE, 0x52800069, 0xf9009920],
+        vec![0x54000040, PAGE, 0xf9009920],
+        vec![PAGE, 0xf9009920, 0x17ffffff],
         vec![PAGE, 0x52800069, ADD], // mov w9,#3
         vec![PAGE, 0xd63f0020, ADD], // blr x1
         vec![PAGE, RET, ADD],
@@ -183,7 +191,10 @@ fn page_recovery_rejects_clobbers_joins_and_incomplete_reads() {
                 .from_address_xrefs
                 .values()
                 .flatten()
-                .all(|x| !matches!(x.xref_type, XrefType::DataRead | XrefType::StringRef)),
+                .all(|x| !matches!(
+                    x.xref_type,
+                    XrefType::DataRead | XrefType::DataWrite | XrefType::StringRef
+                )),
             "{words:x?}"
         );
     }
@@ -254,6 +265,16 @@ fn page_arithmetic_does_not_wrap_into_mapped_memory() {
     scan(&mut p);
     assert!(p.xrefs.from_address_xrefs.is_empty());
 
+    let mut p = image(
+        u64::MAX - 0x2fff,
+        &[PAGE, 0xf93ffd20],
+        0x6ff8,
+        8,
+        Endianness::Little,
+    );
+    scan(&mut p);
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+
     // ADRP computes the final page. The ADD itself would wrap to zero.
     let mut p = image(
         u64::MAX - 0x2fff,
@@ -283,5 +304,79 @@ fn page_symbols_in_decompiled_output() {
                 .iter()
                 .any(|a| matches!(a.kind,AnnotationKind::Global(addr) if addr==target))
         );
+    }
+}
+
+#[test]
+fn stores_preserve_the_page_and_distinguish_writes_from_reads() {
+    use XrefType::*;
+    // STR X9 and STR W9 read their source. Only LDR X9 destroys the page.
+    let mut p = fixture(&[
+        PAGE, 0xf9009929, 0xb9013129, 0xf900913f, LOAD, 0xf9409929, 0xf9009920, RET,
+    ]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 5);
+        check(&p.xrefs, 0x1004, 0x3130, &[DataWrite]);
+        check(&p.xrefs, 0x1008, 0x3130, &[DataWrite]);
+        check(&p.xrefs, 0x100c, 0x3120, &[DataWrite]); // str xzr over a string
+        check(&p.xrefs, 0x1010, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x1014, 0x3130, &[DataRead]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    let mut refs = XrefManager::new();
+    refs.scan_string_xrefs(
+        &p.memory_map,
+        &p.disassembler().unwrap(),
+        &p.functions,
+        &p.strings.strings,
+    )
+    .unwrap();
+    assert!(refs.from_address_xrefs.is_empty());
+
+    p.set_listing_kind(0x1000, 0x1004, ListingKind::Data)
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+
+    let path = std::env::temp_dir().join(format!("stores_{}.slre", uuid::Uuid::new_v4()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    let reopened = Project::read_snapshot(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    verify(&reopened);
+}
+
+#[test]
+fn stores_scale_offsets_and_require_the_full_transfer() {
+    for order in [Endianness::Little, Endianness::Big] {
+        for (word, offset, width) in [
+            (0xf9000120, 0, 8),      // x0
+            (0x39048520, 0x121, 1),  // strb w0
+            (0x79024521, 0x122, 2),  // strh w1
+            (0xb901253f, 0x124, 4),  // wzr
+            (0x3d04c529, 0x131, 1),  // b9
+            (0x7d026529, 0x132, 2),  // h9
+            (0xbd012529, 0x124, 4),  // s9
+            (0xfd009529, 0x128, 8),  // d9
+            (0x3d804d29, 0x130, 16), // q9
+            (0xf93ffd20, 0x7ff8, 8), // x0, maximum imm12
+        ] {
+            let target = 0x3000 + offset;
+            let words = [0xd0ffffe9, word]; // negative ADRP at the end of a page
+            let mut p = image(0x5ffc, &words, target, width, order);
+            scan(&mut p);
+            check(&p.xrefs, 0x6000, target, &[XrefType::DataWrite]);
+            if width > 1 {
+                let mut short = image(0x5ffc, &words, target, width - 1, order);
+                scan(&mut short);
+                assert!(short.xrefs.from_address_xrefs.is_empty());
+            }
+        }
     }
 }

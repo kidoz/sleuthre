@@ -91,13 +91,14 @@ cross-reference scanning enabled and save the project to refresh the stored inde
 
 The scanner tracks [`ADRP`](https://www.scs.stanford.edu/~zyedidia/arm64/adrp.html)
 within straight-line code. The reference belongs to the instruction that completes
-the address. For example, with the first instruction at `0x1000`, these two uses
-of X9 refer to `0x3120` and `0x3128`.
+the address. For example, with the first instruction at `0x1000`, the three uses
+of X9 refer to `0x3120`, `0x3128` and `0x3130`.
 
 ```asm
 adrp x9, 0x3000
 add  x0, x9, #0x120
 ldr  x1, [x9, #0x128]
+str  w0, [x9, #0x130]
 ```
 
 - [`ADD` immediate](https://www.scs.stanford.edu/~zyedidia/arm64/add_addsub_imm.html)
@@ -107,14 +108,24 @@ ldr  x1, [x9, #0x128]
   reads from the address. The encoded offset scales with the transfer size.
   A load from an import slot refers to the slot itself. It supplies no evidence
   of a call by itself.
-- An exact match with a discovered string also produces a `StringRef`.
-  The decompiler can use known global and import names for resolved addresses.
+- [`STR` unsigned offset](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_gen.html)
+  produces a `DataWrite`. The scanner scales the offset by the transfer width,
+  including byte, halfword and [SIMD/FP stores](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_fpsimd.html).
+  Storing X9 or W9 leaves the page in X9 available to later instructions.
+- Only a `DataRead` that exactly matches a discovered string also produces a
+  `StringRef`. Overwriting the string gives no evidence that the function used
+  its text.
 
-A target must fit in a mapped segment, including the whole transfer for loads.
+The decompiler can use known global and import names for resolved addresses.
+For integer stores, it shows the width of the write when the destination is
+an address or when the write covers only part of a declared variable.
+
+A target must fit in a mapped segment, including the whole transfer for
+loads and stores.
 Tracking stops at function boundaries, gaps, control transfers, unknown effects
 and writes to the page register or its W alias. The scanner rejects a pair when
 a direct branch in the scanned range could bypass the page definition. Register
-offsets and loads with base writeback are outside this recovery.
+offsets and transfers with base writeback are outside this recovery.
 
 Rerun analysis with string and cross-reference scanning enabled to refresh a
 saved project's references.

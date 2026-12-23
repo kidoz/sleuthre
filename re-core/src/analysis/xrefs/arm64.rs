@@ -13,8 +13,7 @@ struct Page {
 
 struct Reference {
     producer: u64,
-    consumer: u64,
-    address: u64,
+    xref: Xref,
     size: u64,
 }
 
@@ -58,12 +57,12 @@ impl Pages {
                 } else {
                     imm << 12
                 };
-                self.record(base, insn.address, offset, 1);
+                self.record(base, insn.address, offset, 1, XrefType::DataRead);
                 self.registers[rd] = None;
             }
             // The unsigned-offset form scales imm12 by the transfer size.
-            // Indexed, literal and writeback loads use other encodings.
-            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh"
+            // Indexed, literal and writeback transfers use other encodings.
+            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh"
                 if word & 0x3b00_0000 == 0x3900_0000 =>
             {
                 let vector = word & (1 << 26) != 0;
@@ -72,10 +71,16 @@ impl Pages {
                 } else {
                     1 << (word >> 30)
                 };
-                self.record(base, insn.address, imm * size, size);
-                if !vector {
-                    self.registers[rd] = None;
-                }
+                let kind = if matches!(mnemonic, "str" | "strb" | "strh") {
+                    // Rt is a source. Even STR X9, [X9] preserves the page.
+                    XrefType::DataWrite
+                } else {
+                    if !vector {
+                        self.registers[rd] = None;
+                    }
+                    XrefType::DataRead
+                };
+                self.record(base, insn.address, imm * size, size, kind);
             }
             "nop" | "cmp" | "cmn" | "tst" => {}
             // Single GPR destinations, including writes through a W alias.
@@ -86,14 +91,24 @@ impl Pages {
         }
     }
 
-    fn record(&mut self, base: Option<Page>, consumer: u64, offset: u64, size: u64) {
+    fn record(
+        &mut self,
+        base: Option<Page>,
+        consumer: u64,
+        offset: u64,
+        size: u64,
+        xref_type: XrefType,
+    ) {
         if let Some(page) = base
             && let Some(address) = page.address.checked_add(offset)
         {
             self.references.push(Reference {
                 producer: page.site,
-                consumer,
-                address,
+                xref: Xref {
+                    from_address: consumer,
+                    to_address: address,
+                    xref_type,
+                },
                 size,
             });
         }
@@ -116,30 +131,35 @@ impl Pages {
             .filter(|x| matches!(x.xref_type, XrefType::Jump | XrefType::Call))
             .map(|x| x.to_address)
             .collect();
-        for r in self.references {
-            if targets.range(r.producer + 1..=r.consumer).next().is_some() {
+        for Reference {
+            producer,
+            xref,
+            size,
+        } in self.references
+        {
+            if targets
+                .range(producer + 1..=xref.from_address)
+                .next()
+                .is_some()
+            {
                 continue;
             }
-            let Some(segment) = memory.segment_at(r.address) else {
+            let Some(segment) = memory.segment_at(xref.to_address) else {
                 continue;
             };
-            let offset = r.address - segment.start;
+            let offset = xref.to_address - segment.start;
             if offset
-                .checked_add(r.size)
+                .checked_add(size)
                 .is_none_or(|end| end > segment.size || end > segment.data.len() as u64)
             {
                 continue;
             }
-            let read = Xref {
-                from_address: r.consumer,
-                to_address: r.address,
-                xref_type: XrefType::DataRead,
-            };
-            out.push(read);
-            if strings.contains(&r.address) {
+            out.push(xref);
+            // Overwriting a string does not use its previous contents.
+            if xref.xref_type == XrefType::DataRead && strings.contains(&xref.to_address) {
                 out.push(Xref {
                     xref_type: XrefType::StringRef,
-                    ..read
+                    ..xref
                 });
             }
         }
