@@ -183,11 +183,16 @@ fn page_recovery_rejects_clobbers_joins_and_incomplete_transfers() {
         vec![PAGE, 0x52800069, 0xa9400520],
         vec![0x54000040, PAGE, 0xa9000520],
         vec![PAGE, 0xa9400520, 0x17ffffff],
-        vec![PAGE, 0xf8008d20, LOAD], // pre-indexed store
-        vec![PAGE, 0xf8008520, LOAD], // post-indexed store
-        vec![PAGE, 0xf8226920],       // register offset store
-        vec![PAGE, 0xf81f8120],       // unscaled store
-        vec![PAGE, 0xf9009be0],       // SP base
+        vec![PAGE, 0xf8008d20, LOAD],       // pre-indexed store
+        vec![PAGE, 0xf8008520, LOAD],       // post-indexed store
+        vec![PAGE, 0xf8226920],             // register offset store
+        vec![PAGE, 0xf85f83e0],             // LDUR from SP
+        vec![PAGE, 0xf8480920, LOAD],       // LDTR, unprivileged
+        vec![PAGE, 0xf8080920, LOAD],       // STTR, unprivileged
+        vec![PAGE, 0x52800069, 0xf8480120], // W9 clobber
+        vec![0x54000040, PAGE, 0xf8080120], // bypass ADRP
+        vec![PAGE, 0xf8480120, 0x17ffffff], // backward edge
+        vec![PAGE, 0xf9009be0],             // SP base
         vec![PAGE, 0x52800069, 0xf9009920],
         vec![0x54000040, PAGE, 0xf9009920],
         vec![PAGE, 0xf9009920, 0x17ffffff],
@@ -597,4 +602,83 @@ fn explicit_function_end_keeps_pairs_across_the_fallback_limit() {
     p.functions.functions.get_mut(&0x1000).unwrap().end_address = None;
     scan(&mut p);
     assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn unscaled_transfers_use_signed_bytes_and_check_the_full_width() {
+    use XrefType::*;
+    for order in [Endianness::Little, Endianness::Big] {
+        for (word, target, width, kind) in [
+            (0xf8500120, 0x2f00, 8, DataRead),   // LDUR X0, #-256
+            (0xf80ff120, 0x30ff, 8, DataWrite),  // STUR X0, #255
+            (0xb85ff120, 0x2fff, 4, DataRead),   // LDUR W0, #-1
+            (0xb8003120, 0x3003, 4, DataWrite),  // STUR W0, #3
+            (0x384ff120, 0x30ff, 1, DataRead),   // LDURB
+            (0x38100120, 0x2f00, 1, DataWrite),  // STURB
+            (0x78401120, 0x3001, 2, DataRead),   // LDURH
+            (0x781fd120, 0x2ffd, 2, DataWrite),  // STURH
+            (0x389ff120, 0x2fff, 1, DataRead),   // LDURSB X0
+            (0x78dfd120, 0x2ffd, 2, DataRead),   // LDURSH W0
+            (0xb89fc120, 0x2ffc, 4, DataRead),   // LDURSW X0
+            (0x3c5fe129, 0x2ffe, 1, DataRead),   // B9
+            (0x7c1ff129, 0x2fff, 2, DataWrite),  // H9
+            (0xbc503129, 0x2f03, 4, DataRead),   // S9
+            (0xfc0fd129, 0x30fd, 8, DataWrite),  // D9
+            (0x3cc81129, 0x3081, 16, DataRead),  // Q9
+            (0x3c901129, 0x2f01, 16, DataWrite), // Q9
+            (0xf8400120, 0x3000, 8, DataRead),   // implicit zero
+            (0xf81f8120, 0x2ff8, 8, DataWrite),  // STUR X0, #-8
+        ] {
+            let words = [0xd0ffffe9, word]; // negative ADRP at a page boundary
+            let mut p = image(0x5ffc, &words, target, width, order);
+            scan(&mut p);
+            check(&p.xrefs, 0x6000, target, &[kind]);
+            if width > 1 {
+                let mut short = image(0x5ffc, &words, target, width - 1, order);
+                scan(&mut short);
+                assert!(short.xrefs.from_address_xrefs.is_empty());
+            }
+        }
+        // Underflow below page zero must not resolve in a high mapping.
+        let mut p = image(0x2000, &[0xd0ffffe9, 0xf8500120], u64::MAX - 255, 8, order);
+        scan(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+    }
+}
+
+#[test]
+fn unscaled_transfers_track_sources_destinations_and_strings() {
+    use XrefType::*;
+    // STUR X9/W9, LDUR Q9 and STUR XZR preserve X9. Each final load
+    // writes to X9 or its W alias, invalidating the following ADD.
+    for (last, target) in [
+        (0xf8488129, 0x3088),
+        (0xb8484129, 0x3084),
+        (0x38c80129, 0x3080),
+    ] {
+        let mut p = fixture(&[
+            PAGE, 0xf8080129, 0xb8084129, 0x3cc81129, 0xf808813f, 0xf8480120, last, ADD, RET,
+        ]);
+        p.memory_map.write_data(0x3080, b"test\0").unwrap();
+        p.strings.strings[0].address = 0x3080;
+        scan(&mut p);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 6);
+        check(&p.xrefs, 0x1004, 0x3080, &[DataWrite]);
+        check(&p.xrefs, 0x1008, 0x3084, &[DataWrite]);
+        check(&p.xrefs, 0x100c, 0x3081, &[DataRead]);
+        check(&p.xrefs, 0x1010, 0x3088, &[DataWrite]);
+        check(&p.xrefs, 0x1014, 0x3080, &[DataRead, StringRef]);
+        let kinds: &[XrefType] = if target == 0x3080 {
+            &[DataRead, StringRef]
+        } else {
+            &[DataRead]
+        };
+        check(&p.xrefs, 0x1018, target, kinds);
+        p.set_listing_kind(0x1000, 0x1004, ListingKind::Data)
+            .unwrap();
+        assert!(p.xrefs.to_address_xrefs.is_empty());
+        p.undo().unwrap();
+        check(&p.xrefs, 0x1004, 0x3080, &[DataWrite]);
+        check(&p.xrefs, 0x1018, target, kinds);
+    }
 }

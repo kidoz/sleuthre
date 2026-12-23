@@ -47,6 +47,23 @@ pub(crate) fn direct_branch(
     Some(DirectBranch { kind, target })
 }
 
+/// Unscaled transfers have the same data width and extension semantics
+/// as their scaled counterparts. Only the addressing mode differs.
+pub(crate) fn transfer_mnemonic(mnemonic: &str) -> &str {
+    match mnemonic {
+        "ldur" => "ldr",
+        "ldurb" => "ldrb",
+        "ldurh" => "ldrh",
+        "ldursb" => "ldrsb",
+        "ldursh" => "ldrsh",
+        "ldursw" => "ldrsw",
+        "stur" => "str",
+        "sturb" => "strb",
+        "sturh" => "strh",
+        _ => mnemonic,
+    }
+}
+
 pub(crate) fn gp_bits(reg: &str) -> Option<u8> {
     let n = reg.strip_prefix(['w', 'x'])?;
     if n != "zr"

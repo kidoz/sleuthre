@@ -112,6 +112,14 @@ str  w0, [x9, #0x130]
   produces a `DataWrite`. The scanner scales the offset by the transfer width,
   including byte, halfword and [SIMD/FP stores](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_fpsimd.html).
   Storing X9 or W9 leaves the page in X9 available to later instructions.
+- [`LDUR`](https://www.scs.stanford.edu/~zyedidia/arm64/ldur_gen.html) and
+  [`STUR`](https://www.scs.stanford.edu/~zyedidia/arm64/stur_gen.html) use a
+  signed offset from −256 to +255 bytes, independent of the transfer width.
+  With X9 at `0x3000`, `ldur w0, [x9, #-1]` reads four bytes starting at
+  `0x2fff`. The scanner records one `DataRead` there. A store to the same
+  address produces one `DataWrite`. This includes the byte, halfword,
+  sign-extending and [SIMD/FP load](https://www.scs.stanford.edu/~zyedidia/arm64/ldur_fpsimd.html)
+  and [store](https://www.scs.stanford.edu/~zyedidia/arm64/stur_fpsimd.html) forms.
 - [`LDP`](https://www.scs.stanford.edu/~zyedidia/arm64/ldp_gen.html) and
   [`STP`](https://www.scs.stanford.edu/~zyedidia/arm64/stp_gen.html) with a
   signed offset produce two `DataRead` or two `DataWrite` references at the

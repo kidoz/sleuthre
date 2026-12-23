@@ -42,7 +42,8 @@ impl Pages {
         let imm = i64::from((word >> 10) & 0xfff);
         let base = self.registers[rn];
 
-        match mnemonic {
+        let operation = crate::disasm::arm64::transfer_mnemonic(mnemonic);
+        match operation {
             "adrp" if rd != 31 => {
                 // immhi:immlo is a signed 21-bit page count relative to
                 // the page containing this instruction, even at PC+0xffc.
@@ -71,18 +72,24 @@ impl Pages {
                 );
                 self.registers[rd] = None;
             }
-            // The unsigned-offset form scales imm12 by the transfer size.
-            // Indexed, literal and writeback transfers use other encodings.
-            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh"
-                if word & 0x3b00_0000 == 0x3900_0000 =>
-            {
+            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => {
                 let vector = word & (1 << 26) != 0;
                 let size = if vector && word & (1 << 23) != 0 {
                     16
                 } else {
                     1 << (word >> 30)
                 };
-                let kind = if matches!(mnemonic, "str" | "strb" | "strh") {
+                let offset = if operation != mnemonic && word & 0x3b20_0c00 == 0x3800_0000 {
+                    // LDUR/STUR use a signed byte displacement (imm9, bits 20:12).
+                    i64::from(((word << 11) as i32) >> 23)
+                } else if operation == mnemonic && word & 0x3b00_0000 == 0x3900_0000 {
+                    imm * size
+                } else {
+                    // Literal, indexed and writeback forms are barriers.
+                    self.registers.fill(None);
+                    return;
+                };
+                let kind = if matches!(operation, "str" | "strb" | "strh") {
                     // Rt is a source. Even STR X9, [X9] preserves the page.
                     XrefType::DataWrite
                 } else {
@@ -94,7 +101,7 @@ impl Pages {
                 self.record(
                     base,
                     insn.address,
-                    imm * size,
+                    offset,
                     Transfer::Single(size as u64),
                     kind,
                 );
