@@ -265,3 +265,23 @@ fn page_arithmetic_does_not_wrap_into_mapped_memory() {
     scan(&mut p);
     assert!(p.xrefs.from_address_xrefs.is_empty());
 }
+
+#[test]
+fn page_symbols_in_decompiled_output() {
+    use re_core::il::hlil::AnnotationKind;
+
+    for (consumer, expected, target) in [
+        (0x9104c120, "return counter;", 0x3130),
+        (0xf9409520, "return *((uint64_t *)(external_item));", 0x3128),
+        (0xf9409920, "return *((uint64_t *)(counter));", 0x3130),
+    ] {
+        let mut p = fixture(&[PAGE, consumer, RET]);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains(expected), "{}", code.text);
+        assert!(
+            code.annotations
+                .iter()
+                .any(|a| matches!(a.kind,AnnotationKind::Global(addr) if addr==target))
+        );
+    }
+}

@@ -594,6 +594,23 @@ fn rename_uses(expr: &mut MlilExpr, current: &HashMap<String, u32>) {
 /// Constant folding: simplify expressions with known constant operands.
 pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
     match expr {
+        // A propagated page plus a load displacement can name a global or
+        // import slot. Fold the address only, preserving the memory read.
+        MlilExpr::Load { addr, size }
+            if let MlilExpr::BinOp {
+                op: BinOp::Add,
+                left,
+                right,
+            } = addr.as_ref()
+                && let (MlilExpr::Const(base), MlilExpr::Const(offset)) =
+                    (left.as_ref(), right.as_ref())
+                && let Some(address) = base.checked_add(*offset) =>
+        {
+            MlilExpr::Load {
+                addr: Box::new(MlilExpr::Const(address)),
+                size: *size,
+            }
+        }
         MlilExpr::Select(args) => MlilExpr::Select(Box::new(args.each_ref().map(fold_constants))),
         MlilExpr::Cast {
             signed,
