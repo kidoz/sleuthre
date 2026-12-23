@@ -1,4 +1,7 @@
+mod arm64;
+
 use crate::Result;
+use crate::arch::Architecture;
 use crate::disasm::Disassembler;
 use crate::disasm::arm64::{BranchKind, direct_branch};
 use crate::memory::MemoryMap;
@@ -174,6 +177,30 @@ impl XrefManager {
         functions: &crate::analysis::functions::FunctionManager,
         strings: &[crate::analysis::strings::DiscoveredString],
     ) -> Result<()> {
+        // Reuse the range scanner so the string-only API observes the
+        // same page definitions, joins and function boundaries.
+        if strings.is_empty() {
+            return Ok(());
+        }
+        if disasm.arch == Architecture::Arm64 {
+            let mut scanned = Self::new();
+            scanned.scan_all(memory, disasm, functions, strings)?;
+            for xref in scanned.to_address_xrefs.into_values().flatten() {
+                if xref.xref_type == XrefType::StringRef
+                    && !self
+                        .from_address_xrefs
+                        .get(&xref.from_address)
+                        .is_some_and(|existing| {
+                            existing.iter().any(|old| {
+                                old.to_address == xref.to_address && old.xref_type == xref.xref_type
+                            })
+                        })
+                {
+                    self.add_xref(xref);
+                }
+            }
+            return Ok(());
+        }
         // Build a set of string addresses for quick lookup
         let string_addrs: std::collections::HashSet<u64> =
             strings.iter().map(|s| s.address).collect();
@@ -330,6 +357,8 @@ pub(crate) fn collect_range_xrefs(
     string_addrs: &std::collections::HashSet<u64>,
     out: &mut Vec<Xref>,
 ) {
+    let first = out.len();
+    let mut pages = None;
     let mut addr = start;
     while addr < end {
         let insn = match disasm.disassemble_one_fast(memory, addr) {
@@ -341,6 +370,13 @@ pub(crate) fn collect_range_xrefs(
             break;
         }
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
+
+        if disasm.arch == Architecture::Arm64 && mnemonic == "adrp" {
+            pages.get_or_insert_with(arm64::Pages::default);
+        }
+        if let Some(tracker) = &mut pages {
+            tracker.observe(&insn, &mnemonic, disasm.endianness);
+        }
 
         // Code xrefs: call/jump targets
         if let Some(branch) = direct_branch(disasm.arch, insn.address, &mnemonic, &insn.op_str) {
@@ -421,6 +457,9 @@ pub(crate) fn collect_range_xrefs(
         // Do not stop at a `ret`: multi-exit functions have code (and xrefs)
         // after their first return; the walk is already bounded by `end`.
         addr += insn.bytes.len() as u64;
+    }
+    if let Some(tracker) = pages {
+        tracker.finish(memory, string_addrs, out, first);
     }
 }
 

@@ -1,0 +1,148 @@
+//! Page-relative address formation inside a straight-line AArch64 code range.
+use super::{Xref, XrefType};
+use crate::arch::Endianness;
+use crate::disasm::Instruction;
+use crate::memory::MemoryMap;
+use std::collections::{BTreeSet, HashSet};
+
+#[derive(Clone, Copy)]
+struct Page {
+    site: u64,
+    address: u64,
+}
+
+struct Reference {
+    producer: u64,
+    consumer: u64,
+    address: u64,
+    size: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Pages {
+    // Slot 31 stays empty. ADRP XZR discards the result and an SP base
+    // never refers to the page held in another register.
+    registers: [Option<Page>; 32],
+    references: Vec<Reference>,
+}
+
+impl Pages {
+    pub(super) fn observe(&mut self, insn: &Instruction, mnemonic: &str, order: Endianness) {
+        if insn.bytes.len() != 4 || !insn.address.is_multiple_of(4) {
+            self.registers.fill(None);
+            return;
+        }
+        let word = order.read_u32(&insn.bytes);
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let imm = u64::from((word >> 10) & 0xfff);
+        let base = self.registers[rn];
+
+        match mnemonic {
+            "adrp" if rd != 31 => {
+                // immhi:immlo is a signed 21-bit page count relative to
+                // the page containing this instruction, even at PC+0xffc.
+                let raw = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3);
+                let pages = ((raw << 11) as i32) >> 11;
+                self.registers[rd] = (insn.address & !0xfff)
+                    .checked_add_signed(i64::from(pages) << 12)
+                    .map(|address| Page {
+                        site: insn.address,
+                        address,
+                    });
+            }
+            // Only ADD Xd, Xn, #imm{, LSL #12} retains the full address.
+            "add" if word & 0xff80_0000 == 0x9100_0000 => {
+                let offset = if word & (1 << 22) == 0 {
+                    imm
+                } else {
+                    imm << 12
+                };
+                self.record(base, insn.address, offset, 1);
+                self.registers[rd] = None;
+            }
+            // The unsigned-offset form scales imm12 by the transfer size.
+            // Indexed, literal and writeback loads use other encodings.
+            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh"
+                if word & 0x3b00_0000 == 0x3900_0000 =>
+            {
+                let vector = word & (1 << 26) != 0;
+                let size = if vector && word & (1 << 23) != 0 {
+                    16
+                } else {
+                    1 << (word >> 30)
+                };
+                self.record(base, insn.address, imm * size, size);
+                if !vector {
+                    self.registers[rd] = None;
+                }
+            }
+            "nop" | "cmp" | "cmn" | "tst" => {}
+            // Single GPR destinations, including writes through a W alias.
+            "adr" | "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "mov"
+            | "movz" | "movk" | "movn" => self.registers[rd] = None,
+            // Calls, branches, writeback and unknown side effects are barriers.
+            _ => self.registers.fill(None),
+        }
+    }
+
+    fn record(&mut self, base: Option<Page>, consumer: u64, offset: u64, size: u64) {
+        if let Some(page) = base
+            && let Some(address) = page.address.checked_add(offset)
+        {
+            self.references.push(Reference {
+                producer: page.site,
+                consumer,
+                address,
+                size,
+            });
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        memory: &MemoryMap,
+        strings: &HashSet<u64>,
+        out: &mut Vec<Xref>,
+        start: usize,
+    ) {
+        if self.references.is_empty() {
+            return;
+        }
+        // A backward edge may bypass the producer. Wait until all branch
+        // destinations in the range are known before publishing references.
+        let targets: BTreeSet<_> = out[start..]
+            .iter()
+            .filter(|x| matches!(x.xref_type, XrefType::Jump | XrefType::Call))
+            .map(|x| x.to_address)
+            .collect();
+        for r in self.references {
+            if targets.range(r.producer + 1..=r.consumer).next().is_some() {
+                continue;
+            }
+            let Some(segment) = memory.segment_at(r.address) else {
+                continue;
+            };
+            let offset = r.address - segment.start;
+            if offset
+                .checked_add(r.size)
+                .is_none_or(|end| end > segment.size || end > segment.data.len() as u64)
+            {
+                continue;
+            }
+            let read = Xref {
+                from_address: r.consumer,
+                to_address: r.address,
+                xref_type: XrefType::DataRead,
+            };
+            out.push(read);
+            if strings.contains(&r.address) {
+                out.push(Xref {
+                    xref_type: XrefType::StringRef,
+                    ..read
+                });
+            }
+        }
+        out[start..].sort_by_key(|x| x.from_address);
+    }
+}

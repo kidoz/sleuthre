@@ -308,6 +308,16 @@ impl Project {
                 changes.push((addr, Some(f.clone())));
             }
         }
+        // An A64 page definition or an incoming edge can affect references
+        // outside the edited bytes. Recompute them on edit, undo and redo.
+        if self.arch == crate::arch::Architecture::Arm64 {
+            return self.commit_listing(
+                format!("{kind:?} {start:#x}..{end:#x}"),
+                next,
+                changes,
+                Refresh::Functions,
+            );
+        }
         let ds = self.disassembler()?;
         // A byte selection can start inside a variable-length instruction.
         // Include any earlier reference source whose decode overlaps it.
@@ -464,6 +474,39 @@ impl Project {
             }
         }
         ranges.sort_unstable();
+        if self.arch == crate::arch::Architecture::Arm64 {
+            // Code and Auto can be parts of the same straight-line sequence.
+            // Never carry a page across a function boundary or a classified gap.
+            let boundaries: BTreeSet<_> = self
+                .functions
+                .functions
+                .values()
+                .flat_map(|f| std::iter::once(f.start_address).chain(f.end_address))
+                .collect();
+            let mut contiguous: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in ranges {
+                if start >= end {
+                    continue;
+                }
+                let mut from = start;
+                for stop in boundaries
+                    .range((Excluded(start), Excluded(end)))
+                    .copied()
+                    .chain(std::iter::once(end))
+                {
+                    if let Some((_, prev_end)) = contiguous.last_mut()
+                        && *prev_end == from
+                        && !boundaries.contains(&from)
+                    {
+                        *prev_end = stop;
+                    } else {
+                        contiguous.push((from, stop));
+                    }
+                    from = stop;
+                }
+            }
+            ranges = contiguous;
+        }
         self.xrefs
             .scan_ranges(&self.memory_map, ds, &ranges, &self.strings.strings)
     }
