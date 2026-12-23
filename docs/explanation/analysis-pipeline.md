@@ -134,8 +134,11 @@ str  w0, [x9, #0x130]
   its text.
 
 The decompiler can use known global and import names for resolved addresses.
-For integer stores, it shows the width of the write when the destination is
-an address or when the write covers only part of a declared variable.
+It preserves the width of partial integer accesses to declared variables.
+For known misaligned integer addresses, generated C copies the bytes with
+`memcpy` to avoid dereferencing a misaligned typed pointer. A signed byte
+or halfword load into a W register extends the value to 32 bits and clears
+the upper half of the corresponding X register.
 
 Each element must fit in a mapped segment. A pair can span two adjacent
 segments if each holds a complete element. If either element is missing or

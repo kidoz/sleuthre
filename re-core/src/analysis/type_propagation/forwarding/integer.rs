@@ -121,6 +121,18 @@ impl State<'_> {
         } else {
             return None;
         };
+        // A signed load into Wn extends to 32 bits, then clears the top
+        // half of Xn. The inner extension determines the input's type.
+        let src = match *il.exprs.get(src)? {
+            E::Zx { bits: 32, operand }
+                if arm
+                    && width == 32
+                    && matches!(il.exprs.get(operand), Some(E::Sx { bits: 8 | 16, .. })) =>
+            {
+                operand
+            }
+            _ => src,
+        };
         let (operand, bits, sign) = match *il.exprs.get(src)? {
             E::Sx { operand, bits } => (operand, bits, Some(true)),
             E::Zx { operand, bits } => (operand, bits, Some(false)),

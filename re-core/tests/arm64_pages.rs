@@ -682,3 +682,92 @@ fn unscaled_transfers_track_sources_destinations_and_strings() {
         check(&p.xrefs, 0x1018, target, kinds);
     }
 }
+
+#[test]
+fn unscaled_integer_accesses_keep_width_extension_and_symbol_annotations() {
+    use re_core::il::hlil::AnnotationKind;
+
+    for (word, target, expected) in [
+        (0xf85f8120, 0x2ff8, "return *((uint64_t *)(counter));"),
+        (0xf8080120, 0x3080, "*((uint64_t *)(counter)) = arg0;"),
+        (0x38100120, 0x2f00, "*((uint8_t *)(counter)) = arg0;"),
+        (0x78080120, 0x3080, "*((uint16_t *)(counter)) = arg0;"),
+        (
+            0x389ff120,
+            0x2fff,
+            "return (int8_t)*((uint8_t *)(counter));",
+        ),
+        (
+            0x38dff120,
+            0x2fff,
+            "return (uint32_t)((int8_t)*((uint8_t *)(counter)));",
+        ),
+        (
+            0xb89fc120,
+            0x2ffc,
+            "return (int32_t)*((uint32_t *)(counter));",
+        ),
+        (
+            0x78dfd120,
+            0x2ffd,
+            "return (uint32_t)((int16_t)sleuthre_load_u16((uintptr_t)(counter)));",
+        ),
+        (
+            0xf8481120,
+            0x3081,
+            "return sleuthre_load_u64((uintptr_t)(counter));",
+        ),
+        (
+            0xf8081120,
+            0x3081,
+            "sleuthre_store_u64((uintptr_t)(counter), arg0);",
+        ),
+    ] {
+        let mut p = image(
+            0x1000,
+            &[PAGE, word, RET],
+            0x2f00,
+            0x300,
+            Endianness::Little,
+        );
+        p.symbols.push(Symbol {
+            name: "counter".into(),
+            address: target,
+            size: 8,
+            kind: SymbolKind::Object,
+        });
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains(expected), "{}", code.text);
+        assert!(code.annotations.iter().any(
+            |a| matches!(a.kind,AnnotationKind::Global(addr) if addr==target)
+                && code.text.get(a.start..a.end) == Some("counter")
+        ));
+        assert_eq!(
+            code.text.contains("memcpy("),
+            expected.contains("sleuthre_")
+        );
+    }
+}
+
+#[test]
+fn unscaled_partial_loads_do_not_read_an_entire_declared_global() {
+    use re_core::types::{PrimitiveType, TypeRef, VariableInfo, VariableLocation};
+
+    for (word, expected) in [
+        (0x38480120, "return *((uint8_t *)(&total));"),
+        (0x78880120, "return (int16_t)*((uint16_t *)(&total));"),
+        (0xf8480120, "return total;"),
+    ] {
+        let mut p = fixture(&[PAGE, word, RET]);
+        p.types.global_variables.insert(
+            0x3080,
+            VariableInfo {
+                name: "total".into(),
+                type_ref: TypeRef::Primitive(PrimitiveType::U64),
+                location: VariableLocation::Address(0x3080),
+            },
+        );
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains(expected), "{}", code.text);
+    }
+}

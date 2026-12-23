@@ -527,8 +527,12 @@ fn arm64_integer_reload_distinguishes_signed_and_unsigned_loads() {
         (0x390003e0, 0x394003e0, "uint8_t"),
         (0x790003e0, 0x79c003e0, "int16_t"),
         (0x790003e0, 0x794003e0, "uint16_t"),
+        (0x380003e0, 0x38c003e0, "int8_t"),
+        (0x380003e0, 0x384003e0, "uint8_t"),
+        (0x780003e0, 0x78c003e0, "int16_t"),
+        (0x780003e0, 0x784003e0, "uint16_t"),
     ] {
-        // sub sp,sp,#16; str[b/h] w0,[sp]; ldr[s][b/h] w0,[sp]; add sp,sp,#16
+        // Allocate 16 bytes, spill and reload W0 at SP, then release the frame.
         let prefix: Vec<_> = [0xd10043ffu32, store, load, 0x910043ff]
             .into_iter()
             .flat_map(u32::to_le_bytes)

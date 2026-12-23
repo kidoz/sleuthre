@@ -196,7 +196,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         return stmts;
     }
 
-    match mn.as_str() {
+    match crate::disasm::arm64::transfer_mnemonic(&mn) {
         "nop" => vec![LlilStmt::Nop],
 
         // --- Data movement ---
@@ -248,10 +248,10 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
             .collect(),
 
         // --- Loads / stores ---
-        "ldur" => lift_ldr(func, "ldr", &ops_raw),
-        "stur" => lift_str(func, "str", &ops_raw),
-        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" => lift_ldr(func, &mn, &ops_raw),
-        "str" | "strb" | "strh" => lift_str(func, &mn, &ops_raw),
+        load @ ("ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw") => {
+            lift_ldr(func, load, &ops_raw)
+        }
+        store @ ("str" | "strb" | "strh") => lift_str(func, store, &ops_raw),
         "ldp" => lift_ldp(func, &ops_raw),
         "stp" => lift_stp(func, &ops_raw),
 
@@ -1264,6 +1264,14 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
                 bits: size * 8,
                 operand: loaded,
             });
+            // A W destination sign-extends to 32 bits and clears the high
+            // half of X. A direct signed cast alone would fill it with ones.
+            if dest.starts_with('w') {
+                loaded = func.add_expr(LlilExpr::Zx {
+                    bits: 32,
+                    operand: loaded,
+                });
+            }
         }
         let mut stmts = vec![LlilStmt::SetReg {
             dest: dest.to_string(),

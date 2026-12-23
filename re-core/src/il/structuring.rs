@@ -1716,23 +1716,17 @@ fn resolve_globals_in_expr(expr: &mut HlilExpr, types: &TypeManager) {
                 *name = var.name.clone();
             }
         }
-        HlilExpr::Deref { addr, .. } => {
+        HlilExpr::Deref { addr, size } => {
             resolve_globals_in_expr(addr, types);
-            // Fold: *(global_var_addr) → global_var
-            let resolved = match &**addr {
-                HlilExpr::Global(addr_val, name)
-                    if types.global_variables.contains_key(addr_val) =>
-                {
-                    Some(HlilExpr::Global(*addr_val, name.clone()))
+            if let HlilExpr::Global(address, _) = addr.as_ref()
+                && let Some(variable) = types.global_variables.get(address)
+            {
+                if types.size_of(&variable.type_ref) == usize::from(*size) {
+                    *expr = *addr.clone();
+                } else {
+                    // A partial load reads bytes at the object's address.
+                    **addr = HlilExpr::AddrOf(addr.clone());
                 }
-                HlilExpr::Const(val) if types.global_variables.contains_key(val) => {
-                    let var = &types.global_variables[val];
-                    Some(HlilExpr::Global(*val, var.name.clone()))
-                }
-                _ => None,
-            };
-            if let Some(g) = resolved {
-                *expr = g;
             }
         }
         HlilExpr::BinOp { op, left, right } => {
@@ -3228,13 +3222,15 @@ pub(crate) fn decompile_with_calls(
     resolve_symbols(&mut hlil_stmts, symbols);
 
     // 2b. Resolve global variables from TypeManager
-    // STR and STP also accept floating-point and vector sources. Retain the
+    // STR, STUR and STP also accept floating-point and vector sources. Retain the
     // integer width only when the original instruction used a GPR.
     let mut integer_stores = HashSet::new();
     if arch == crate::arch::Architecture::Arm64 {
         for ins in instructions {
-            if matches!(ins.mnemonic.as_str(), "str" | "strb" | "strh" | "stp")
-                && let Some((reg, _)) = ins.op_str.split_once(',')
+            if matches!(
+                crate::disasm::arm64::transfer_mnemonic(&ins.mnemonic),
+                "str" | "strb" | "strh" | "stp"
+            ) && let Some((reg, _)) = ins.op_str.split_once(',')
                 && (matches!(reg, "fp" | "lr") || crate::disasm::arm64::gp_bits(reg).is_some())
             {
                 integer_stores.insert(ins.address);

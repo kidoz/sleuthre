@@ -277,7 +277,7 @@ struct SourceWriter {
     path: u64,
     helpers_at: usize,
     needs_math: bool,
-    conversions: std::collections::BTreeMap<String, String>,
+    helpers: std::collections::BTreeMap<String, String>,
 }
 
 impl SourceWriter {
@@ -292,7 +292,7 @@ impl SourceWriter {
             path: 0,
             helpers_at: 0,
             needs_math: false,
-            conversions: Default::default(),
+            helpers: Default::default(),
         }
     }
 
@@ -329,12 +329,12 @@ impl SourceWriter {
 
     fn finish(mut self) -> DecompiledCode {
         // Expression-only displays have no header or function body.
-        if self.helpers_at != 0 && (self.needs_math || !self.conversions.is_empty()) {
+        if self.helpers_at != 0 && (self.needs_math || !self.helpers.is_empty()) {
             let mut helpers = String::new();
             if self.needs_math {
                 helpers.push_str("#include <math.h>\n\n");
             }
-            helpers.extend(self.conversions.into_values());
+            helpers.extend(self.helpers.into_values());
             self.code.text.insert_str(self.helpers_at, &helpers);
             for a in &mut self.code.annotations {
                 if a.start >= self.helpers_at {
@@ -344,6 +344,27 @@ impl SourceWriter {
             }
         }
         self.code
+    }
+
+    // A typed pointer dereference at an odd address can be undefined in C.
+    // Copy the exact bytes for a statically known misaligned address.
+    fn unaligned_access(&mut self, addr: &HlilExpr, size: u8, store: bool) {
+        let bits = size * 8;
+        let op = if store { "store" } else { "load" };
+        let name = format!("sleuthre_{op}_u{bits}");
+        self.helpers.entry(name.clone()).or_insert_with(|| {
+            let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            let ty = format!("uint{bits}_t");
+            let function = if store {
+                format!("void {name}(uintptr_t addr, {ty} value) {{\n    memcpy((void *)addr, &value, sizeof(value));\n}}")
+            } else {
+                format!("{ty} {name}(uintptr_t addr) {{\n    {ty} value;\n    memcpy(&value, (const void *)addr, sizeof(value));\n    return value;\n}}")
+            };
+            format!("#ifndef {guard}\n#define {guard}\n#include <string.h>\nstatic inline {function}\n#endif\n\n")
+        });
+        self.write(&format!("{name}((uintptr_t)("));
+        write_child(self, addr, 0, false);
+        self.write(")");
     }
 
     /// Compute NZCV from a wrapping unsigned result. In particular CMN
@@ -369,7 +390,7 @@ impl SourceWriter {
         };
         let name = format!("sleuthre_{mnemonic}{bits}_{suffix}");
         self.write(&name);
-        self.conversions.entry(name.clone()).or_insert_with(|| {
+        self.helpers.entry(name.clone()).or_insert_with(|| {
             let ty = format!("uint{bits}_t");
             let op = if add { "+" } else { "-" };
             let sign = bits - 1;
@@ -407,7 +428,7 @@ impl SourceWriter {
                 // of the current rounding mode. Preserve the sign of zero.
                 let name = format!("sleuthre_roundeven_f{bits}");
                 self.write(&name);
-                self.conversions.entry(name.clone()).or_insert_with(|| {
+                self.helpers.entry(name.clone()).or_insert_with(|| {
                     let ty = if bits == 32 { "float" } else { "double" };
                     format!(
                         "static inline {ty} {name}({ty} x) {{
@@ -445,7 +466,7 @@ impl SourceWriter {
             name.push_str(&format!("_frac{fractional_bits}"));
         }
         self.write(&name);
-        self.conversions.entry(name.clone()).or_insert_with(|| {
+        self.helpers.entry(name.clone()).or_insert_with(|| {
             let (exp, min, max) = match integer {
                 I32 => (31, "INT32_MIN", "INT32_MAX"),
                 U32 => (32, "0", "UINT32_MAX"),
@@ -980,9 +1001,7 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             }
         }
         HlilStmt::Assign { dest, src } => {
-            write_expr(w, dest);
-            w.write(" = ");
-            write_mapped(w, src);
+            write_assignment(w, dest, src, write_mapped);
             w.write(";\n");
         }
         HlilStmt::Store { addr, value, .. } => {
@@ -1152,12 +1171,39 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
 fn write_stmt_inline(w: &mut SourceWriter, stmt: &HlilStmt) {
     match stmt.statement() {
         HlilStmt::Assign { dest, src } => {
-            write_expr(w, dest);
-            w.write(" = ");
-            write_expr(w, src);
+            write_assignment(w, dest, src, write_expr);
         }
         HlilStmt::Expr(e) => write_expr(w, e),
         _ => {}
+    }
+}
+
+fn misaligned(addr: &HlilExpr, size: u8) -> bool {
+    let address = match addr {
+        HlilExpr::Const(a) | HlilExpr::Global(a, _) => *a,
+        HlilExpr::AddrOf(inner) => return misaligned(inner, size),
+        _ => return false,
+    };
+    matches!(size, 2 | 4 | 8) && !address.is_multiple_of(u64::from(size))
+}
+
+fn write_assignment(
+    w: &mut SourceWriter,
+    dest: &HlilExpr,
+    src: &HlilExpr,
+    write_src: fn(&mut SourceWriter, &HlilExpr),
+) {
+    if let HlilExpr::Deref { addr, size } = dest
+        && misaligned(addr, *size)
+    {
+        w.unaligned_access(addr, *size, true);
+        w.write(", ");
+        write_src(w, src);
+        w.write(")");
+    } else {
+        write_expr(w, dest);
+        w.write(" = ");
+        write_src(w, src);
     }
 }
 
@@ -1235,6 +1281,10 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         }
         HlilExpr::Const(v) => {
             w.write(&format_c_integer_literal(*v));
+        }
+        HlilExpr::Deref { addr, size } if misaligned(addr, *size) => {
+            w.unaligned_access(addr, *size, false);
+            w.write(")");
         }
         HlilExpr::Deref { addr, size } => {
             // Emit a typed C dereference: *((T*)(addr)). This compiles under

@@ -481,10 +481,11 @@ impl BranchCalls {
                 })
                 && let [MlilStmt::Assign { src, .. }] = inst.stmts.as_mut_slice()
             {
-                let load = match src {
-                    MlilExpr::Cast { operand, .. } => operand.as_mut(),
-                    _ => src,
-                };
+                // Keep both casts of a signed load into an AArch64 W register.
+                let mut load = src;
+                while let MlilExpr::Cast { operand, .. } = load {
+                    load = operand.as_mut();
+                }
                 if matches!(load, MlilExpr::Load { .. }) {
                     let mut expr = MlilExpr::Var(SsaVar {
                         name: stack_input(slot),
