@@ -11,10 +11,15 @@ struct Page {
     address: u64,
 }
 
+enum Transfer {
+    Single(u64),
+    Pair(u64),
+}
+
 struct Reference {
     producer: u64,
     xref: Xref,
-    size: u64,
+    transfer: Transfer,
 }
 
 #[derive(Default)]
@@ -34,7 +39,7 @@ impl Pages {
         let word = order.read_u32(&insn.bytes);
         let rd = (word & 31) as usize;
         let rn = ((word >> 5) & 31) as usize;
-        let imm = u64::from((word >> 10) & 0xfff);
+        let imm = i64::from((word >> 10) & 0xfff);
         let base = self.registers[rn];
 
         match mnemonic {
@@ -57,7 +62,13 @@ impl Pages {
                 } else {
                     imm << 12
                 };
-                self.record(base, insn.address, offset, 1, XrefType::DataRead);
+                self.record(
+                    base,
+                    insn.address,
+                    offset,
+                    Transfer::Single(1),
+                    XrefType::DataRead,
+                );
                 self.registers[rd] = None;
             }
             // The unsigned-offset form scales imm12 by the transfer size.
@@ -80,7 +91,50 @@ impl Pages {
                     }
                     XrefType::DataRead
                 };
-                self.record(base, insn.address, imm * size, size, kind);
+                self.record(
+                    base,
+                    insn.address,
+                    imm * size,
+                    Transfer::Single(size as u64),
+                    kind,
+                );
+            }
+            // Signed-offset pairs only. Both elements use the original base.
+            "ldp" | "stp" if word & 0x3b80_0000 == 0x2900_0000 => {
+                let vector = word & (1 << 26) != 0;
+                let size = match (vector, word >> 30) {
+                    (_, 0) => 4,
+                    (false, 2) | (true, 1) => 8,
+                    (true, 2) => 16,
+                    _ => {
+                        self.registers.fill(None);
+                        return;
+                    }
+                };
+                let rt2 = ((word >> 10) & 31) as usize;
+                let kind = if mnemonic == "ldp" {
+                    // Coincident load destinations are constrained unpredictable.
+                    if rd == rt2 {
+                        self.registers.fill(None);
+                        return;
+                    }
+                    if !vector {
+                        self.registers[rd] = None;
+                        self.registers[rt2] = None;
+                    }
+                    XrefType::DataRead
+                } else {
+                    XrefType::DataWrite
+                };
+                // Sign-extend imm7 (bits 21:15) before scaling.
+                let displacement = i64::from(((word << 10) as i32) >> 25) * size;
+                self.record(
+                    base,
+                    insn.address,
+                    displacement,
+                    Transfer::Pair(size as u64),
+                    kind,
+                );
             }
             "nop" | "cmp" | "cmn" | "tst" => {}
             // Single GPR destinations, including writes through a W alias.
@@ -95,12 +149,12 @@ impl Pages {
         &mut self,
         base: Option<Page>,
         consumer: u64,
-        offset: u64,
-        size: u64,
+        offset: i64,
+        transfer: Transfer,
         xref_type: XrefType,
     ) {
         if let Some(page) = base
-            && let Some(address) = page.address.checked_add(offset)
+            && let Some(address) = page.address.checked_add_signed(offset)
         {
             self.references.push(Reference {
                 producer: page.site,
@@ -109,7 +163,7 @@ impl Pages {
                     to_address: address,
                     xref_type,
                 },
-                size,
+                transfer,
             });
         }
     }
@@ -134,7 +188,7 @@ impl Pages {
         for Reference {
             producer,
             xref,
-            size,
+            transfer,
         } in self.references
         {
             if targets
@@ -144,25 +198,49 @@ impl Pages {
             {
                 continue;
             }
-            let Some(segment) = memory.segment_at(xref.to_address) else {
-                continue;
+            let size = match transfer {
+                Transfer::Single(size) | Transfer::Pair(size) => size,
             };
-            let offset = xref.to_address - segment.start;
-            if offset
-                .checked_add(size)
-                .is_none_or(|end| end > segment.size || end > segment.data.len() as u64)
-            {
+            if !mapped(memory, xref.to_address, size) {
                 continue;
             }
-            out.push(xref);
-            // Overwriting a string does not use its previous contents.
-            if xref.xref_type == XrefType::DataRead && strings.contains(&xref.to_address) {
-                out.push(Xref {
-                    xref_type: XrefType::StringRef,
+            // Publish both references together. Adjacent elements can live
+            // in different segments, but neither may be partially mapped.
+            let second = if let Transfer::Pair(_) = transfer {
+                let Some(next) = xref.to_address.checked_add(size) else {
+                    continue;
+                };
+                if !mapped(memory, next, size) {
+                    continue;
+                }
+                Some(next)
+            } else {
+                None
+            };
+            for address in std::iter::once(xref.to_address).chain(second) {
+                let element = Xref {
+                    to_address: address,
                     ..xref
-                });
+                };
+                out.push(element);
+                // Overwriting a string does not use its previous contents.
+                if element.xref_type == XrefType::DataRead && strings.contains(&address) {
+                    out.push(Xref {
+                        xref_type: XrefType::StringRef,
+                        ..element
+                    });
+                }
             }
         }
         out[start..].sort_by_key(|x| x.from_address);
     }
+}
+
+fn mapped(memory: &MemoryMap, address: u64, size: u64) -> bool {
+    let Some(segment) = memory.segment_at(address) else {
+        return false;
+    };
+    (address - segment.start)
+        .checked_add(size)
+        .is_some_and(|end| end <= segment.size && end <= segment.data.len() as u64)
 }

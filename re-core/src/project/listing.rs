@@ -1,6 +1,6 @@
 //! Analyst decisions live alongside discovery results. Addresses are half-open.
 use super::{Project, UndoCommand};
-use crate::analysis::xrefs::{Xref, collect_range_xrefs};
+use crate::analysis::xrefs::{Xref, collect_range_xrefs, function_ranges};
 use crate::{
     Error, Result,
     analysis::functions::{CallingConvention, Function},
@@ -451,14 +451,7 @@ impl Project {
             );
         }
         let mut ranges = vec![];
-        for (&start, f) in &self.functions.functions {
-            let next = self
-                .functions
-                .functions
-                .range((Excluded(start), Unbounded))
-                .next()
-                .map_or(start.saturating_add(65536), |(&a, _)| a);
-            let end = next.min(f.end_address.unwrap_or(next));
+        for (start, end) in function_ranges(&self.functions) {
             let mut addr = start;
             while addr < end {
                 let (stop, kind) = self.listing.span(addr, end);

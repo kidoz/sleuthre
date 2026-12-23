@@ -35,6 +35,24 @@ impl Default for XrefManager {
     }
 }
 
+/// Use the same function boundaries for initial analysis and listing edits.
+pub(crate) fn function_ranges(
+    functions: &crate::analysis::functions::FunctionManager,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut entries = functions.functions.iter().peekable();
+    std::iter::from_fn(move || {
+        let (&start, function) = entries.next()?;
+        // Only use the fallback when the last function has no known end.
+        let end = match (function.end_address, entries.peek().copied()) {
+            (Some(end), Some((&next, _))) => end.min(next),
+            (Some(end), None) => end,
+            (None, Some((&next, _))) => next,
+            (None, None) => start.saturating_add(0x10000),
+        };
+        Some((start, end))
+    })
+}
+
 impl XrefManager {
     pub fn new() -> Self {
         Self {
@@ -93,24 +111,7 @@ impl XrefManager {
         functions: &crate::analysis::functions::FunctionManager,
         strings: &[crate::analysis::strings::DiscoveredString],
     ) -> Result<()> {
-        let func_starts: Vec<u64> = functions.functions.keys().copied().collect();
-        let ranges: Vec<(u64, u64)> = func_starts
-            .iter()
-            .enumerate()
-            .map(|(idx, &start_addr)| {
-                let end_boundary = func_starts
-                    .get(idx + 1)
-                    .copied()
-                    .unwrap_or(start_addr.saturating_add(0x10000));
-                (
-                    start_addr,
-                    functions.functions[&start_addr]
-                        .end_address
-                        .map_or(end_boundary, |end| end.min(end_boundary)),
-                )
-            })
-            .collect();
-
+        let ranges: Vec<_> = function_ranges(functions).collect();
         self.scan_ranges(memory, disasm, &ranges, strings)
     }
 

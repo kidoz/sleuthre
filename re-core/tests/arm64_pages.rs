@@ -89,12 +89,20 @@ fn scan(p: &mut Project) {
 }
 
 fn check(refs: &XrefManager, site: u64, target: u64, kinds: &[XrefType]) {
+    let expected: Vec<_> = kinds.iter().map(|&kind| (target, kind)).collect();
+    check_targets(refs, site, &expected);
+}
+
+fn check_targets(refs: &XrefManager, site: u64, expected: &[(u64, XrefType)]) {
     let outgoing = &refs.from_address_xrefs[&site];
-    assert_eq!(outgoing.len(), kinds.len());
-    for (xref, &kind) in outgoing.iter().zip(kinds) {
+    assert_eq!(outgoing.len(), expected.len());
+    for &(target, kind) in expected {
         assert_eq!(
-            (xref.from_address, xref.to_address, xref.xref_type),
-            (site, target, kind)
+            outgoing
+                .iter()
+                .filter(|x| (x.from_address, x.to_address, x.xref_type) == (site, target, kind))
+                .count(),
+            1
         );
         assert_eq!(
             refs.to_address_xrefs[&target]
@@ -168,6 +176,13 @@ fn page_offsets_use_the_producer_pc_and_transfer_width() {
 #[test]
 fn page_recovery_rejects_clobbers_joins_and_incomplete_transfers() {
     for words in [
+        vec![PAGE, 0xa9bf0520, LOAD], // pre-indexed STP
+        vec![PAGE, 0xa8c10520, LOAD], // post-indexed LDP
+        vec![PAGE, 0xa94007e0],       // SP base
+        vec![PAGE, 0xa9400120, LOAD], // LDP x0,x0 constrained unpredictable
+        vec![PAGE, 0x52800069, 0xa9400520],
+        vec![0x54000040, PAGE, 0xa9000520],
+        vec![PAGE, 0xa9400520, 0x17ffffff],
         vec![PAGE, 0xf8008d20, LOAD], // pre-indexed store
         vec![PAGE, 0xf8008520, LOAD], // post-indexed store
         vec![PAGE, 0xf8226920],       // register offset store
@@ -405,4 +420,176 @@ fn partial_stores_to_declared_globals_keep_their_width() {
         code.text
     );
     assert!(code.text.contains("total = arg0;"), "{}", code.text);
+}
+
+#[test]
+fn paired_references_survive_rescans_listing_edits_and_reopen() {
+    use XrefType::*;
+    // STP X9,X9 preserves X9. The string is the first element in one load
+    // and the second in another, but neither store should claim a string use.
+    let mut p = fixture(&[PAGE, 0xa9122529, 0xa9520520, 0xa9518520, 0xa9128520, RET]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 4);
+        check_targets(
+            &p.xrefs,
+            0x1004,
+            &[(0x3120, DataWrite), (0x3128, DataWrite)],
+        );
+        check_targets(
+            &p.xrefs,
+            0x1008,
+            &[(0x3120, DataRead), (0x3120, StringRef), (0x3128, DataRead)],
+        );
+        check_targets(
+            &p.xrefs,
+            0x100c,
+            &[(0x3118, DataRead), (0x3120, DataRead), (0x3120, StringRef)],
+        );
+        check_targets(
+            &p.xrefs,
+            0x1010,
+            &[(0x3128, DataWrite), (0x3130, DataWrite)],
+        );
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    let mut strings = XrefManager::new();
+    for _ in 0..2 {
+        strings
+            .scan_string_xrefs(
+                &p.memory_map,
+                &p.disassembler().unwrap(),
+                &p.functions,
+                &p.strings.strings,
+            )
+            .unwrap();
+    }
+    assert_eq!(strings.from_address_xrefs.len(), 2);
+    for site in [0x1008, 0x100c] {
+        check(&strings, site, 0x3120, &[StringRef]);
+    }
+    p.set_listing_kind(0x1004, 0x1008, ListingKind::Data)
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+
+    let path = std::env::temp_dir().join(format!("pairs_{}.slre", uuid::Uuid::new_v4()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    let reopened = Project::read_snapshot(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    verify(&reopened);
+}
+
+#[test]
+fn pairs_use_signed_element_offsets_and_require_both_elements() {
+    use XrefType::*;
+    for order in [Endianness::Little, Endianness::Big] {
+        for (word, first, width, kind) in [
+            (0x29600520, 0x2f00, 4, DataRead),   // w0,w1,#-256
+            (0x291f8520, 0x30fc, 4, DataWrite),  // w0,w1,#252
+            (0xa9600520, 0x2e00, 8, DataRead),   // x0,x1,#-512
+            (0xa91ffd3f, 0x31f8, 8, DataWrite),  // xzr,xzr,#504
+            (0x2d5f8520, 0x30fc, 4, DataRead),   // s0,s1,#252
+            (0x6d200520, 0x2e00, 8, DataWrite),  // d0,d1,#-512
+            (0xad600520, 0x2c00, 16, DataRead),  // q0,q1,#-1024
+            (0xad1f8520, 0x33f0, 16, DataWrite), // q0,q1,#1008
+        ] {
+            let words = [0xd0ffffe9, word];
+            let mut p = image(0x5ffc, &words, first, width * 2, order);
+            scan(&mut p);
+            check_targets(
+                &p.xrefs,
+                0x6000,
+                &[(first, kind), (first + width as u64, kind)],
+            );
+            for (base, len) in [(first, 2 * width - 1), (first + width as u64, width)] {
+                let mut short = image(0x5ffc, &words, base, len, order);
+                scan(&mut short);
+                assert!(short.xrefs.from_address_xrefs.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_loads_invalidate_both_integer_destinations_only() {
+    use XrefType::*;
+    for (word, first, width) in [
+        (0xa9528529, 0x3128, 8), // x9,x1
+        (0xa952a521, 0x3128, 8), // x1,x9
+        (0x29500529, 0x3080, 4), // w9,w1
+        (0x29502521, 0x3080, 4), // w1,w9
+    ] {
+        let p = fixture(&[PAGE, word, ADD, RET]);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+        check_targets(
+            &p.xrefs,
+            0x1004,
+            &[(first, DataRead), (first + width, DataRead)],
+        );
+    }
+    let p = fixture(&[PAGE, 0xad498529, LOAD, RET]); // q9,q1
+    check_targets(&p.xrefs, 0x1004, &[(0x3130, DataRead), (0x3140, DataRead)]);
+    check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+}
+
+#[test]
+fn pairs_can_straddle_adjacent_segments_but_never_wrap() {
+    let mut p = image(
+        0x1000,
+        &[PAGE, 0xa97f8520, 0xa93f8520],
+        0x2ff8,
+        8,
+        Endianness::Little,
+    );
+    p.memory_map
+        .add_segment(MemorySegment {
+            name: "next".into(),
+            start: 0x3000,
+            size: 8,
+            data: vec![0; 8],
+            permissions: Permissions::READ,
+        })
+        .unwrap();
+    scan(&mut p);
+    for (site, kind) in [(0x1004, XrefType::DataRead), (0x1008, XrefType::DataWrite)] {
+        check_targets(&p.xrefs, site, &[(0x2ff8, kind), (0x3000, kind)]);
+    }
+    // Page zero minus 512 must not turn into a high address.
+    let mut p = image(
+        0x2000,
+        &[0xd0ffffe9, 0xa9600520],
+        u64::MAX - 511,
+        16,
+        Endianness::Little,
+    );
+    scan(&mut p);
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn explicit_function_end_keeps_pairs_across_the_fallback_limit() {
+    // The consumer begins exactly at the 64 KiB limit for an unknown end.
+    let mut words = vec![0xd503201f; 0x4000 - 1];
+    words.extend([PAGE, 0xa9400520, RET]);
+    let mut p = image(0x1000, &words, 0x12000, 16, Endianness::Little);
+    scan(&mut p);
+    check_targets(
+        &p.xrefs,
+        0x11000,
+        &[(0x12000, XrefType::DataRead), (0x12008, XrefType::DataRead)],
+    );
+    p.set_listing_kind(0x1004, 0x1008, ListingKind::Data)
+        .unwrap();
+    assert_eq!(p.xrefs.from_address_xrefs[&0x11000].len(), 2);
+    p.undo().unwrap();
+    p.functions.functions.get_mut(&0x1000).unwrap().end_address = None;
+    scan(&mut p);
+    assert!(p.xrefs.from_address_xrefs.is_empty());
 }

@@ -112,6 +112,15 @@ str  w0, [x9, #0x130]
   produces a `DataWrite`. The scanner scales the offset by the transfer width,
   including byte, halfword and [SIMD/FP stores](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_fpsimd.html).
   Storing X9 or W9 leaves the page in X9 available to later instructions.
+- [`LDP`](https://www.scs.stanford.edu/~zyedidia/arm64/ldp_gen.html) and
+  [`STP`](https://www.scs.stanford.edu/~zyedidia/arm64/stp_gen.html) with a
+  signed offset produce two `DataRead` or two `DataWrite` references at the
+  same instruction. The encoded offset counts elements of 4, 8 or 16 bytes,
+  including [SIMD/FP loads](https://www.scs.stanford.edu/~zyedidia/arm64/ldp_fpsimd.html)
+  and [stores](https://www.scs.stanford.edu/~zyedidia/arm64/stp_fpsimd.html).
+  For example, `ldp x9, x0, [x9, #0x128]` reads `0x3128` and `0x3130` using
+  the original X9. Tracking X9 ends after the load. The scanner skips loads
+  with identical destinations.
 - Only a `DataRead` that exactly matches a discovered string also produces a
   `StringRef`. Overwriting the string gives no evidence that the function used
   its text.
@@ -120,12 +129,18 @@ The decompiler can use known global and import names for resolved addresses.
 For integer stores, it shows the width of the write when the destination is
 an address or when the write covers only part of a declared variable.
 
-A target must fit in a mapped segment, including the whole transfer for
-loads and stores.
+Each element must fit in a mapped segment. A pair can span two adjacent
+segments if each holds a complete element. If either element is missing or
+truncated, the scanner omits both references.
+
 Tracking stops at function boundaries, gaps, control transfers, unknown effects
 and writes to the page register or its W alias. The scanner rejects a pair when
 a direct branch in the scanned range could bypass the page definition. Register
 offsets and transfers with base writeback are outside this recovery.
+
+Initial analysis and listing edits honor the recorded function end and stop
+at the next function entry if it comes first. The scanner uses a 64 KiB limit
+only for the last function when its end is unknown.
 
 Rerun analysis with string and cross-reference scanning enabled to refresh a
 saved project's references.
