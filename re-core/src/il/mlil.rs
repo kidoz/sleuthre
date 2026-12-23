@@ -591,21 +591,43 @@ fn rename_uses(expr: &mut MlilExpr, current: &HashMap<String, u32>) {
     }
 }
 
+// A paired load's second address is (base + displacement) + element size.
+// Keep both additions checked rather than folding arbitrary wrapping arithmetic.
+fn constant_load_address(addr: &MlilExpr, size: u8) -> Option<u64> {
+    fn addition(expr: &MlilExpr) -> Option<(&MlilExpr, u64)> {
+        let MlilExpr::BinOp {
+            op: BinOp::Add,
+            left,
+            right,
+        } = expr
+        else {
+            return None;
+        };
+        let MlilExpr::Const(offset) = right.as_ref() else {
+            return None;
+        };
+        Some((left, *offset))
+    }
+    let (left, offset) = addition(addr)?;
+    let base = match left {
+        MlilExpr::Const(base) => *base,
+        _ if offset == u64::from(size) => {
+            let (MlilExpr::Const(base), displacement) = addition(left)? else {
+                return None;
+            };
+            base.checked_add_signed(displacement as i64)?
+        }
+        _ => return None,
+    };
+    base.checked_add_signed(offset as i64)
+}
+
 /// Constant folding: simplify expressions with known constant operands.
 pub fn fold_constants(expr: &MlilExpr) -> MlilExpr {
     match expr {
         // A propagated page plus a load displacement can name a global or
         // import slot. Fold the address only, preserving the memory read.
-        MlilExpr::Load { addr, size }
-            if let MlilExpr::BinOp {
-                op: BinOp::Add,
-                left,
-                right,
-            } = addr.as_ref()
-                && let (MlilExpr::Const(base), MlilExpr::Const(offset)) =
-                    (left.as_ref(), right.as_ref())
-                && let Some(address) = base.checked_add(*offset) =>
-        {
+        MlilExpr::Load { addr, size } if let Some(address) = constant_load_address(addr, *size) => {
             MlilExpr::Load {
                 addr: Box::new(MlilExpr::Const(address)),
                 size: *size,

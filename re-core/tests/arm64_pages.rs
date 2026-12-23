@@ -307,6 +307,11 @@ fn page_symbols_in_decompiled_output() {
     use re_core::il::hlil::AnnotationKind;
 
     for (consumer, expected, target) in [
+        (0xa9528520, "return *((uint64_t *)(external_item));", 0x3128),
+        (0xa9528121, "return *((uint64_t *)(counter));", 0x3130),
+        (0xa9528129, "return *((uint64_t *)(counter));", 0x3130), // LDP x9,x0,[x9,#0x128]
+        (0xa9128520, "*((uint64_t *)(external_item)) = arg0;", 0x3128),
+        (0xa9128520, "*((uint64_t *)(counter)) = arg1;", 0x3130),
         (0x3904c120, "*((uint8_t *)(counter)) = arg0;", 0x3130),
         (0x79026120, "*((uint16_t *)(counter)) = arg0;", 0x3130),
         (0xb9013120, "*((uint32_t *)(counter)) = arg0;", 0x3130),

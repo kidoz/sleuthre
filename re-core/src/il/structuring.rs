@@ -3228,12 +3228,12 @@ pub(crate) fn decompile_with_calls(
     resolve_symbols(&mut hlil_stmts, symbols);
 
     // 2b. Resolve global variables from TypeManager
-    // STR also accepts floating-point and vector sources. Retain the
+    // STR and STP also accept floating-point and vector sources. Retain the
     // integer width only when the original instruction used a GPR.
     let mut integer_stores = HashSet::new();
     if arch == crate::arch::Architecture::Arm64 {
         for ins in instructions {
-            if matches!(ins.mnemonic.as_str(), "str" | "strb" | "strh")
+            if matches!(ins.mnemonic.as_str(), "str" | "strb" | "strh" | "stp")
                 && let Some((reg, _)) = ins.op_str.split_once(',')
                 && (matches!(reg, "fp" | "lr") || crate::disasm::arm64::gp_bits(reg).is_some())
             {

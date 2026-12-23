@@ -402,7 +402,8 @@ fn parse_arm64_immediate(s: &str) -> Option<u64> {
 /// (`[base], #imm`) forms. Callers append the writeback as a `SetReg` after
 /// the access — without it, every ARM64 prologue/epilogue leaves `sp`
 /// untouched and stack tracking is wrong for the whole function.
-struct MemAccess {
+struct MemAccess<'a> {
+    base: &'a str,
     addr: ExprId,
     /// `(base register, new base value)` to assign after the access.
     writeback: Option<(String, ExprId)>,
@@ -411,11 +412,11 @@ struct MemAccess {
 /// Parse a memory operand like `[x1]`, `[x1, #16]`, `[x1, x2]`, `[x1, #16]!`,
 /// `[x1], #16`. Slicing is checked: the operand text derives from untrusted
 /// bytes, and a `[`-led operand with no `]` must not panic.
-fn parse_mem_access(func: &mut LlilFunction, op: &str) -> MemAccess {
+fn parse_mem_access<'a>(func: &mut LlilFunction, op: &'a str) -> MemAccess<'a> {
     let op = op.trim();
     let bracket_end = op.find(']').unwrap_or(op.len());
     let inner = op.get(1..bracket_end).unwrap_or("");
-    let base_str = inner.split(',').next().unwrap_or("").trim().to_string();
+    let base_str = inner.split(',').next().unwrap_or("").trim();
     let addr = parse_mem_inner(func, inner);
     let after = op.get(bracket_end + 1..).unwrap_or("").trim();
 
@@ -423,8 +424,9 @@ fn parse_mem_access(func: &mut LlilFunction, op: &str) -> MemAccess {
     // new base value.
     if after.starts_with('!') && !base_str.is_empty() {
         return MemAccess {
+            base: base_str,
             addr,
-            writeback: Some((base_str, addr)),
+            writeback: Some((base_str.to_string(), addr)),
         };
     }
     // Post-index `[base], #imm`: access at base, then base += imm.
@@ -432,15 +434,17 @@ fn parse_mem_access(func: &mut LlilFunction, op: &str) -> MemAccess {
         && let Some(imm) = parse_arm64_immediate(rest.trim())
         && !base_str.is_empty()
     {
-        let base = func.reg(&base_str);
+        let base = func.reg(base_str);
         let off = func.const_val(imm);
         let updated = func.binop(BinOp::Add, base, off);
         return MemAccess {
+            base: base_str,
             addr,
-            writeback: Some((base_str, updated)),
+            writeback: Some((base_str.to_string(), updated)),
         };
     }
     MemAccess {
+        base: base_str,
         addr,
         writeback: None,
     }
@@ -1320,8 +1324,8 @@ fn lift_ldp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
     }
     let dest1 = ops[0].trim();
     let dest2 = ops[1].trim();
-    // LDP with coincident targets has no reliable scalar result.
-    if dest1 == dest2 && scalar_bits(dest1).is_some() {
+    // LDP with coincident targets has no reliable result.
+    if dest1 == dest2 {
         return Vec::new();
     }
     let mem_str = ops[2].trim();
@@ -1354,6 +1358,16 @@ fn lift_ldp(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
                 src: transfer_value(func, dest2, load2),
             },
         ];
+        // Both loads address memory through the old base. When the first
+        // destination aliases it, emit that assignment last so sequential
+        // register versioning cannot use its result for the second load.
+        let base = access.base;
+        if access.writeback.is_none()
+            && (dest1 == base
+                || conditions::register_mask(dest1) & conditions::register_mask(base) != 0)
+        {
+            stmts.swap(0, 1);
+        }
         stmts.extend(writeback_stmt(access.writeback));
         stmts
     } else {
