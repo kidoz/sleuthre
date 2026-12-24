@@ -753,6 +753,11 @@ impl super::State<'_> {
                 |id, width| self.read_scalar(abi, il, site, id, width, report.as_deref_mut());
             match il.exprs.get(operand)? {
                 E::Reg(_) | E::Load { .. } => return read(operand, bits),
+                // A scalar literal comes from the constant pool, not an ABI input.
+                E::UnaryOp {
+                    op: UnaryOp::FloatFromBits { bits: width },
+                    ..
+                } if *width == bits => {}
                 E::Select([predicate, yes, no]) => {
                     read(*yes, bits)?;
                     read(*no, bits)?;
