@@ -669,7 +669,7 @@ impl super::State<'_> {
                     right,
                 } if site.1 > 0 => {
                     // ADDS, SUBS and ANDS emit the flag write before the result.
-                    // A standalone W-register ADD also truncates to 32 bits,
+                    // A W-register ADD or SUB also truncates to 32 bits,
                     // but supplies no predicate evidence for the signature.
                     if let Some(r) = report {
                         self.predicate_integer(abi, il, site, left, bits, r);

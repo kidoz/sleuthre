@@ -330,15 +330,19 @@ fn unique_stack_writes_survive_branches_and_loop_backedges() {
     .into_iter()
     .flat_map(u32::to_le_bytes)
     .collect::<Vec<_>>();
-    // ADD W0, W2, #1 truncates the result without defining flags. Reanalysis
-    // must not infer a new signature from the truncation.
-    let mut arm_imm = arm.clone();
-    arm_imm[20..24].copy_from_slice(&0x11000440u32.to_le_bytes());
+    // ADD and SUB W0, W2, #1 truncate the result without defining flags.
+    // Reanalysis must not infer a new signature from the truncation.
+    let arm_imm = |word: u32| {
+        let mut bytes = arm.clone();
+        bytes[20..24].copy_from_slice(&word.to_le_bytes());
+        bytes
+    };
     for (arch, bytes, read) in [
         (Architecture::X86_64, loops, 11),
         (Architecture::X86_64, branch, 11),
+        (Architecture::Arm64, arm_imm(0x11000440), 12),
+        (Architecture::Arm64, arm_imm(0x51000440), 12),
         (Architecture::Arm64, arm, 12),
-        (Architecture::Arm64, arm_imm, 12),
     ] {
         let mut p = sample(arch, bytes);
         let before = code(&mut p);
