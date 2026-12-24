@@ -1502,7 +1502,7 @@ fn literal_references_survive_branch_targets_rescans_and_listing_edits() {
     assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1004));
 }
 
-fn analyze_literal(p: &mut Project) {
+fn analyze_transfers(p: &mut Project) {
     use re_core::analysis::pipeline::{AnalysisConfig, reanalyze_with_cancellation};
     let config = AnalysisConfig {
         discover_functions: false,
@@ -1530,7 +1530,7 @@ fn literal_loads_preserve_integer_width_and_scalar_precision() {
         ),
     ] {
         let mut p = fixture(&[word, RET]);
-        analyze_literal(&mut p);
+        analyze_transfers(&mut p);
         let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
         assert!(code.text.contains(expected), "{word:x} {}", code.text);
         assert!(
@@ -1558,8 +1558,143 @@ fn a_declared_floating_literal_is_already_typed() {
                 location: VariableLocation::Address(0x3130),
             },
         );
-        analyze_literal(&mut p);
+        analyze_transfers(&mut p);
         let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
         assert!(code.text.contains("return factor;"), "{}", code.text);
     }
+}
+
+#[test]
+fn vector_literal_and_indirect_loads_return_all_sixteen_bytes() {
+    use re_core::il::hlil::AnnotationKind;
+
+    for (words, address) in [
+        (vec![0x9c010980, RET], "counter"),       // ldr q0, literal
+        (vec![PAGE, 0x3dc04d20, RET], "counter"), // ldr q0,[x9,#0x130]
+        (vec![0x3dc00400, RET], "arg0 + 0x10"),   // ldr q0,[x0,#16]
+    ] {
+        let mut p = fixture(&words);
+        analyze_transfers(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text.contains("sleuthre_vec128 example("),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text.contains(&format!(
+                "return sleuthre_load_v128((uintptr_t)({address}));"
+            )),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text
+                .contains("memcpy(&value, (const void *)addr, sizeof(value));")
+        );
+        if address == "counter" {
+            assert!(code.annotations.iter().any(|a| matches!(
+                a.kind,
+                AnnotationKind::Global(0x3130)
+            ) && code.text.get(a.start..a.end)
+                == Some("counter")));
+        }
+    }
+}
+
+#[test]
+fn vector_stores_keep_vector_inputs_and_temporaries() {
+    let mut p = fixture(&[0x3d800000, RET]); // str q0,[x0]
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text
+            .contains("void example(int64_t arg0, sleuthre_vec128 q0)"),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.text
+            .contains("sleuthre_store_v128((uintptr_t)(arg0), q0);")
+    );
+    assert!(
+        code.text
+            .contains("memcpy((void *)addr, &value, sizeof(value));")
+    );
+
+    for (words, copies) in [
+        (vec![0x3dc0001f, 0x3d80003f, RET], 1),      // q31
+        (vec![0x3cc10400, 0x3c810420, RET], 1),      // post-indexed q0
+        (vec![0xad400801, 0xad000821, RET], 2),      // paired q1, q2
+        (vec![ADR, 0x3cdff123, 0x3c801123, RET], 1), // overlapping unaligned addresses
+    ] {
+        let mut p = fixture(&words);
+        analyze_transfers(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains("void example("), "{}", code.text);
+        assert_eq!(
+            code.text.matches("sleuthre_vec128 q").count(),
+            copies,
+            "{}",
+            code.text
+        );
+        assert_eq!(
+            code.text.matches("sleuthre_load_v128((uintptr_t)").count(),
+            copies
+        );
+        assert_eq!(
+            code.text.matches("sleuthre_store_v128((uintptr_t)").count(),
+            copies
+        );
+        assert!(!code.text.contains("->field_"));
+    }
+}
+
+#[test]
+fn vector_copies_use_addresses_of_declared_globals() {
+    use re_core::types::{PrimitiveType, TypeRef, VariableInfo, VariableLocation};
+    let mut p = fixture(&[PAGE, 0x3dc04921, 0x3d804d21, RET]);
+    for (address, name) in [(0x3120, "src_bytes"), (0x3130, "dst_bytes")] {
+        p.types.global_variables.insert(
+            address,
+            VariableInfo {
+                name: name.into(),
+                type_ref: TypeRef::Array {
+                    element: Box::new(TypeRef::Primitive(PrimitiveType::U8)),
+                    count: 16,
+                },
+                location: VariableLocation::Address(address),
+            },
+        );
+    }
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text
+            .contains("q1 = sleuthre_load_v128((uintptr_t)(&src_bytes));"),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.text
+            .contains("sleuthre_store_v128((uintptr_t)(&dst_bytes), q1);"),
+        "{}",
+        code.text
+    );
+}
+
+#[test]
+fn vector_spill_and_reload_keep_a_full_width_stack_slot() {
+    // sub sp,sp,#32; str q0,[sp,#16]; ldr q0,[sp,#16]; add sp,sp,#32; ret
+    let mut p = fixture(&[0xd10083ff, 0x3d8007e0, 0x3dc007e0, 0x910083ff, RET]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text
+            .contains("sleuthre_vec128 example(sleuthre_vec128 q0)"),
+        "{}",
+        code.text
+    );
+    assert!(code.text.contains("sleuthre_vec128 var_s10;"));
+    assert!(code.text.contains("var_s10 = q0;"));
+    assert!(code.text.contains("return var_s10;"));
 }

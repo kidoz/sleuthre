@@ -280,7 +280,11 @@ fn extract_arm_frame_accesses(
         }
 
         if found_offset {
-            let size: u64 = if op.contains('w') { 4 } else { 8 };
+            let size: u64 = match op.split(',').next().unwrap_or("").trim().as_bytes().first() {
+                Some(b'q') => 16,
+                Some(b'w') => 4,
+                _ => 8,
+            };
 
             // Add first variable
             vars.entry((base, offset)).or_insert(StackVariable {
@@ -294,7 +298,9 @@ fn extract_arm_frame_accesses(
 
             // Handle Pair Load/Store (ldp/stp) - implies second variable at offset + size
             if mnemonic == "ldp" || mnemonic == "stp" {
-                let offset2 = offset + size as i64;
+                let Some(offset2) = offset.checked_add(size as i64) else {
+                    return;
+                };
                 vars.entry((base, offset2)).or_insert(StackVariable {
                     offset: offset2,
                     size,

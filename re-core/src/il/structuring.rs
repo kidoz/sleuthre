@@ -281,6 +281,9 @@ fn analyze_function_signature(
         .iter()
         .map(|v| match &v.debug_type {
             Some(ty) => (ty.clone(), v.name.clone()),
+            None if arch == crate::arch::Architecture::Arm64 && v.size == 16 => {
+                (hlil::VEC128.into(), v.name.clone())
+            }
             None => (format!("{}", v.type_hint), v.name.clone()),
         })
         .collect();
@@ -523,6 +526,53 @@ fn collect_reads_from_expr(expr: &MlilExpr) -> Vec<String> {
     }
 }
 
+// A leaf ending with a load into the short-vector return register can
+// supply a 128-bit result. Do not guess across a call or control-flow join.
+fn returns_q0_load(mlil: &MlilFunction) -> bool {
+    let mut stmts = mlil.instructions.iter().flat_map(|i| &i.stmts).rev();
+    if !matches!(stmts.next(), Some(MlilStmt::Return)) {
+        return false;
+    }
+    // Stack cleanup and NOPs disappear before return folding.
+    let last = stmts.find(|s| {
+        !matches!(s, MlilStmt::Nop)
+            && !matches!(s, MlilStmt::Assign { dest, .. } if dest.name == "sp")
+    });
+    matches!(last, Some(MlilStmt::Assign { dest, src: MlilExpr::Load { size: 16, .. } }) if dest.name == "q0")
+        && stmts.all(|s| {
+            matches!(
+                s,
+                MlilStmt::Assign { .. } | MlilStmt::Store { .. } | MlilStmt::Nop
+            )
+        })
+}
+
+// Use actual memory transfers to identify vector inputs and SSA temporaries.
+// The scalar type inference pass has no 128-bit integer type.
+fn type_vector_transfers(mlil: &MlilFunction, info: &mut DecompileInfo) {
+    let mut vectors = HashSet::new();
+    for stmt in mlil.instructions.iter().flat_map(|i| &i.stmts) {
+        let reg = match stmt {
+            MlilStmt::Assign {
+                dest,
+                src: MlilExpr::Load { size: 16, .. },
+            } => dest,
+            MlilStmt::Store {
+                value: MlilExpr::Var(src),
+                size: 16,
+                ..
+            } => src,
+            _ => continue,
+        };
+        vectors.insert(hlil::pretty_var_name(reg));
+    }
+    for (ty, name) in info.params.iter_mut().chain(&mut info.locals) {
+        if vectors.contains(name) {
+            *ty = hlil::VEC128.into();
+        }
+    }
+}
+
 /// Detect whether the function returns a value by looking for assignments to
 /// the calling convention's return register (rax/eax on x86_64, x0 on ARM64,
 /// r0 on ARM32, a0 on RISC-V) just before a Return statement. A special
@@ -570,6 +620,19 @@ fn find_return_assign(
     // Check the same instruction first, then walk backwards up to 3 instructions.
     let start = ret_idx.saturating_sub(3);
     for i in (start..=ret_idx).rev() {
+        // The extra GPR assignment of a vector transfer is base writeback.
+        if matches!(
+            insts[i].stmts.first(),
+            Some(
+                MlilStmt::Store { size: 16, .. }
+                    | MlilStmt::Assign {
+                        src: MlilExpr::Load { size: 16, .. },
+                        ..
+                    }
+            )
+        ) {
+            continue;
+        }
         for stmt in insts[i].stmts.iter().rev() {
             if matches!(stmt, MlilStmt::Call { .. } | MlilStmt::Unimplemented { .. }) {
                 return None;
@@ -1619,9 +1682,10 @@ fn resolve_globals_in_stmt(
             };
             // Only a whole-object store may become a plain assignment.
             // A symbol denotes an address, a declared variable denotes its value.
-            let dest = if integer_store
-                && matches!(*size, 1 | 2 | 4 | 8)
-                && variable.is_none_or(|v| types.size_of(&v.type_ref) != usize::from(*size))
+            let dest = if *size == 16
+                || integer_store
+                    && matches!(*size, 1 | 2 | 4 | 8)
+                    && variable.is_none_or(|v| types.size_of(&v.type_ref) != usize::from(*size))
             {
                 let pointer = if variable.is_some() {
                     HlilExpr::AddrOf(Box::new(addr.clone()))
@@ -1721,7 +1785,7 @@ fn resolve_globals_in_expr(expr: &mut HlilExpr, types: &TypeManager) {
             if let HlilExpr::Global(address, _) = addr.as_ref()
                 && let Some(variable) = types.global_variables.get(address)
             {
-                if types.size_of(&variable.type_ref) == usize::from(*size) {
+                if *size != 16 && types.size_of(&variable.type_ref) == usize::from(*size) {
                     *expr = *addr.clone();
                 } else {
                     // A partial load reads bytes at the object's address.
@@ -3154,10 +3218,15 @@ pub(crate) fn decompile_with_calls(
     let explicit_returns = branch_calls
         .as_ref()
         .is_some_and(|plan| plan.covers_returns(&mlil));
-    let fp_return = type_info
-        .and_then(|ti| ti.signature.as_ref())
+    let signature = type_info.and_then(|ti| ti.signature.as_ref());
+    let vector_return = arch == crate::arch::Architecture::Arm64
+        && signature.is_none()
+        && !explicit_returns
+        && returns_q0_load(&mlil);
+    let fp_return = signature
         .and_then(|sig| float_bits(&sig.return_type))
-        .and_then(|bits| resolve_abi(arch, cc)?.float_register(0, bits));
+        .and_then(|bits| resolve_abi(arch, cc)?.float_register(0, bits))
+        .or(vector_return.then_some("q0"));
     let return_regs = fp_return.map_or_else(|| abi_return_regs(arch, cc), |r| vec![r.to_owned()]);
     flow.recover_flag_results(&mut mlil, fp_return.is_none());
     crate::il::mlil::eliminate_unused_definitions(&mut mlil, !explicit_returns, fp_return);
@@ -3172,6 +3241,9 @@ pub(crate) fn decompile_with_calls(
         types,
         cc,
     );
+    if vector_return {
+        info.return_type = hlil::VEC128.into();
+    }
     let accumulator = return_regs.first().and_then(|reg| {
         if flow.joined_return(reg) {
             return Some((hlil::register_display_name(reg), false));
@@ -3409,6 +3481,9 @@ pub(crate) fn decompile_with_calls(
         }
     }
     info.locals.extend(ssa_locals);
+    if arch == crate::arch::Architecture::Arm64 {
+        type_vector_transfers(&mlil, &mut info);
+    }
 
     hlil::render_with_origins(name, &hlil_stmts, &info, types, origins, calls, expressions)
 }
@@ -3892,7 +3967,9 @@ fn fold_field_accesses_stmt(
         HlilStmt::Store { addr, value, size } => {
             fold_field_accesses_expr(addr, type_info, inferred_types, types, struct_ptrs);
             fold_field_accesses_expr(value, type_info, inferred_types, types, struct_ptrs);
-            if let Some(dest) = typed_access(addr, *size, inferred_types, types) {
+            if *size != 16
+                && let Some(dest) = typed_access(addr, *size, inferred_types, types)
+            {
                 *stmt = HlilStmt::Assign {
                     dest,
                     src: value.clone(),
@@ -3972,6 +4049,10 @@ fn fold_field_accesses_expr(
     match expr {
         HlilExpr::Deref { addr, size } => {
             fold_field_accesses_expr(addr, type_info, inferred_types, types, struct_ptrs);
+            // A 16-byte copy may span multiple fields. Keep its byte address.
+            if *size == 16 {
+                return;
+            }
             if let Some(access) = typed_access(addr, *size, inferred_types, types) {
                 *expr = access;
                 return;

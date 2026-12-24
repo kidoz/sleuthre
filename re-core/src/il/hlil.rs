@@ -9,6 +9,20 @@ use crate::il::llil::{
 use crate::il::mlil::{MlilExpr, SsaVar};
 use std::fmt;
 
+pub(super) const VEC128: &str = "sleuthre_vec128";
+// Use a native short vector for the AArch64 argument and return convention.
+// Other C compilers can still copy the opaque 16-byte object.
+const VEC128_DECLARATION: &str = "#ifndef SLEUTHRE_VEC128_DEFINED
+#define SLEUTHRE_VEC128_DEFINED
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint8_t sleuthre_vec128 __attribute__((vector_size(16)));
+#else
+typedef struct { uint8_t bytes[16]; } sleuthre_vec128;
+#endif
+#endif
+
+";
+
 /// A high-level expression used in pseudocode.
 #[derive(Debug, Clone)]
 pub enum HlilExpr {
@@ -277,6 +291,7 @@ struct SourceWriter {
     path: u64,
     helpers_at: usize,
     needs_math: bool,
+    needs_vec128: bool,
     helpers: std::collections::BTreeMap<String, String>,
 }
 
@@ -292,6 +307,7 @@ impl SourceWriter {
             path: 0,
             helpers_at: 0,
             needs_math: false,
+            needs_vec128: false,
             helpers: Default::default(),
         }
     }
@@ -329,8 +345,13 @@ impl SourceWriter {
 
     fn finish(mut self) -> DecompiledCode {
         // Expression-only displays have no header or function body.
-        if self.helpers_at != 0 && (self.needs_math || !self.helpers.is_empty()) {
+        if self.helpers_at != 0
+            && (self.needs_math || self.needs_vec128 || !self.helpers.is_empty())
+        {
             let mut helpers = String::new();
+            if self.needs_vec128 {
+                helpers.push_str(VEC128_DECLARATION);
+            }
             if self.needs_math {
                 helpers.push_str("#include <math.h>\n\n");
             }
@@ -346,15 +367,19 @@ impl SourceWriter {
         self.code
     }
 
-    // A typed pointer dereference at an odd address can be undefined in C.
-    // Copy the exact bytes for a statically known misaligned address.
-    fn unaligned_access(&mut self, addr: &HlilExpr, size: u8, store: bool) {
+    // A vector access may have any alignment. Copy the full object, as
+    // for a statically known misaligned integer access.
+    fn copy_access(&mut self, addr: &HlilExpr, size: u8, store: bool) {
         let bits = size * 8;
         let op = if store { "store" } else { "load" };
-        let name = format!("sleuthre_{op}_u{bits}");
+        let (name, ty) = if size == 16 {
+            self.needs_vec128 = true;
+            (format!("sleuthre_{op}_v128"), VEC128.to_owned())
+        } else {
+            (format!("sleuthre_{op}_u{bits}"), format!("uint{bits}_t"))
+        };
         self.helpers.entry(name.clone()).or_insert_with(|| {
             let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
-            let ty = format!("uint{bits}_t");
             let function = if store {
                 format!("void {name}(uintptr_t addr, {ty} value) {{\n    memcpy((void *)addr, &value, sizeof(value));\n}}")
             } else {
@@ -718,6 +743,12 @@ pub(super) fn render_with_origins(
     expressions: super::origins::Expressions,
 ) -> DecompiledCode {
     let mut w = SourceWriter::new();
+    w.needs_vec128 = info.return_type == VEC128
+        || info
+            .params
+            .iter()
+            .chain(&info.locals)
+            .any(|(ty, _)| ty == VEC128);
     w.call_origins = origins;
     w.expressions = expressions;
     for (&a, p) in calls {
@@ -1004,6 +1035,16 @@ fn write_stmt(w: &mut SourceWriter, stmt: &HlilStmt) {
             write_assignment(w, dest, src, write_mapped);
             w.write(";\n");
         }
+        HlilStmt::Store {
+            addr,
+            value,
+            size: 16,
+        } => {
+            w.copy_access(addr, 16, true);
+            w.write(", ");
+            write_mapped(w, value);
+            w.write(");\n");
+        }
         HlilStmt::Store { addr, value, .. } => {
             w.write("*");
             write_expr_prec(w, addr, 10);
@@ -1178,10 +1219,13 @@ fn write_stmt_inline(w: &mut SourceWriter, stmt: &HlilStmt) {
     }
 }
 
-fn misaligned(addr: &HlilExpr, size: u8) -> bool {
+fn needs_copy(addr: &HlilExpr, size: u8) -> bool {
+    if size == 16 {
+        return true;
+    }
     let address = match addr {
         HlilExpr::Const(a) | HlilExpr::Global(a, _) => *a,
-        HlilExpr::AddrOf(inner) => return misaligned(inner, size),
+        HlilExpr::AddrOf(inner) => return needs_copy(inner, size),
         _ => return false,
     };
     matches!(size, 2 | 4 | 8) && !address.is_multiple_of(u64::from(size))
@@ -1194,9 +1238,9 @@ fn write_assignment(
     write_src: fn(&mut SourceWriter, &HlilExpr),
 ) {
     if let HlilExpr::Deref { addr, size } = dest
-        && misaligned(addr, *size)
+        && needs_copy(addr, *size)
     {
-        w.unaligned_access(addr, *size, true);
+        w.copy_access(addr, *size, true);
         w.write(", ");
         write_src(w, src);
         w.write(")");
@@ -1282,8 +1326,8 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         HlilExpr::Const(v) => {
             w.write(&format_c_integer_literal(*v));
         }
-        HlilExpr::Deref { addr, size } if misaligned(addr, *size) => {
-            w.unaligned_access(addr, *size, false);
+        HlilExpr::Deref { addr, size } if needs_copy(addr, *size) => {
+            w.copy_access(addr, *size, false);
             w.write(")");
         }
         HlilExpr::Deref { addr, size } => {

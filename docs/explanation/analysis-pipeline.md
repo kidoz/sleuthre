@@ -111,6 +111,24 @@ The decompiler preserves the bit pattern of single- and double-precision
 literals. A declared global of the matching floating-point type can be
 used directly.
 
+## AArch64 128-bit transfers
+
+The decompiler represents a Q register as a 16-byte `sleuthre_vec128` value.
+For example, `ldr q1, [x0]` followed by `str q1, [x1]` produces a load
+into a temporary followed by a store of that temporary. Each helper uses
+`memcpy` to transfer exactly 16 bytes. This preserves the original bytes
+even when the addresses are unaligned or the source and destination overlap.
+A paired load or store transfers two separate 16-byte values.
+
+With GCC or Clang, the generated C uses a native byte vector for the
+[AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
+The fallback for other compilers is a 16-byte struct for copying data.
+Its calling convention can differ from a native vector's.
+
+When a straight-line leaf function has no known signature and ends with
+a load into Q0, the decompiler treats Q0 as a possible vector return.
+A store from Q0 alone does not establish a return type.
+
 ## AArch64 page-relative data references
 
 The scanner tracks two ways to form an address relative to the program
