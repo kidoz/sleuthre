@@ -179,7 +179,7 @@ impl XrefManager {
         strings: &[crate::analysis::strings::DiscoveredString],
     ) -> Result<()> {
         // Reuse the range scanner so the string-only API observes the
-        // same page definitions, joins and function boundaries.
+        // same address definitions, joins and function boundaries.
         if strings.is_empty() {
             return Ok(());
         }
@@ -359,7 +359,7 @@ pub(crate) fn collect_range_xrefs(
     out: &mut Vec<Xref>,
 ) {
     let first = out.len();
-    let mut pages = None;
+    let mut pc_relative = None;
     let mut addr = start;
     while addr < end {
         let insn = match disasm.disassemble_one_fast(memory, addr) {
@@ -372,10 +372,10 @@ pub(crate) fn collect_range_xrefs(
         }
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
 
-        if disasm.arch == Architecture::Arm64 && mnemonic == "adrp" {
-            pages.get_or_insert_with(arm64::Pages::default);
+        if disasm.arch == Architecture::Arm64 && matches!(mnemonic.as_ref(), "adr" | "adrp") {
+            pc_relative.get_or_insert_with(arm64::PcRelativeAddresses::default);
         }
-        if let Some(tracker) = &mut pages {
+        if let Some(tracker) = &mut pc_relative {
             tracker.observe(&insn, &mnemonic, disasm.endianness);
         }
 
@@ -459,7 +459,7 @@ pub(crate) fn collect_range_xrefs(
         // after their first return; the walk is already bounded by `end`.
         addr += insn.bytes.len() as u64;
     }
-    if let Some(tracker) = pages {
+    if let Some(tracker) = pc_relative {
         tracker.finish(memory, string_addrs, out, first);
     }
 }

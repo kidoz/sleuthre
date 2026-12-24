@@ -10,6 +10,7 @@ use re_core::{
     project::{ListingKind, Project},
 };
 
+const ADR: u32 = 0x10010909; // adr x9, +0x2120
 const PAGE: u32 = 0xd0000009; // adrp x9, +2 pages
 const NEXT_PAGE: u32 = 0xf0000009; // adrp x9, +3 pages
 const SUB: u32 = 0xd13b812a; // sub x10,x9,#0xee0
@@ -1240,4 +1241,167 @@ fn subtraction_requires_a_known_base_and_unflagged_64_bit_immediate_form() {
                 .all(|x| x.xref_type == XrefType::Jump)
         );
     }
+}
+
+#[test]
+fn adr_tracks_exact_addresses_through_copies_and_arithmetic() {
+    use XrefType::*;
+    let mut p = fixture(&[
+        ADR, COPY, 0x9100414a, // add x10,x10,#16
+        0xd100214a, // sub x10,x10,#8
+        0xf9000540, // str x0,[x10,#8]
+        0xa9408121, // ldp x1,x0,[x9,#8]
+        0xf9400129, // ldr x9,[x9] overwrites only the original
+        0xf9400129, READ_SLOT, RET,
+    ]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 7);
+        check(&p.xrefs, 0x1000, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1008, 0x3130, &[DataRead]);
+        check(&p.xrefs, 0x100c, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x1010, 0x3130, &[DataWrite]);
+        check_targets(&p.xrefs, 0x1014, &[(0x3128, DataRead), (0x3130, DataRead)]);
+        check(&p.xrefs, 0x1018, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1020, 0x3130, &[DataRead]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    let mut strings = XrefManager::new();
+    for _ in 0..2 {
+        strings
+            .scan_string_xrefs(
+                &p.memory_map,
+                &p.disassembler().unwrap(),
+                &p.functions,
+                &p.strings.strings,
+            )
+            .unwrap();
+    }
+    assert_eq!(strings.from_address_xrefs.len(), 2);
+    for site in [0x1000, 0x1018] {
+        check(&strings, site, 0x3120, &[StringRef]);
+    }
+    p.set_listing_kind(0x1000, 0x1004, ListingKind::Data)
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn adr_uses_signed_byte_offsets_from_the_instruction_pc() {
+    use XrefType::*;
+    for order in [Endianness::Little, Endianness::Big] {
+        for (pc, word, target) in [
+            (0x5ffc, 0x30fe8929, 0x3121),               // -0x2edb
+            (0x10_0120, 0x10800009, 0x120),             // -2^20
+            (0x1_0000_1004, 0x707fffe9, 0x1_0010_1003), // 2^20 - 1
+        ] {
+            let mut p = image(
+                pc,
+                &[word, 0xb85ff120, 0xb81ff120, RET],
+                target - 1,
+                4,
+                order,
+            );
+            scan(&mut p);
+            check(&p.xrefs, pc, target, &[DataRead]);
+            check(&p.xrefs, pc + 4, target - 1, &[DataRead]);
+            check(&p.xrefs, pc + 8, target - 1, &[DataWrite]);
+        }
+    }
+}
+
+#[test]
+fn adr_validates_the_address_and_each_transfer_independently() {
+    // ADR points outside the segment. LDUR X0,[X9,#-8] needs all eight bytes.
+    for size in [7, 8] {
+        let mut p = image(
+            0x1000,
+            &[0x10010949, 0xf85f8120, RET],
+            0x3120,
+            size,
+            Endianness::Little,
+        );
+        scan(&mut p);
+        if size == 8 {
+            assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+            check(&p.xrefs, 0x1004, 0x3120, &[XrefType::DataRead]);
+        } else {
+            assert!(p.xrefs.from_address_xrefs.is_empty());
+        }
+    }
+    for (pc, word, wrapped) in [
+        (0x1000, 0x10ff0009, u64::MAX - 0xfff), // -0x2000
+        (u64::MAX - 0xfff, 0x10008009, 0),      // +0x1000
+    ] {
+        let mut p = image(
+            pc,
+            &[word, COPY, READ_SLOT, RET],
+            wrapped,
+            16,
+            Endianness::Little,
+        );
+        scan(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+    }
+    let p = fixture(&[0x1001091f, 0xf94007e0, RET]); // ADR XZR, then load via SP
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn a_branch_can_bypass_an_adr_use_but_never_the_direct_reference() {
+    use XrefType::*;
+    // The branch jumps over ADR to MOV. The direct address remains valid.
+    let p = fixture(&[0x54000040, 0x100108e9, COPY, READ_SLOT, RET]);
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 2);
+    check(&p.xrefs, 0x1000, 0x1008, &[Jump]);
+    check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+    // A branch back to the ADR itself re-establishes the base.
+    let p = fixture(&[ADR, COPY, READ_SLOT, 0x17fffffd]);
+    check(&p.xrefs, 0x1000, 0x3120, &[DataRead, StringRef]);
+    check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+    check(&p.xrefs, 0x100c, 0x1000, &[Jump]);
+}
+
+#[test]
+fn adr_replaces_an_existing_page_and_stops_at_function_boundaries() {
+    use re_core::il::hlil::AnnotationKind;
+    use re_core::project::FunctionChange;
+
+    let mut p = fixture(&[PAGE, 0x100108e9, COPY, READ_SLOT, RET]);
+    check(
+        &p.xrefs,
+        0x1004,
+        0x3120,
+        &[XrefType::DataRead, XrefType::StringRef],
+    );
+    check(&p.xrefs, 0x100c, 0x3128, &[XrefType::DataRead]);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("return *((uint64_t *)(external_item));"),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.annotations
+            .iter()
+            .any(|a| matches!(a.kind, AnnotationKind::Global(0x3128)))
+    );
+
+    p.edit_function(0x1000, FunctionChange::Split(0x1008))
+        .unwrap();
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+    check(
+        &p.xrefs,
+        0x1004,
+        0x3120,
+        &[XrefType::DataRead, XrefType::StringRef],
+    );
+    p.undo().unwrap();
+    check(&p.xrefs, 0x100c, 0x3128, &[XrefType::DataRead]);
 }

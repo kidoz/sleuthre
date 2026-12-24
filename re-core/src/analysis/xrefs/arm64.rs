@@ -1,4 +1,4 @@
-//! Page-relative address formation inside a straight-line AArch64 code range.
+//! PC-relative address formation inside a straight-line AArch64 code range.
 use super::{Xref, XrefType};
 use crate::arch::Endianness;
 use crate::disasm::Instruction;
@@ -6,8 +6,8 @@ use crate::memory::MemoryMap;
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
-struct PageAddress {
-    // Keep the original ADRP site through ADD, SUB and MOV so a branch into
+struct TrackedAddress {
+    // Keep the ADR or ADRP site through ADD, SUB and MOV so a branch into
     // any part of the address calculation invalidates the final use.
     site: u64,
     address: u64,
@@ -25,14 +25,14 @@ struct Reference {
 }
 
 #[derive(Default)]
-pub(super) struct Pages {
-    // Slot 31 stays empty. ADRP XZR discards the result and an SP base
-    // never refers to the page held in another register.
-    registers: [Option<PageAddress>; 32],
+pub(super) struct PcRelativeAddresses {
+    // Slot 31 stays empty. Writes to XZR are discarded and an SP base
+    // never refers to the address held in another register.
+    registers: [Option<TrackedAddress>; 32],
     references: Vec<Reference>,
 }
 
-impl Pages {
+impl PcRelativeAddresses {
     pub(super) fn observe(&mut self, insn: &Instruction, mnemonic: &str, order: Endianness) {
         if insn.bytes.len() != 4 || !insn.address.is_multiple_of(4) {
             self.registers.fill(None);
@@ -47,7 +47,7 @@ impl Pages {
         let base = self.registers[rn];
         let resolve = |offset| {
             let base = base?;
-            Some(PageAddress {
+            Some(TrackedAddress {
                 site: base.site,
                 address: base.address.checked_add_signed(offset)?,
             })
@@ -55,17 +55,33 @@ impl Pages {
 
         let operation = crate::disasm::arm64::transfer_mnemonic(mnemonic);
         match operation {
-            "adrp" if rd != 31 => {
-                // immhi:immlo is a signed 21-bit page count relative to
-                // the page containing this instruction, even at PC+0xffc.
+            "adr" | "adrp" => {
+                if rd == 31 {
+                    return;
+                }
+                // Both encode a signed 21-bit immhi:immlo. ADR counts bytes
+                // from the instruction, ADRP counts pages from its page.
                 let raw = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3);
-                let pages = ((raw << 11) as i32) >> 11;
-                self.registers[rd] = (insn.address & !0xfff)
-                    .checked_add_signed(i64::from(pages) << 12)
-                    .map(|address| PageAddress {
-                        site: insn.address,
-                        address,
-                    });
+                let offset = i64::from(((raw << 11) as i32) >> 11);
+                let address = if operation == "adr" {
+                    insn.address.checked_add_signed(offset)
+                } else {
+                    (insn.address & !0xfff).checked_add_signed(offset << 12)
+                };
+                let target = address.map(|address| TrackedAddress {
+                    site: insn.address,
+                    address,
+                });
+                self.registers[rd] = target;
+                // ADR names the exact address even if there is no later use.
+                if operation == "adr" {
+                    self.record(
+                        target,
+                        insn.address,
+                        Transfer::Single(1),
+                        XrefType::DataRead,
+                    );
+                }
             }
             // MOV Xd, Xm is ORR Xd, XZR, Xm with no shift. Only Rd and
             // Rm vary. Copy the original definition without a memory access.
@@ -115,7 +131,7 @@ impl Pages {
                     return;
                 };
                 let kind = if matches!(operation, "str" | "strb" | "strh") {
-                    // Rt is a source. Even STR X9, [X9] preserves the page.
+                    // Rt is a source. Even STR X9, [X9] preserves the base.
                     XrefType::DataWrite
                 } else {
                     if !vector {
@@ -168,8 +184,8 @@ impl Pages {
             }
             "nop" | "cmp" | "cmn" | "tst" => {}
             // Single GPR destinations, including writes through a W alias.
-            "adr" | "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "mov"
-            | "movz" | "movk" | "movn" => self.registers[rd] = None,
+            "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "mov" | "movz"
+            | "movk" | "movn" => self.registers[rd] = None,
             // Calls, branches, writeback and unknown side effects are barriers.
             _ => self.registers.fill(None),
         }
@@ -177,12 +193,12 @@ impl Pages {
 
     fn record(
         &mut self,
-        target: Option<PageAddress>,
+        target: Option<TrackedAddress>,
         consumer: u64,
         transfer: Transfer,
         xref_type: XrefType,
     ) {
-        if let Some(PageAddress { site, address }) = target {
+        if let Some(TrackedAddress { site, address }) = target {
             self.references.push(Reference {
                 producer: site,
                 xref: Xref {
@@ -218,10 +234,12 @@ impl Pages {
             transfer,
         } in self.references
         {
-            if targets
-                .range(producer + 1..=xref.from_address)
-                .next()
-                .is_some()
+            // A direct ADR reference has no intervening instructions.
+            if producer < xref.from_address
+                && targets
+                    .range(producer + 1..=xref.from_address)
+                    .next()
+                    .is_some()
             {
                 continue;
             }

@@ -89,11 +89,20 @@ cross-reference scanning enabled and save the project to refresh the stored inde
 
 ## AArch64 page-relative data references
 
-The scanner tracks [`ADRP`](https://www.scs.stanford.edu/~zyedidia/arm64/adrp.html)
-within straight-line code. A 64-bit immediate `ADD` or `SUB` can adjust a page
-address in place or put the result in another X register. A register `MOV` can copy
-either the original page or an adjusted address. For example, with the first
-instruction at `0x1000`, X9 holds `0x3000` and both X10 and X11 hold `0x3120`.
+The scanner tracks two ways to form an address relative to the program
+counter in straight-line code.
+
+- [`ADR`](https://www.scs.stanford.edu/~zyedidia/arm64/adr.html) adds a signed
+  byte offset to the address of the instruction. A mapped target gets a
+  `DataRead` for navigation, even if no instruction later reads it.
+- [`ADRP`](https://www.scs.stanford.edu/~zyedidia/arm64/adrp.html) adds a
+  signed page offset to the start of the instruction's 4 KiB page. The
+  scanner waits for a later use before recording a reference.
+
+A 64-bit immediate `ADD` or `SUB` can adjust either address in place or put
+the result in another X register. A register `MOV` can copy the original
+or adjusted address. For example, with the first instruction at `0x1000`,
+X9 holds `0x3000` and both X10 and X11 hold `0x3120`.
 
 ```asm
 adrp x9, 0x3000
@@ -108,6 +117,10 @@ The `ADD` at `0x1004` has a navigation reference to `0x3120`. The `MOV` at
 `0x100c` reads `0x3128` and the `STR` at `0x1010` writes `0x3130`. Each
 reference is checked separately. An unmapped intermediate address can still
 lead to a fully mapped access. Overflow or underflow discards the derived address.
+
+Replacing the first two instructions with `adr x10, 0x3120` at `0x1000`
+uses a byte offset of `0x2120`. The navigation reference now comes from the
+`ADR` itself. The load and store still access `0x3128` and `0x3130`.
 
 - [`ADD` immediate](https://www.scs.stanford.edu/~zyedidia/arm64/add_addsub_imm.html)
   and [`SUB` immediate](https://www.scs.stanford.edu/~zyedidia/arm64/sub_addsub_imm.html)
@@ -127,7 +140,7 @@ lead to a fully mapped access. Overflow or underflow discards the derived addres
 - [`STR` unsigned offset](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_gen.html)
   produces a `DataWrite`. The scanner scales the offset by the transfer width,
   including byte, halfword and [SIMD/FP stores](https://www.scs.stanford.edu/~zyedidia/arm64/str_imm_fpsimd.html).
-  Storing X9 or W9 leaves the page in X9 available to later instructions.
+  Storing X9 or W9 leaves the address in X9 available to later instructions.
 - [`LDUR`](https://www.scs.stanford.edu/~zyedidia/arm64/ldur_gen.html) and
   [`STUR`](https://www.scs.stanford.edu/~zyedidia/arm64/stur_gen.html) use a
   signed offset from −256 to +255 bytes, independent of the transfer width.
@@ -164,9 +177,10 @@ Tracking stops at function boundaries, gaps, control transfers and unknown
 effects. Overwriting an X register or its W alias invalidates that register's
 address. Copies already computed in other registers remain valid. The scanner
 rejects a use if a direct branch in the scanned range could bypass the original
-`ADRP` or a subsequent `ADD`, `SUB` or `MOV`. It does not propagate addresses
-through flag-setting arithmetic, W registers, SP, register offsets or base
-writeback.
+`ADR` or `ADRP` or a subsequent `ADD`, `SUB` or `MOV`. A branch to the address
+calculation itself still executes that instruction. The scanner does not
+propagate addresses through flag-setting arithmetic, W registers, SP,
+register offsets or base writeback.
 
 Initial analysis and listing edits honor the recorded function end and stop
 at the next function entry if it comes first. The scanner uses a 64 KiB limit
