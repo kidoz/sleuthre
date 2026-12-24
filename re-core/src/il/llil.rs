@@ -360,6 +360,10 @@ pub enum RoundingMode {
 pub enum UnaryOp {
     Not,
     Neg,
+    /// Interpret a binary32 or binary64 bit pattern without numeric conversion.
+    FloatFromBits {
+        bits: u8,
+    },
     /// Convert a scalar double to single precision, rounding the value.
     ToFloat,
     /// Widen a scalar single to double precision.

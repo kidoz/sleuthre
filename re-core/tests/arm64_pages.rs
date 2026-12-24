@@ -1501,3 +1501,65 @@ fn literal_references_survive_branch_targets_rescans_and_listing_edits() {
     p.redo().unwrap();
     assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1004));
 }
+
+fn analyze_literal(p: &mut Project) {
+    use re_core::analysis::pipeline::{AnalysisConfig, reanalyze_with_cancellation};
+    let config = AnalysisConfig {
+        discover_functions: false,
+        recursive_descent: false,
+        run_analysis_passes: false,
+        ..Default::default()
+    };
+    reanalyze_with_cancellation(p, &config, None, |_| {}).unwrap();
+}
+
+#[test]
+fn literal_loads_preserve_integer_width_and_scalar_precision() {
+    use re_core::il::hlil::AnnotationKind;
+    for (word, expected) in [
+        (0x18010980, "return *((uint32_t *)(counter));"),
+        (0x58010980, "return *((uint64_t *)(counter));"),
+        (0x98010980, "return (int32_t)*((uint32_t *)(counter));"),
+        (
+            0x1c010980,
+            "return sleuthre_f32_from_bits(*((uint32_t *)(counter)));",
+        ),
+        (
+            0x5c010980,
+            "return sleuthre_f64_from_bits(*((uint64_t *)(counter)));",
+        ),
+    ] {
+        let mut p = fixture(&[word, RET]);
+        analyze_literal(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains(expected), "{word:x} {}", code.text);
+        assert!(
+            code.annotations
+                .iter()
+                .any(|a| matches!(a.kind, AnnotationKind::Global(0x3130)))
+        );
+    }
+}
+
+#[test]
+fn a_declared_floating_literal_is_already_typed() {
+    use re_core::types::{PrimitiveType, TypeRef, VariableInfo, VariableLocation};
+
+    for (word, ty) in [
+        (0x1c010980, PrimitiveType::F32),
+        (0x5c010980, PrimitiveType::F64),
+    ] {
+        let mut p = fixture(&[word, RET]);
+        p.types.global_variables.insert(
+            0x3130,
+            VariableInfo {
+                name: "factor".into(),
+                type_ref: TypeRef::Primitive(ty),
+                location: VariableLocation::Address(0x3130),
+            },
+        );
+        analyze_literal(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(code.text.contains("return factor;"), "{}", code.text);
+    }
+}

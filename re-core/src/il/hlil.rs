@@ -1497,6 +1497,17 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
                 write_child(w, operand, 11, false);
             };
             match *op {
+                UnaryOp::FloatFromBits { bits } => {
+                    let ty = if bits == 32 { "float" } else { "double" };
+                    let name = format!("sleuthre_f{bits}_from_bits");
+                    w.helpers.entry(name.clone()).or_insert_with(|| {
+                        let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+                        format!("#ifndef {guard}\n#define {guard}\n#include <string.h>\nstatic inline {ty} {name}(uint{bits}_t bits) {{\n    {ty} value;\n    memcpy(&value, &bits, sizeof(value));\n    return value;\n}}\n#endif\n\n")
+                    });
+                    w.write(&format!("{name}("));
+                    write_child(w, operand, 0, false);
+                    w.write(")");
+                }
                 UnaryOp::FromInt { integer, bits } => cast(w, integer, bits),
                 UnaryOp::FromFixed {
                     integer,

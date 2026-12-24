@@ -107,6 +107,10 @@ pointer stored there. A load into W9 or X9 invalidates a tracked address
 in X9. Loading S9, D9 or Q9 leaves X9 intact. A prefetch hint creates no
 read reference.
 
+The decompiler preserves the bit pattern of single- and double-precision
+literals. A declared global of the matching floating-point type can be
+used directly.
+
 ## AArch64 page-relative data references
 
 The scanner tracks two ways to form an address relative to the program

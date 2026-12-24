@@ -1734,7 +1734,18 @@ fn resolve_globals_in_expr(expr: &mut HlilExpr, types: &TypeManager) {
                 resolve_globals_in_expr(child, types)
             });
         }
-        HlilExpr::UnaryOp { operand, .. } => resolve_globals_in_expr(operand, types),
+        HlilExpr::UnaryOp { op, operand } => {
+            resolve_globals_in_expr(operand, types);
+            // A typed pool entry already supplies the floating value. Passing it
+            // to a bit conversion helper would first convert it to an integer.
+            if let crate::il::llil::UnaryOp::FloatFromBits { bits } = op
+                && let HlilExpr::Global(address, _) = operand.as_ref()
+                && let Some(variable) = types.global_variables.get(address)
+                && float_bits(&variable.type_ref) == Some(*bits)
+            {
+                *expr = *operand.clone();
+            }
+        }
         HlilExpr::Call { target, args } => {
             resolve_globals_in_expr(target, types);
             for arg in args {

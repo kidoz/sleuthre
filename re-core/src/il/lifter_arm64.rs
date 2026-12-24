@@ -1265,8 +1265,11 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
         size = reg_size(dest);
     }
 
-    // Parse memory operand
-    if mem_str.starts_with('[') {
+    let literal = !mem_str.starts_with('[');
+    let (addr, writeback) = if literal {
+        // Capstone prints the resolved address for a PC-relative literal.
+        (parse_operand(func, mem_str), None)
+    } else {
         // Reconstruct the full memory string including possible post-index parts
         let full_mem = if ops.len() > 2 {
             // Post-index: e.g. [x1], #16 was split as "[x1]", "#16"
@@ -1275,39 +1278,37 @@ fn lift_ldr(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
             mem_str.to_string()
         };
         let access = parse_mem_access(func, &full_mem);
-        let loaded = func.load(access.addr, size);
-        let mut loaded = transfer_value(func, dest, loaded);
-        if matches!(mn, "ldrsb" | "ldrsh" | "ldrsw") {
-            loaded = func.add_expr(LlilExpr::Sx {
-                bits: size * 8,
+        (access.addr, access.writeback)
+    };
+    let mut loaded = func.load(addr, size);
+    if literal && let Some(bits) = scalar_bits(dest) {
+        // Keep the pool entry's bit pattern when MLIL drops the register type.
+        loaded = func.add_expr(LlilExpr::UnaryOp {
+            op: UnaryOp::FloatFromBits { bits },
+            operand: loaded,
+        });
+    }
+    loaded = transfer_value(func, dest, loaded);
+    if matches!(mn, "ldrsb" | "ldrsh" | "ldrsw") {
+        loaded = func.add_expr(LlilExpr::Sx {
+            bits: size * 8,
+            operand: loaded,
+        });
+        // A W destination sign-extends to 32 bits and clears the high
+        // half of X. A direct signed cast alone would fill it with ones.
+        if dest.starts_with('w') {
+            loaded = func.add_expr(LlilExpr::Zx {
+                bits: 32,
                 operand: loaded,
             });
-            // A W destination sign-extends to 32 bits and clears the high
-            // half of X. A direct signed cast alone would fill it with ones.
-            if dest.starts_with('w') {
-                loaded = func.add_expr(LlilExpr::Zx {
-                    bits: 32,
-                    operand: loaded,
-                });
-            }
         }
-        let mut stmts = vec![LlilStmt::SetReg {
-            dest: dest.to_string(),
-            src: loaded,
-        }];
-        stmts.extend(writeback_stmt(access.writeback));
-        stmts
-    } else {
-        // PC-relative literal load — capstone prints the resolved address
-        // (`ldr x0, #0x4008`). The register receives the *value at* that
-        // address, not the address itself.
-        let addr = parse_operand(func, mem_str);
-        let loaded = func.load(addr, size);
-        vec![LlilStmt::SetReg {
-            dest: dest.to_string(),
-            src: loaded,
-        }]
     }
+    let mut stmts = vec![LlilStmt::SetReg {
+        dest: dest.to_string(),
+        src: loaded,
+    }];
+    stmts.extend(writeback_stmt(writeback));
+    stmts
 }
 
 fn lift_str(func: &mut LlilFunction, mn: &str, ops: &[&str]) -> Vec<LlilStmt> {
