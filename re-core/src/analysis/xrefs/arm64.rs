@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
 struct PageAddress {
-    // Keep the original ADRP site through ADD and MOV so a branch into
+    // Keep the original ADRP site through ADD, SUB and MOV so a branch into
     // any part of the address calculation invalidates the final use.
     site: u64,
     address: u64,
@@ -77,14 +77,15 @@ impl Pages {
             }
             // A SIMD destination is independent of the same-numbered X register.
             "mov" | "orr" if word & 0xbfe0_fc00 == 0x0ea0_1c00 => {}
-            // Only ADD Xd, Xn, #imm{, LSL #12} retains the full address.
-            "add" if word & 0xff80_0000 == 0x9100_0000 => {
+            // 64-bit ADD/SUB immediate without flags. Bit 30 selects
+            // subtraction and bit 22 scales the unsigned imm12 by 4096.
+            "add" | "sub" if word & 0xbf80_0000 == 0x9100_0000 => {
                 let offset = if word & (1 << 22) == 0 {
                     imm
                 } else {
                     imm << 12
                 };
-                let target = resolve(offset);
+                let target = resolve(if operation == "sub" { -offset } else { offset });
                 self.record(
                     target,
                     insn.address,

@@ -11,6 +11,8 @@ use re_core::{
 };
 
 const PAGE: u32 = 0xd0000009; // adrp x9, +2 pages
+const NEXT_PAGE: u32 = 0xf0000009; // adrp x9, +3 pages
+const SUB: u32 = 0xd13b812a; // sub x10,x9,#0xee0
 const ADD: u32 = 0x91048120; // add x0,x9,#0x120
 const LOAD: u32 = 0xf9409521; // ldr x1,[x9,#0x128]
 const BASE: u32 = 0x9104812a; // add x10,x9,#0x120
@@ -1125,4 +1127,114 @@ fn a_word_copy_truncates_a_derived_address_before_further_copies() {
         "{}",
         code.text
     );
+}
+
+#[test]
+fn subtraction_reaches_the_previous_page_and_survives_listing_edits() {
+    use XrefType::*;
+    let mut p = fixture(&[NEXT_PAGE, SUB, READ_SLOT, WRITE_COUNTER, RET]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 3);
+        check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x100c, 0x3130, &[DataWrite]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    p.set_listing_kind(0x1004, 0x1008, ListingKind::Data)
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn shifted_subtraction_preserves_the_page_through_copies_and_updates() {
+    use XrefType::*;
+    for order in [Endianness::Little, Endianness::Big] {
+        let words = [
+            NEXT_PAGE, COPY, 0xd140054a, // sub x10,x10,#1,lsl #12
+            0x9104c14a, // add x10,x10,#0x130
+            COPY_AGAIN, 0xd100414a, // sub x10,x10,#16
+            READ_SLOT, 0xf9000160, // str x0,[x11]
+            SUB,        // original X9 is still 0x4000
+            RET,
+        ];
+        // Only 0x3120 through 0x3137 are mapped. The SUB to 0x3000 still supplies the ADD.
+        let mut p = image(0x1000, &words, 0x3120, 24, order);
+        scan(&mut p);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 5);
+        check(&p.xrefs, 0x100c, 0x3130, &[DataRead]);
+        check(&p.xrefs, 0x1014, 0x3120, &[DataRead]);
+        check(&p.xrefs, 0x1018, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x101c, 0x3130, &[DataWrite]);
+        check(&p.xrefs, 0x1020, 0x3120, &[DataRead]);
+    }
+}
+
+#[test]
+fn subtraction_rejects_underflow_even_if_a_later_add_would_wrap_back() {
+    // 0x3000 - 0x4000 must invalidate X10 even though adding 0x4000
+    // would otherwise bring the address back into mapped memory.
+    for base in [0x3000, u64::MAX - 0xfff] {
+        let mut p = image(
+            0x1000,
+            &[
+                PAGE, COPY, 0xd140112a, READ_SLOT, 0x9140114a, READ_SLOT, RET,
+            ],
+            base,
+            16,
+            Endianness::Little,
+        );
+        scan(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+    }
+    // Subtracting exactly the page address can legitimately reach zero.
+    let mut p = image(
+        0x1000,
+        &[PAGE, 0xd1400d2a, READ_SLOT, RET],
+        0,
+        16,
+        Endianness::Little,
+    );
+    scan(&mut p);
+    check(&p.xrefs, 0x1004, 0, &[XrefType::DataRead]);
+    check(&p.xrefs, 0x1008, 8, &[XrefType::DataRead]);
+}
+
+#[test]
+fn subtraction_requires_a_known_base_and_unflagged_64_bit_immediate_form() {
+    for overwrite in [
+        0x513b812a, // sub w10,w9,#0xee0
+        0xf13b812a, // subs x10,x9,#0xee0
+        0xcb02012a, // sub x10,x9,x2
+        0xd13b810a, // sub x10,x8,#0xee0 (unknown source)
+        0xd13b83ea, // sub x10,sp,#0xee0
+    ] {
+        let p = fixture(&[NEXT_PAGE, SUB, overwrite, READ_SLOT, RET]);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 1, "{overwrite:x}");
+        check(
+            &p.xrefs,
+            0x1004,
+            0x3120,
+            &[XrefType::DataRead, XrefType::StringRef],
+        );
+    }
+    for words in [
+        [0x54000040, NEXT_PAGE, SUB, READ_SLOT], // branch into SUB
+        [NEXT_PAGE, SUB, READ_SLOT, 0x17fffffe], // back edge to SUB
+    ] {
+        let p = fixture(&words);
+        assert!(
+            p.xrefs
+                .from_address_xrefs
+                .values()
+                .flatten()
+                .all(|x| x.xref_type == XrefType::Jump)
+        );
+    }
 }
