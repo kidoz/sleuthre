@@ -113,6 +113,34 @@ impl PcRelativeAddresses {
                     self.registers[rd] = target;
                 }
             }
+            "ldr" | "ldrsw" if word & 0x3b00_0000 == 0x1800_0000 => {
+                // Literal loads use a signed imm19 in words, even for Q registers.
+                let offset = i64::from(((word << 8) as i32) >> 13) * 4;
+                let vector = word & (1 << 26) != 0;
+                let size = match (vector, word >> 30) {
+                    (_, 0) | (false, 2) => 4, // W, S or sign-extending LDRSW
+                    (_, 1) => 8,              // X or D
+                    (true, 2) => 16,          // Q
+                    _ => return,              // PRFM or reserved
+                };
+                if !vector {
+                    // The value in the pool is unknown, even when its address is mapped.
+                    self.registers[rd] = None;
+                }
+                let target =
+                    insn.address
+                        .checked_add_signed(offset)
+                        .map(|address| TrackedAddress {
+                            site: insn.address,
+                            address,
+                        });
+                self.record(
+                    target,
+                    insn.address,
+                    Transfer::Single(size),
+                    XrefType::DataRead,
+                );
+            }
             "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => {
                 let vector = word & (1 << 26) != 0;
                 let size = if vector && word & (1 << 23) != 0 {
@@ -126,7 +154,7 @@ impl PcRelativeAddresses {
                 } else if operation == mnemonic && word & 0x3b00_0000 == 0x3900_0000 {
                     imm * size
                 } else {
-                    // Literal, indexed and writeback forms are barriers.
+                    // Indexed and writeback forms are barriers.
                     self.registers.fill(None);
                     return;
                 };
@@ -234,7 +262,7 @@ impl PcRelativeAddresses {
             transfer,
         } in self.references
         {
-            // A direct ADR reference has no intervening instructions.
+            // ADR and literal loads have no intervening instructions.
             if producer < xref.from_address
                 && targets
                     .range(producer + 1..=xref.from_address)

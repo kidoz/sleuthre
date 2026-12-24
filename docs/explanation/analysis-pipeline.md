@@ -87,6 +87,26 @@ Indirect `BR` and `BLR` operands alone give no fixed destination.
 For a project saved before direct branch references were supported, rerun analysis with
 cross-reference scanning enabled and save the project to refresh the stored indexes.
 
+## AArch64 literal loads
+
+A literal load reads a constant pool entry directly. It needs no preceding
+`ADR` or `ADRP`. For example, an `LDR` at `0x1004` with a displacement of
+`0x2124` bytes reads from `0x3128`. The scanner adds the signed 19-bit
+offset, scaled by four, to the address of the load. It records a `DataRead`
+only when the entire entry is mapped and backed by bytes.
+
+| Instruction | Bytes read |
+| --- | ---: |
+| [`LDR Wt`](https://www.scs.stanford.edu/~zyedidia/arm64/ldr_lit_gen.html) or [`LDR St`](https://www.scs.stanford.edu/~zyedidia/arm64/ldr_lit_fpsimd.html) | 4 |
+| [`LDRSW Xt`](https://www.scs.stanford.edu/~zyedidia/arm64/ldrsw_lit.html) | 4, sign-extended to 64 bits |
+| `LDR Xt` or `LDR Dt` | 8 |
+| `LDR Qt` | 16 |
+
+The reference points to the entry itself. The scanner does not follow a
+pointer stored there. A load into W9 or X9 invalidates a tracked address
+in X9. Loading S9, D9 or Q9 leaves X9 intact. A prefetch hint creates no
+read reference.
+
 ## AArch64 page-relative data references
 
 The scanner tracks two ways to form an address relative to the program

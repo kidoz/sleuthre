@@ -372,7 +372,9 @@ pub(crate) fn collect_range_xrefs(
         }
         let mnemonic = crate::disasm::lower_text(&insn.mnemonic);
 
-        if disasm.arch == Architecture::Arm64 && matches!(mnemonic.as_ref(), "adr" | "adrp") {
+        if disasm.arch == Architecture::Arm64
+            && matches!(mnemonic.as_ref(), "adr" | "adrp" | "ldr" | "ldrsw")
+        {
             pc_relative.get_or_insert_with(arm64::PcRelativeAddresses::default);
         }
         if let Some(tracker) = &mut pc_relative {

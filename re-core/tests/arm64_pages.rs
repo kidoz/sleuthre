@@ -1405,3 +1405,99 @@ fn adr_replaces_an_existing_page_and_stops_at_function_boundaries() {
     p.undo().unwrap();
     check(&p.xrefs, 0x100c, 0x3128, &[XrefType::DataRead]);
 }
+
+#[test]
+fn literal_loads_require_the_full_pool_entry_in_both_byte_orders() {
+    for order in [Endianness::Little, Endianness::Big] {
+        for (word, size) in [
+            (0x18010980, 4),  // ldr w0
+            (0x58010980, 8),  // ldr x0
+            (0x98010980, 4),  // ldrsw x0
+            (0x1c010980, 4),  // ldr s0
+            (0x5c010980, 8),  // ldr d0
+            (0x9c010980, 16), // ldr q0
+            (0x5801099f, 8),  // ldr xzr still reads memory
+        ] {
+            let mut p = image(0x1000, &[word, RET], 0x3130, size, order);
+            scan(&mut p);
+            check(&p.xrefs, 0x1000, 0x3130, &[XrefType::DataRead]);
+            let mut short = image(0x1000, &[word, RET], 0x3130, size - 1, order);
+            scan(&mut short);
+            assert!(short.xrefs.from_address_xrefs.is_empty(), "{word:x}");
+        }
+    }
+    let p = fixture(&[0xd8010980, RET]); // PRFM is a prefetch hint
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn literal_offsets_are_signed_words_relative_to_the_load() {
+    for (pc, word, target) in [
+        (0x5ffc, 0x58fe8960, 0x3128),
+        (0x10_0120, 0x58800000, 0x120),             // -2^20 bytes
+        (0x1_0000_1004, 0x587fffe0, 0x1_0010_1000), // 2^20 - 4 bytes
+    ] {
+        let mut p = image(pc, &[word, RET], target, 8, Endianness::Little);
+        scan(&mut p);
+        check(&p.xrefs, pc, target, &[XrefType::DataRead]);
+    }
+    for (pc, word, wrapped) in [
+        (0x1000, 0x18ff0000, u64::MAX - 0xfff),
+        (u64::MAX - 0xfff, 0x18008000, 0),
+    ] {
+        let mut p = image(pc, &[word, RET], wrapped, 4, Endianness::Little);
+        scan(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+    }
+    let p = fixture(&[0x18000000, RET]); // offset zero reads the instruction itself
+    check(&p.xrefs, 0x1000, 0x1000, &[XrefType::DataRead]);
+}
+
+#[test]
+fn literal_loads_clobber_only_the_integer_destination() {
+    use XrefType::*;
+    for (word, preserves_x9) in [
+        (0x180108e9, false), // w9
+        (0x580108e9, false), // x9
+        (0x980108e9, false), // ldrsw x9
+        (0x1c0108e9, true),  // s9
+        (0x5c0108e9, true),  // d9
+        (0x9c0108e9, true),  // q9
+        (0x580108ea, true),  // x10
+    ] {
+        let p = fixture(&[PAGE, word, LOAD, RET]);
+        check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+        if preserves_x9 {
+            check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+        } else {
+            assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1008));
+        }
+    }
+    // Even an unmapped literal overwrites the destination.
+    let p = fixture(&[PAGE, 0x58002009, LOAD, RET]);
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+}
+
+#[test]
+fn literal_references_survive_branch_targets_rescans_and_listing_edits() {
+    use XrefType::*;
+    let mut p = fixture(&[0x54000020, 0x580108e0, 0x58010900, 0x58010920, RET]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 4);
+        check(&p.xrefs, 0x1000, 0x1004, &[Jump]);
+        check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x100c, 0x3130, &[DataRead]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    p.set_listing_kind(0x1004, 0x1008, ListingKind::Data)
+        .unwrap();
+    assert!(!p.xrefs.to_address_xrefs.contains_key(&0x3120));
+    check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1004));
+}
