@@ -937,3 +937,41 @@ fn derived_base_can_be_unmapped_but_must_not_wrap() {
         }
     }
 }
+
+#[test]
+fn decompiled_addresses_respect_the_add_destination_width() {
+    use re_core::il::hlil::AnnotationKind;
+
+    let pc = 0x1_0000_1000;
+    for (add, expected) in [(BASE, 0x1_0000_3128), (0x1104812a, 0x3128)] {
+        let mut p = image(
+            pc,
+            &[PAGE, add, READ_SLOT, RET],
+            0x1_0000_3000,
+            0x200,
+            Endianness::Little,
+        );
+        for (address, name) in [(0x1_0000_3128, "wide"), (0x3128, "narrow")] {
+            p.symbols.push(Symbol {
+                name: name.into(),
+                address,
+                size: 8,
+                kind: SymbolKind::Object,
+            });
+        }
+        scan(&mut p);
+        if add == BASE {
+            check(&p.xrefs, pc + 8, expected, &[XrefType::DataRead]);
+        } else {
+            assert!(p.xrefs.from_address_xrefs.is_empty());
+        }
+        let code = p.decompile_at(&p.disassembler().unwrap(), pc).unwrap();
+        assert!(
+            code.annotations
+                .iter()
+                .any(|a| matches!(a.kind,AnnotationKind::Global(address) if address==expected)),
+            "{}",
+            code.text
+        );
+    }
+}

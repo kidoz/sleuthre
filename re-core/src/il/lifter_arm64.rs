@@ -1158,12 +1158,30 @@ fn lift_movn(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
 }
 
 fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str]) -> Vec<LlilStmt> {
+    // Wd and Xd share an SSA name. Use unsigned 32-bit arithmetic for
+    // ADD Wd, Wn, #imm and discard any carry before a later Xd use.
+    let binary = |func: &mut LlilFunction, left, right| {
+        if op == BinOp::Add
+            && let [dest, _, imm, ..] = ops
+            && imm.starts_with('#')
+            && crate::disasm::arm64::gp_bits(dest) == Some(32)
+        {
+            let left = func.add_expr(LlilExpr::Zx {
+                bits: 32,
+                operand: left,
+            });
+            let operand = func.binop(op, left, right);
+            func.add_expr(LlilExpr::Zx { bits: 32, operand })
+        } else {
+            func.binop(op, left, right)
+        }
+    };
     // ARM64 3-operand: dest, src1, src2
     // Also handles 2-operand form (e.g. add x0, x0, #1 sometimes printed as add x0, #1 in aliases)
     if ops.len() == 3 {
         let left = parse_operand(func, ops[1]);
         let right = parse_operand(func, ops[2]);
-        let result = func.binop(op, left, right);
+        let result = binary(func, left, right);
         vec![LlilStmt::SetReg {
             dest: ops[0].into(),
             src: result,
@@ -1172,7 +1190,7 @@ fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str]) -> Vec<LlilStmt> 
         // 2-operand alias: dest = dest OP src
         let left = parse_operand(func, ops[0]);
         let right = parse_operand(func, ops[1]);
-        let result = func.binop(op, left, right);
+        let result = binary(func, left, right);
         vec![LlilStmt::SetReg {
             dest: ops[0].into(),
             src: result,
@@ -1184,7 +1202,7 @@ fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str]) -> Vec<LlilStmt> 
         let left = parse_operand(func, ops[1]);
         let inner = parse_operand(func, ops[2]);
         if let Some(shifted) = apply_shift_modifier(func, inner, ops[3]) {
-            let result = func.binop(op, left, shifted);
+            let result = binary(func, left, shifted);
             vec![LlilStmt::SetReg {
                 dest: ops[0].into(),
                 src: result,
