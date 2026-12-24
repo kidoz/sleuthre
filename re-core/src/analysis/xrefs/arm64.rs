@@ -6,7 +6,9 @@ use crate::memory::MemoryMap;
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
-struct Page {
+struct PageAddress {
+    // Keep the original ADRP site through every ADD so a branch into
+    // any part of the address calculation invalidates the final use.
     site: u64,
     address: u64,
 }
@@ -26,7 +28,7 @@ struct Reference {
 pub(super) struct Pages {
     // Slot 31 stays empty. ADRP XZR discards the result and an SP base
     // never refers to the page held in another register.
-    registers: [Option<Page>; 32],
+    registers: [Option<PageAddress>; 32],
     references: Vec<Reference>,
 }
 
@@ -40,7 +42,16 @@ impl Pages {
         let rd = (word & 31) as usize;
         let rn = ((word >> 5) & 31) as usize;
         let imm = i64::from((word >> 10) & 0xfff);
+        // Read Rn before updating an aliasing destination. A computed base
+        // can be outside mapped memory even when the final access is valid.
         let base = self.registers[rn];
+        let resolve = |offset| {
+            let base = base?;
+            Some(PageAddress {
+                site: base.site,
+                address: base.address.checked_add_signed(offset)?,
+            })
+        };
 
         let operation = crate::disasm::arm64::transfer_mnemonic(mnemonic);
         match operation {
@@ -51,7 +62,7 @@ impl Pages {
                 let pages = ((raw << 11) as i32) >> 11;
                 self.registers[rd] = (insn.address & !0xfff)
                     .checked_add_signed(i64::from(pages) << 12)
-                    .map(|address| Page {
+                    .map(|address| PageAddress {
                         site: insn.address,
                         address,
                     });
@@ -63,14 +74,17 @@ impl Pages {
                 } else {
                     imm << 12
                 };
+                let target = resolve(offset);
                 self.record(
-                    base,
+                    target,
                     insn.address,
-                    offset,
                     Transfer::Single(1),
                     XrefType::DataRead,
                 );
-                self.registers[rd] = None;
+                // Rd == 31 names SP, which is not a tracked general register.
+                if rd != 31 {
+                    self.registers[rd] = target;
+                }
             }
             "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" => {
                 let vector = word & (1 << 26) != 0;
@@ -99,9 +113,8 @@ impl Pages {
                     XrefType::DataRead
                 };
                 self.record(
-                    base,
+                    resolve(offset),
                     insn.address,
-                    offset,
                     Transfer::Single(size as u64),
                     kind,
                 );
@@ -136,9 +149,8 @@ impl Pages {
                 // Sign-extend imm7 (bits 21:15) before scaling.
                 let displacement = i64::from(((word << 10) as i32) >> 25) * size;
                 self.record(
-                    base,
+                    resolve(displacement),
                     insn.address,
-                    displacement,
                     Transfer::Pair(size as u64),
                     kind,
                 );
@@ -154,17 +166,14 @@ impl Pages {
 
     fn record(
         &mut self,
-        base: Option<Page>,
+        target: Option<PageAddress>,
         consumer: u64,
-        offset: i64,
         transfer: Transfer,
         xref_type: XrefType,
     ) {
-        if let Some(page) = base
-            && let Some(address) = page.address.checked_add_signed(offset)
-        {
+        if let Some(PageAddress { site, address }) = target {
             self.references.push(Reference {
-                producer: page.site,
+                producer: site,
                 xref: Xref {
                     from_address: consumer,
                     to_address: address,

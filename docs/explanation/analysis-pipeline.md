@@ -90,16 +90,22 @@ cross-reference scanning enabled and save the project to refresh the stored inde
 ## AArch64 page-relative data references
 
 The scanner tracks [`ADRP`](https://www.scs.stanford.edu/~zyedidia/arm64/adrp.html)
-within straight-line code. The reference belongs to the instruction that completes
-the address. For example, with the first instruction at `0x1000`, the three uses
-of X9 refer to `0x3120`, `0x3128` and `0x3130`.
+within straight-line code. A 64-bit immediate `ADD` can adjust a page address
+in place or put the result in another X register. Later instructions can reuse
+the result, including another immediate `ADD`. For example, with the first
+instruction at `0x1000`, X9 holds `0x3000` and X10 holds `0x3120`.
 
 ```asm
 adrp x9, 0x3000
-add  x0, x9, #0x120
-ldr  x1, [x9, #0x128]
-str  w0, [x9, #0x130]
+add  x10, x9, #0x120
+ldr  x0, [x10, #8]
+str  x0, [x10, #16]
 ```
+
+The `ADD` at `0x1004` has a navigation reference to `0x3120`. The `LDR` at
+`0x1008` reads `0x3128` and the `STR` at `0x100c` writes `0x3130`. Each
+reference is checked separately. An unmapped intermediate address can still
+lead to a fully mapped access. Overflow discards the derived address.
 
 - [`ADD` immediate](https://www.scs.stanford.edu/~zyedidia/arm64/add_addsub_imm.html)
   forms the address, including an optional shift by 12. Like `LEA`, it produces
@@ -144,10 +150,12 @@ Each element must fit in a mapped segment. A pair can span two adjacent
 segments if each holds a complete element. If either element is missing or
 truncated, the scanner omits both references.
 
-Tracking stops at function boundaries, gaps, control transfers, unknown effects
-and writes to the page register or its W alias. The scanner rejects a pair when
-a direct branch in the scanned range could bypass the page definition. Register
-offsets and transfers with base writeback are outside this recovery.
+Tracking stops at function boundaries, gaps, control transfers and unknown
+effects. Overwriting an X register or its W alias invalidates that register's
+address. Copies already computed in other registers remain valid. The scanner
+rejects a use if a direct branch in the scanned range could bypass the original
+`ADRP` or any intervening `ADD` needed for that use. It does not propagate
+addresses through W registers, SP, register offsets or base writeback.
 
 Initial analysis and listing edits honor the recorded function end and stop
 at the next function entry if it comes first. The scanner uses a 64 KiB limit

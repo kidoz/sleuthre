@@ -13,6 +13,9 @@ use re_core::{
 const PAGE: u32 = 0xd0000009; // adrp x9, +2 pages
 const ADD: u32 = 0x91048120; // add x0,x9,#0x120
 const LOAD: u32 = 0xf9409521; // ldr x1,[x9,#0x128]
+const BASE: u32 = 0x9104812a; // add x10,x9,#0x120
+const READ_SLOT: u32 = 0xf9400540; // ldr x0,[x10,#8]
+const WRITE_COUNTER: u32 = 0xf9000940; // str x0,[x10,#16]
 const RET: u32 = 0xd65f03c0;
 
 fn image(pc: u64, words: &[u32], base: u64, size: usize, order: Endianness) -> Project {
@@ -769,5 +772,168 @@ fn unscaled_partial_loads_do_not_read_an_entire_declared_global() {
         );
         let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
         assert!(code.text.contains(expected), "{}", code.text);
+    }
+}
+
+#[test]
+fn added_base_keeps_navigation_and_distinct_memory_references() {
+    use XrefType::*;
+    // X9 still holds the page, X10 holds the string address. Loading into
+    // X10 only invalidates the latter, after resolving the load itself.
+    let mut p = fixture(&[
+        PAGE,
+        BASE,
+        READ_SLOT,
+        WRITE_COUNTER,
+        0xf9400140,
+        0xf9000140,
+        0xf940054a,
+        READ_SLOT,
+        LOAD,
+        RET,
+    ]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 7);
+        check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x100c, 0x3130, &[DataWrite]);
+        check(&p.xrefs, 0x1010, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x1014, 0x3120, &[DataWrite]);
+        check(&p.xrefs, 0x1018, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x1020, 0x3128, &[DataRead]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    p.set_listing_kind(0x1004, 0x1008, ListingKind::Data)
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+
+    let path = std::env::temp_dir().join(format!("base_{}.slre", uuid::Uuid::new_v4()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    let reopened = Project::read_snapshot(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    verify(&reopened);
+}
+
+#[test]
+fn derived_bases_support_in_place_updates_and_multiple_uses() {
+    use XrefType::*;
+    let p = fixture(&[
+        PAGE, 0x91048129, // add x9,x9,#0x120
+        0xf9400520, 0xf9000920, // load at +8, store at +16
+        0x9100212a, // add x10,x9,#8
+        0x52800069, // mov w9,#3 leaves the copy intact
+        0xf85f8140, // ldur x0,[x10,#-8]
+        0xa97f8540, // ldp x0,x1,[x10,#-8]
+        0xfd40054a, // ldr d10,[x10,#8]
+        0xf900094a, // str x10,[x10,#16]
+        0x9100214a, // add x10,x10,#8
+        0xa9008540, // stp x0,x1,[x10,#8]
+        RET,
+    ]);
+    check(&p.xrefs, 0x1008, 0x3128, &[DataRead]);
+    check(&p.xrefs, 0x100c, 0x3130, &[DataWrite]);
+    check(&p.xrefs, 0x1010, 0x3128, &[DataRead]);
+    check(&p.xrefs, 0x1018, 0x3120, &[DataRead, StringRef]);
+    check_targets(
+        &p.xrefs,
+        0x101c,
+        &[(0x3120, DataRead), (0x3120, StringRef), (0x3128, DataRead)],
+    );
+    check(&p.xrefs, 0x1020, 0x3130, &[DataRead]);
+    check(&p.xrefs, 0x1024, 0x3138, &[DataWrite]);
+    check(&p.xrefs, 0x1028, 0x3130, &[DataRead]);
+    check_targets(
+        &p.xrefs,
+        0x102c,
+        &[(0x3138, DataWrite), (0x3140, DataWrite)],
+    );
+}
+
+#[test]
+fn derived_bases_respect_joins_clobbers_and_boundaries() {
+    use re_core::project::FunctionChange;
+    for clobber in [
+        0x5280006a, // mov w10,#3
+        0x1104812a, // add w10,w9,#0x120
+        0x8b02012a, // add x10,x9,x2
+        0x9104810a, // add x10,x8,#0x120, unknown source
+        0xb940094a, // ldr w10,[x10,#8]
+        0xf8408540, // ldr x0,[x10],#8
+        0xd63f0020, // blr x1
+    ] {
+        let p = fixture(&[PAGE, BASE, clobber, WRITE_COUNTER, RET]);
+        assert!(
+            !p.xrefs.from_address_xrefs.contains_key(&0x100c),
+            "{clobber:x}"
+        );
+    }
+    for words in [
+        [0x54000040, PAGE, BASE, READ_SLOT], // branch into ADD
+        [PAGE, BASE, READ_SLOT, 0x17fffffe], // back edge to ADD
+    ] {
+        let p = fixture(&words);
+        assert!(
+            p.xrefs
+                .from_address_xrefs
+                .values()
+                .flatten()
+                .all(|x| x.xref_type == XrefType::Jump)
+        );
+    }
+    // A branch directly into LDR leaves the earlier ADD reference valid.
+    let p = fixture(&[0x54000060, PAGE, BASE, READ_SLOT]);
+    check(
+        &p.xrefs,
+        0x1008,
+        0x3120,
+        &[XrefType::DataRead, XrefType::StringRef],
+    );
+    assert!(!p.xrefs.from_address_xrefs.contains_key(&0x100c));
+    let p = fixture(&[PAGE, BASE, READ_SLOT, 0x17ffffff]); // back edge to LDR
+    check(
+        &p.xrefs,
+        0x1004,
+        0x3120,
+        &[XrefType::DataRead, XrefType::StringRef],
+    );
+    assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1008));
+    let p = fixture(&[PAGE, 0x9104813f, 0xf94007e0, RET]); // ADD SP then LDR from SP
+    assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1008));
+    let mut p = fixture(&[PAGE, BASE, READ_SLOT, RET]);
+    p.edit_function(0x1000, FunctionChange::Split(0x1008))
+        .unwrap();
+    assert!(!p.xrefs.from_address_xrefs.contains_key(&0x1008));
+    p.undo().unwrap();
+    check(&p.xrefs, 0x1008, 0x3128, &[XrefType::DataRead]);
+}
+
+#[test]
+fn derived_base_can_be_unmapped_but_must_not_wrap() {
+    for order in [Endianness::Little, Endianness::Big] {
+        // Negative page displacement, shifted ADD, then a scaled load.
+        // Only the final transfer is mapped.
+        let words = [0xd0ffffe9, 0x9140052a, 0xf9409940];
+        let mut p = image(0x5ffc, &words, 0x4130, 8, order);
+        scan(&mut p);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+        check(&p.xrefs, 0x6004, 0x4130, &[XrefType::DataRead]);
+        let mut short = image(0x5ffc, &words, 0x4130, 7, order);
+        scan(&mut short);
+        assert!(short.xrefs.from_address_xrefs.is_empty());
+
+        // Overflow either at ADD or when applying the final load offset.
+        for (add, target) in [(0x9140052a, 8), (0x913ffd2a, 7)] {
+            let mut p = image(u64::MAX - 0x2fff, &[PAGE, add, READ_SLOT], target, 8, order);
+            scan(&mut p);
+            assert!(p.xrefs.from_address_xrefs.is_empty());
+        }
     }
 }
