@@ -5,7 +5,7 @@
 
 mod flow;
 pub use flow::{FlowSsa, PhiNode, build_flow_ssa};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::il::llil::{
@@ -1007,13 +1007,17 @@ fn substitute_values(expr: &mut MlilExpr, values: &HashMap<SsaVar, MlilExpr>, ch
 /// `a = 0; b = a | c; d = b | e` collapse. The now-dead definitions are cleaned
 /// up by [`eliminate_dead_stores`].
 pub fn propagate_values(func: &mut MlilFunction) {
-    propagate_recording(func, None);
+    propagate_recording(func, None, &HashSet::new());
 }
 
 pub(super) fn propagate_recording(
     func: &mut MlilFunction,
     mut expressions: Option<&mut super::origins::Expressions>,
+    word_copies: &HashSet<u64>,
 ) {
+    // Defer forwarding narrow copies until constants have settled. Otherwise
+    // resolving Xd through Wd = Wm can bypass the truncation entirely.
+    let mut defer_copies = !word_copies.is_empty();
     const MAX_ROUNDS: usize = 16;
     for _ in 0..MAX_ROUNDS {
         // Fold first so freshly-simplified constants become propagatable.
@@ -1046,11 +1050,17 @@ pub(super) fn propagate_recording(
                     && matches!(src, MlilExpr::Const(_) | MlilExpr::Var(_))
                     && !matches!(src, MlilExpr::Var(v) if v == dest)
                 {
+                    if defer_copies
+                        && matches!(src, MlilExpr::Var(_))
+                        && word_copies.contains(&inst.address)
+                    {
+                        continue;
+                    }
                     values.insert(dest.clone(), src.clone());
                 }
             }
         }
-        if values.is_empty() {
+        if values.is_empty() && !defer_copies {
             break;
         }
 
@@ -1058,10 +1068,21 @@ pub(super) fn propagate_recording(
         for inst in &mut func.instructions {
             for stmt in &mut inst.stmts {
                 for_each_use_expr_mut(stmt, |e| substitute_values(e, &values, &mut changed));
+                if let MlilStmt::Assign {
+                    src: MlilExpr::Const(value),
+                    ..
+                } = stmt
+                    && word_copies.contains(&inst.address)
+                {
+                    *value &= u64::from(u32::MAX);
+                }
             }
         }
         if !changed {
-            break;
+            if !defer_copies {
+                break;
+            }
+            defer_copies = false;
         }
     }
 }

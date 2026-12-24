@@ -3115,7 +3115,30 @@ pub(crate) fn decompile_with_calls(
     recover_x86_this_arguments(&mut mlil, arch, conventions);
     let mut expressions = super::origins::Expressions::collect(&mlil, &flow);
     flow.protect_flag_inputs(&mut mlil);
-    crate::il::mlil::propagate_recording(&mut mlil, Some(&mut expressions));
+    // MLIL unifies W and X aliases. Keep the original register widths for
+    // folded copies and distinguish integer stores from SIMD/FP stores.
+    let mut word_copies = HashSet::new();
+    let mut integer_stores = HashSet::new();
+    if arch == crate::arch::Architecture::Arm64 {
+        use crate::disasm::arm64::{gp_bits, transfer_mnemonic};
+        for ins in instructions {
+            let Some((reg, rest)) = ins.op_str.split_once(',') else {
+                continue;
+            };
+            match transfer_mnemonic(&ins.mnemonic) {
+                "mov" if gp_bits(reg.trim()) == Some(32) && gp_bits(rest.trim()) == Some(32) => {
+                    word_copies.insert(ins.address);
+                }
+                "str" | "strb" | "strh" | "stp"
+                    if matches!(reg, "fp" | "lr") || gp_bits(reg).is_some() =>
+                {
+                    integer_stores.insert(ins.address);
+                }
+                _ => {}
+            }
+        }
+    }
+    crate::il::mlil::propagate_recording(&mut mlil, Some(&mut expressions), &word_copies);
     flow.lower(&mut mlil);
     let explicit_returns = branch_calls
         .as_ref()
@@ -3222,21 +3245,6 @@ pub(crate) fn decompile_with_calls(
     resolve_symbols(&mut hlil_stmts, symbols);
 
     // 2b. Resolve global variables from TypeManager
-    // STR, STUR and STP also accept floating-point and vector sources. Retain the
-    // integer width only when the original instruction used a GPR.
-    let mut integer_stores = HashSet::new();
-    if arch == crate::arch::Architecture::Arm64 {
-        for ins in instructions {
-            if matches!(
-                crate::disasm::arm64::transfer_mnemonic(&ins.mnemonic),
-                "str" | "strb" | "strh" | "stp"
-            ) && let Some((reg, _)) = ins.op_str.split_once(',')
-                && (matches!(reg, "fp" | "lr") || crate::disasm::arm64::gp_bits(reg).is_some())
-            {
-                integer_stores.insert(ins.address);
-            }
-        }
-    }
     resolve_globals(&mut hlil_stmts, types, &integer_stores);
 
     // 3. Infer local types (Phase 3)

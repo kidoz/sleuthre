@@ -942,14 +942,19 @@ fn derived_base_can_be_unmapped_but_must_not_wrap() {
 }
 
 #[test]
-fn decompiled_addresses_respect_the_add_destination_width() {
+fn decompiled_addresses_respect_the_destination_width() {
     use re_core::il::hlil::AnnotationKind;
 
     let pc = 0x1_0000_1000;
-    for (add, expected) in [(BASE, 0x1_0000_3128), (0x1104812a, 0x3128)] {
+    for (operation, load, expected) in [
+        (BASE, READ_SLOT, 0x1_0000_3128),
+        (0x1104812a, READ_SLOT, 0x3128), // ADD W10,W9,#0x120
+        (COPY, COPIED_LOAD, 0x1_0000_3128),
+        (0x2a0903ea, COPIED_LOAD, 0x3128), // MOV W10,W9
+    ] {
         let mut p = image(
             pc,
-            &[PAGE, add, READ_SLOT, RET],
+            &[PAGE, operation, load, RET],
             0x1_0000_3000,
             0x200,
             Endianness::Little,
@@ -963,7 +968,7 @@ fn decompiled_addresses_respect_the_add_destination_width() {
             });
         }
         scan(&mut p);
-        if add == BASE {
+        if expected > u32::MAX as u64 {
             check(&p.xrefs, pc + 8, expected, &[XrefType::DataRead]);
         } else {
             assert!(p.xrefs.from_address_xrefs.is_empty());
@@ -1097,4 +1102,27 @@ fn copies_cannot_bypass_branch_or_function_boundaries() {
     assert!(p.xrefs.from_address_xrefs.is_empty());
     p.undo().unwrap();
     check(&p.xrefs, 0x1008, 0x3128, &[XrefType::DataRead]);
+}
+
+#[test]
+fn a_word_copy_truncates_a_derived_address_before_further_copies() {
+    // At a high PC the ADD produces 0x1_0000_3120. MOV W10,W9 clears
+    // the upper half before MOV X11,X10 and the final LDR at offset 8.
+    let pc = 0x1_0000_1000;
+    let mut p = image(
+        pc,
+        &[PAGE, 0x91048129, 0x2a0903ea, COPY_AGAIN, 0xf9400560, RET],
+        0x1_0000_3000,
+        0x200,
+        Endianness::Little,
+    );
+    scan(&mut p);
+    check(&p.xrefs, pc + 4, 0x1_0000_3120, &[XrefType::DataRead]);
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+    let code = p.decompile_at(&p.disassembler().unwrap(), pc).unwrap();
+    assert!(
+        code.text.contains("return *((uint64_t *)(0x3128));"),
+        "{}",
+        code.text
+    );
 }
