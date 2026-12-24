@@ -667,9 +667,10 @@ impl super::State<'_> {
                     op: BinOp::Add | BinOp::Sub | BinOp::And,
                     left,
                     right,
-                } => {
-                    // ADDS, SUBS and ANDS can return their arithmetic result
-                    // independently of the flag consumer.
+                } if site.1 > 0 => {
+                    // ADDS, SUBS and ANDS emit the flag write before the result.
+                    // A standalone W-register ADD also truncates to 32 bits,
+                    // but supplies no predicate evidence for the signature.
                     if let Some(r) = report {
                         self.predicate_integer(abi, il, site, left, bits, r);
                         self.predicate_integer(abi, il, site, right, bits, r);
