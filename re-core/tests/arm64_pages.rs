@@ -951,6 +951,9 @@ fn decompiled_addresses_respect_the_destination_width() {
     for (operation, load, expected) in [
         (BASE, READ_SLOT, 0x1_0000_3128),
         (0x1104812a, READ_SLOT, 0x3128), // ADD W10,W9,#0x120
+        // Subtract 8, then load at offset 0x130 from the previous page.
+        (0xd100212a, 0xf9409940, 0x1_0000_3128), // SUB X10,X9,#8
+        (0x5100212a, 0xf9409940, 0x3128),        // SUB W10,W9,#8
         (COPY, COPIED_LOAD, 0x1_0000_3128),
         (0x2a0903ea, COPIED_LOAD, 0x3128), // MOV W10,W9
     ] {

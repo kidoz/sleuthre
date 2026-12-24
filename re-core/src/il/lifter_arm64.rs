@@ -1159,9 +1159,9 @@ fn lift_movn(func: &mut LlilFunction, ops: &[&str]) -> Vec<LlilStmt> {
 
 fn lift_alu3(func: &mut LlilFunction, op: BinOp, ops: &[&str]) -> Vec<LlilStmt> {
     // Wd and Xd share an SSA name. Use unsigned 32-bit arithmetic for
-    // ADD Wd, Wn, #imm and discard any carry before a later Xd use.
+    // immediate ADD and SUB so later Xd uses see a zero-extended result.
     let binary = |func: &mut LlilFunction, left, right| {
-        if op == BinOp::Add
+        if matches!(op, BinOp::Add | BinOp::Sub)
             && let [dest, _, imm, ..] = ops
             && imm.starts_with('#')
             && crate::disasm::arm64::gp_bits(dest) == Some(32)
