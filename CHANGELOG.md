@@ -2,10 +2,38 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-24
+
+### Added
+
 - Replay saved analysis snapshots in Triage or with `re-cli replay`, checking the original input and comparing reports without applying changes.
+- Read saved `.slre` project snapshots with `re-cli decompile --project` and the MCP `open_project` tool, keeping analyst corrections and exposing corrected pseudocode and SSA form.
+- Track register SSA through direct branches and loops with phi predecessors, and navigate from pseudocode operands to their defining instructions or inspect the instructions merged into a value.
 - Trace recovered register arguments to their definitions and preview hypothetical register values within one block.
+- Recover structure layouts from inference evidence, preview and accept grouped arrays, nested records, and union views, edit accepted fields in Structures, and propagate reviewed structure types through calls and signatures on re-analysis.
 - Reopen struct candidates for review when their access evidence changes, retaining the previous evidence and materialized types.
+- Infer return and parameter types across calls from register copies, stack and fixed-address memory transfers, stack-passed and spilled arguments, and call results, including across branches, loops, and wrappers; report scored signature evidence and refresh inferences when evidence changes.
+- Recover floating-point and narrowed integer signatures, including scalar conversions, rounding, fixed-point conversions, `float`/`double` precision changes, and AArch64 `STP`/`LDP` scalar pair spills, rendering generated helpers, guarded casts, and math-based conversions in pseudocode.
+- Edit listings to mark mapped code, data, or undefined ranges, manage function boundaries by creating, ending, splitting, or merging functions, and define per-call prototypes for Win64, System V AMD64, and AArch64 AAPCS.
+- Edit pseudocode operands and operators, simplify or expand calculations, and split reused stack slots into separately named variables, with review and clearing of applied edits.
+- AArch64 direct branch references for `BL`, `B`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, and `TBNZ` resolved in analysis and lifted in decompilation.
+- AArch64 page-relative data references from `ADR` and `ADRP` tracked through immediate adjustments, register copies, unsigned-offset loads and stores, paired `LDP`/`STP`, and unscaled `LDUR`/`STUR` transfers, folded into decompiled address expressions.
+- AArch64 literal loads from constant pools resolved as data references and lifted, preserving single- and double-precision floating-point bit patterns.
+- AArch64 128-bit `Q`-register transfers lifted and rendered as 16-byte `sleuthre_vec128` values with `memcpy` semantics, using native byte vectors for GCC and Clang.
+- AArch64 scalar lifting and signature recovery for arithmetic and logical flags, shifted and extended comparisons, comparison chains (`CCMP`/`CCMN`), conditional floating-point comparisons (`FCCMP`/`FCCMPE`), floating-point comparisons and selection, conditional arithmetic selects, scalar rounding, fixed-point conversions, integer conversions, and zero-test and bit-test branches.
+- AArch64 `W`-register copies truncated to 32 bits and immediate adds and subtractions lifted at 32-bit width.
+
+### Changed
+
 - Improve pseudocode for Windows x64 calls, unreachable trailing instructions and simple loops returning an accumulator.
+- Type propagation follows incoming arguments and call results across branches, loops, and wrappers, keeps calls on their original branch, and leaves conflicting evidence slots unknown.
+- Cache invalidation targets dependent functions after renames and type edits, and listing and call-site edits clear cached pseudocode.
+- Generated pseudocode keeps intermediate `float`/`double` casts visible, and AArch64 decompilation preserves partial-width accesses to declared globals and copies known misaligned integer accesses with `memcpy`.
+
+### Fixed
+
+- Signature recovery ignores AArch64 floating-point literal loads and unflagged `W`-register adds and subtractions.
+- Straight-line leaf decompilation preserves both values of a swapped scalar register pair.
 
 ## [0.8.0] - 2026-12-20
 

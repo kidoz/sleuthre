@@ -3163,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "re-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "re-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bitflags 2.13.2",
  "capstone",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "re-gui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "eframe",
  "egui_dock",
@@ -3217,7 +3217,7 @@ dependencies = [
 
 [[package]]
 name = "re-mcp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "re-core",
