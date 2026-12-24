@@ -16,6 +16,9 @@ const LOAD: u32 = 0xf9409521; // ldr x1,[x9,#0x128]
 const BASE: u32 = 0x9104812a; // add x10,x9,#0x120
 const READ_SLOT: u32 = 0xf9400540; // ldr x0,[x10,#8]
 const WRITE_COUNTER: u32 = 0xf9000940; // str x0,[x10,#16]
+const COPY: u32 = 0xaa0903ea; // mov x10,x9
+const COPY_AGAIN: u32 = 0xaa0a03eb; // mov x11,x10
+const COPIED_LOAD: u32 = 0xf9409540; // ldr x0,[x10,#0x128]
 const RET: u32 = 0xd65f03c0;
 
 fn image(pc: u64, words: &[u32], base: u64, size: usize, order: Endianness) -> Project {
@@ -974,4 +977,124 @@ fn decompiled_addresses_respect_the_add_destination_width() {
             code.text
         );
     }
+}
+
+#[test]
+fn copies_before_and_after_add_keep_independent_addresses() {
+    use XrefType::*;
+    // Copy the page into X10, replace X9, then add 0x120 to X10.
+    // Copying that result into X11 keeps it live when X10 is overwritten.
+    let mut p = fixture(&[
+        PAGE,
+        COPY,
+        0x52800069,
+        COPIED_LOAD,
+        0x9104814a,
+        COPY_AGAIN,
+        0x5280006a,
+        0xf9400560,
+        0xf9000960,
+        RET,
+    ]);
+    let verify = |p: &Project| {
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 4);
+        check(&p.xrefs, 0x100c, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x1010, 0x3120, &[DataRead, StringRef]);
+        check(&p.xrefs, 0x101c, 0x3128, &[DataRead]);
+        check(&p.xrefs, 0x1020, 0x3130, &[DataWrite]);
+    };
+    verify(&p);
+    scan(&mut p);
+    verify(&p);
+    p.set_listing_kind(0x1014, 0x1018, ListingKind::Data)
+        .unwrap();
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 2);
+    assert!(!p.xrefs.to_address_xrefs.contains_key(&0x3130));
+    p.undo().unwrap();
+    verify(&p);
+    p.redo().unwrap();
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 2);
+}
+
+#[test]
+fn register_copies_keep_the_original_page_and_create_no_reference() {
+    use XrefType::*;
+    for order in [Endianness::Little, Endianness::Big] {
+        // Negative ADRP at the end of a page. An X self-copy and vector
+        // move to V10 preserve X10. Loading W10 kills only that copy.
+        let mut p = image(
+            0x5ffc,
+            &[
+                0xd0ffffe9,
+                COPY,
+                0xaa0a03ea,
+                0x4ea91d2a,
+                0xf9011940,
+                0xb940094a,
+                COPIED_LOAD,
+                LOAD,
+                RET,
+            ],
+            0x3000,
+            0x300,
+            order,
+        );
+        scan(&mut p);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 3);
+        check(&p.xrefs, 0x600c, 0x3230, &[DataWrite]);
+        check(&p.xrefs, 0x6010, 0x3008, &[DataRead]);
+        check(&p.xrefs, 0x6018, 0x3128, &[DataRead]);
+    }
+
+    let p = fixture(&[PAGE, 0x91048129, COPY, 0xf9400140, 0xf9000140, RET]);
+    assert_eq!(p.xrefs.from_address_xrefs.len(), 3);
+    check(&p.xrefs, 0x1004, 0x3120, &[DataRead, StringRef]);
+    check(&p.xrefs, 0x100c, 0x3120, &[DataRead, StringRef]);
+    check(&p.xrefs, 0x1010, 0x3120, &[DataWrite]);
+}
+
+#[test]
+fn only_full_width_register_moves_propagate_a_page() {
+    for overwrite in [
+        0x2a0903ea, // mov w10,w9
+        0x2a0a03ea, // mov w10,w10
+        0xaa1f03ea, // mov x10,xzr
+        0xaa0803ea, // mov x10,x8 (unknown)
+        0xd280240a, // mov x10,#0x120
+        0x910003ea, // mov x10,sp
+        0xaa0907ea, // orr x10,xzr,x9,lsl #1
+        0xaa08012a, // orr x10,x9,x8
+    ] {
+        let p = fixture(&[PAGE, COPY, overwrite, COPIED_LOAD, LOAD, RET]);
+        assert_eq!(p.xrefs.from_address_xrefs.len(), 1, "{overwrite:x}");
+        check(&p.xrefs, 0x1010, 0x3128, &[XrefType::DataRead]);
+    }
+    for discard in [0xaa0903ff, 0x9100013f] {
+        // mov xzr,x9 or mov sp,x9
+        let p = fixture(&[PAGE, discard, 0xf94007e0, RET]); // ldr x0,[sp,#8]
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+    }
+}
+
+#[test]
+fn copies_cannot_bypass_branch_or_function_boundaries() {
+    use re_core::project::FunctionChange;
+    for words in [
+        vec![0x54000040, PAGE, COPY, COPIED_LOAD], // branch into MOV
+        vec![0x54000060, PAGE, COPY, COPIED_LOAD], // branch into load
+        vec![PAGE, COPY, COPY_AGAIN, 0xf9409560, 0x17fffffd], // back edge to first MOV
+        vec![PAGE, COPY, 0xd63f0020, COPIED_LOAD], // indirect call
+    ] {
+        let p = fixture(&words);
+        assert!(
+            !p.xrefs.to_address_xrefs.contains_key(&0x3128),
+            "{words:x?}"
+        );
+    }
+    let mut p = fixture(&[PAGE, COPY, COPIED_LOAD, RET]);
+    p.edit_function(0x1000, FunctionChange::Split(0x1008))
+        .unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    p.undo().unwrap();
+    check(&p.xrefs, 0x1008, 0x3128, &[XrefType::DataRead]);
 }

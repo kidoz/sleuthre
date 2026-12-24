@@ -91,25 +91,32 @@ cross-reference scanning enabled and save the project to refresh the stored inde
 
 The scanner tracks [`ADRP`](https://www.scs.stanford.edu/~zyedidia/arm64/adrp.html)
 within straight-line code. A 64-bit immediate `ADD` can adjust a page address
-in place or put the result in another X register. Later instructions can reuse
-the result, including another immediate `ADD`. For example, with the first
-instruction at `0x1000`, X9 holds `0x3000` and X10 holds `0x3120`.
+in place or put the result in another X register. A register `MOV` can copy
+either the original page or an adjusted address. For example, with the first
+instruction at `0x1000`, X9 holds `0x3000` and both X10 and X11 hold `0x3120`.
 
 ```asm
 adrp x9, 0x3000
 add  x10, x9, #0x120
-ldr  x0, [x10, #8]
+mov  x11, x10
+ldr  x0, [x11, #8]
 str  x0, [x10, #16]
 ```
 
-The `ADD` at `0x1004` has a navigation reference to `0x3120`. The `LDR` at
-`0x1008` reads `0x3128` and the `STR` at `0x100c` writes `0x3130`. Each
+The `ADD` at `0x1004` has a navigation reference to `0x3120`. The `MOV` at
+`0x1008` copies the address without creating another reference. The `LDR` at
+`0x100c` reads `0x3128` and the `STR` at `0x1010` writes `0x3130`. Each
 reference is checked separately. An unmapped intermediate address can still
 lead to a fully mapped access. Overflow discards the derived address.
 
 - [`ADD` immediate](https://www.scs.stanford.edu/~zyedidia/arm64/add_addsub_imm.html)
   forms the address, including an optional shift by 12. Like `LEA`, it produces
   a `DataRead` reference for navigation even though it does not read memory.
+- [`MOV` register](https://www.scs.stanford.edu/~zyedidia/arm64/mov_orr_log_shift.html)
+  copies an address between X registers. The scanner recognizes the unshifted
+  `ORR Xd, XZR, Xm` encoding. Overwriting either register leaves the other
+  intact. A W-register copy discards the upper 32 bits and stops address
+  tracking for the destination.
 - [`LDR` unsigned offset](https://www.scs.stanford.edu/~zyedidia/arm64/ldr_imm_gen.html)
   reads from the address. The encoded offset scales with the transfer size.
   A load from an import slot refers to the slot itself. It supplies no evidence
@@ -154,8 +161,8 @@ Tracking stops at function boundaries, gaps, control transfers and unknown
 effects. Overwriting an X register or its W alias invalidates that register's
 address. Copies already computed in other registers remain valid. The scanner
 rejects a use if a direct branch in the scanned range could bypass the original
-`ADRP` or any intervening `ADD` needed for that use. It does not propagate
-addresses through W registers, SP, register offsets or base writeback.
+`ADRP` or a subsequent `ADD` or `MOV`. It does not propagate addresses through
+W registers, SP, register offsets or base writeback.
 
 Initial analysis and listing edits honor the recorded function end and stop
 at the next function entry if it comes first. The scanner uses a 64 KiB limit
