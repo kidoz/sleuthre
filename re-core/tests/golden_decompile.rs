@@ -1772,3 +1772,58 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_mla_and_mls_use_incoming_bytes_even_when_registers_alias() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x3dc00802, // ldr q2,[x0,#32]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x4e229423, // mla v3.16b,v1.16b,v2.16b
+        0x3d800023, // str q3,[x1]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x0e229423, // mla v3.8b,v1.8b,v2.8b
+        0x3d800423, // str q3,[x1,#16]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x6e229423, // mls v3.16b,v1.16b,v2.16b
+        0x3d800823, // str q3,[x1,#32]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x2e229423, // mls v3.8b,v1.8b,v2.8b
+        0x3d800c23, // str q3,[x1,#48]
+        0x4e209400, // mla v0.16b,v0.16b,v0.16b
+        0x2e219441, // mls v1.8b,v2.8b,v1.8b
+        0xad020420, // stp q0,q1,[x1,#64]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["accumulate_le", "accumulate_be"]);
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[48], le[96], be[96];
+    for (unsigned base = 0; base < 65536; base += 8) {
+        for (unsigned i = 0; i < 16; ++i) {
+            input[i] = (uint8_t)(base + i);
+            input[16+i] = (uint8_t)((base >> 8) + 37*i);
+            input[32+i] = (uint8_t)(3 + 17*i + (base >> 4));
+        }
+        accumulate_le((intptr_t)input, (intptr_t)le);
+        accumulate_be((intptr_t)input, (intptr_t)be);
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned d = input[i], a = input[16+i], b = input[32+i];
+            unsigned product = (a*b) % 256;
+            unsigned sum = (d + product) % 256, diff = (d + 256 - product) % 256;
+            unsigned expected[] = { sum, sum, diff, diff, (d + d*d)%256, (a + 256 - product)%256 };
+            for (unsigned j = 0; j < 6; ++j) {
+                unsigned k = 16*j + i;
+                int narrow = j % 2;
+                if (le[k] != (narrow && i >= 8 ? 0 : expected[j])) return 1;
+                if (be[k] != (narrow && i < 8 ? 0 : expected[j])) return 2;
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

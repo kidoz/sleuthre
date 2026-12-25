@@ -204,6 +204,15 @@ subtracts each byte from zero modulo 256. It maps `0x01` to `0xff`
 and leaves `0x80` unchanged. The generated C helpers
 `sleuthre_mul_u8_v128` and `sleuthre_neg_u8_v128` use unsigned arithmetic.
 
+[`MLA`](https://www.scs.stanford.edu/~zyedidia/arm64/mla_advsimd_vec.html)
+and [`MLS`](https://www.scs.stanford.edu/~zyedidia/arm64/mls_advsimd_vec.html)
+use the old destination as the accumulator. The generated helpers
+`sleuthre_mla_u8_v128` and `sleuthre_mls_u8_v128` take the accumulator
+first, followed by the two factors. Each byte wraps modulo 256.
+For example, `mls v0.8b, v1.8b, v0.8b` computes `old_q0 - q1 * old_q0`
+in each low byte. If the incoming bytes are 3 in Q0 and 5 in Q1, the
+result is 244.
+
 These byte arithmetic instructions clear the high eight bytes in the
 `.8B` form. A write to V9 leaves a page address in X9 available to later
 loads and stores.

@@ -2169,6 +2169,19 @@ fn ternary_byte_operations_keep_only_live_inputs_in_register_order() {
     let three = "sleuthre_vec128 q0, sleuthre_vec128 q1, sleuthre_vec128 q2";
     let two = "sleuthre_vec128 q0, sleuthre_vec128 q1";
     for (word, params, result) in [
+        (0x4e229420, three, "sleuthre_mla_u8_v128(q0, q1, q2)"),
+        (0x6e229420, three, "sleuthre_mls_u8_v128(q0, q1, q2)"),
+        // Aliased operands reuse the incoming accumulator without extra parameters.
+        (
+            0x0e209400,
+            "sleuthre_vec128 q0",
+            "sleuthre_low64_le(sleuthre_mla_u8_v128(q0, q0, q0))",
+        ),
+        (
+            0x2e209420,
+            two,
+            "sleuthre_low64_le(sleuthre_mls_u8_v128(q0, q1, q0))",
+        ),
         (0x6e621c20, three, "sleuthre_bit_select_v128(q0, q1, q2)"), // bsl
         (0x6ea21c20, three, "sleuthre_bit_select_v128(q2, q1, q0)"), // bit
         (0x6ee21c20, three, "sleuthre_bit_select_v128(q2, q0, q1)"), // bif

@@ -106,7 +106,7 @@ impl MlilExpr {
             | VectorOpKind::Xor
             | VectorOpKind::AndNot
             | VectorOpKind::OrNot => 2,
-            VectorOpKind::BitSelect => 3,
+            VectorOpKind::BitSelect | VectorOpKind::MulAccumulate | VectorOpKind::MulSubtract => 3,
             _ => return None,
         };
         (operands.len() == count

@@ -101,6 +101,10 @@ pub enum VectorOpKind {
     Add,
     Sub,
     Mul,
+    /// Integer accumulator plus the product of the other two operands.
+    MulAccumulate,
+    /// Integer accumulator minus the product of the other two operands.
+    MulSubtract,
     Neg,
     MulHigh,
     Div,
@@ -192,6 +196,8 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::Add => "vadd",
             VectorOpKind::Sub => "vsub",
             VectorOpKind::Mul => "vmul",
+            VectorOpKind::MulAccumulate => "vmla",
+            VectorOpKind::MulSubtract => "vmls",
             VectorOpKind::Neg => "vneg",
             VectorOpKind::MulHigh => "vmulhi",
             VectorOpKind::Div => "vdiv",

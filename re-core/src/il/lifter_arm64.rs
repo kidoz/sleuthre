@@ -680,6 +680,8 @@ fn lift_neon_instruction(
             | "fmax"
             | "fmla"
             | "fmls"
+            | "mla"
+            | "mls"
             | "sqadd"
             | "uqadd"
             | "sqsub"
@@ -776,6 +778,8 @@ fn lift_neon_instruction(
         "adds" => lift_neon_binop(func, VectorOpKind::Add, elem_ty, width, ops),
         "subs" => lift_neon_binop(func, VectorOpKind::Sub, elem_ty, width, ops),
         "mul" => lift_neon_byte_binop(func, VectorOpKind::Mul, elem_ty, width, ops),
+        "mla" => lift_neon_byte_accumulate(func, VectorOpKind::MulAccumulate, width, ops),
+        "mls" => lift_neon_byte_accumulate(func, VectorOpKind::MulSubtract, width, ops),
         "neg" if has_neon_byte_arrangement(ops) => {
             lift_neon_byte_unaryop(func, VectorOpKind::Neg, width, ops)
         }
@@ -988,6 +992,29 @@ fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) ->
 
 /// Byte-register operations read both inputs before writing Qd. Either input
 /// may alias the destination. Other forms keep their existing lowering.
+/// The first operand is both the incoming accumulator and the destination.
+/// Keep all three reads even if the accumulator is also a multiplier.
+fn lift_neon_byte_accumulate(
+    func: &mut LlilFunction,
+    kind: VectorOpKind,
+    width: u16,
+    ops: &[&str],
+) -> Option<Vec<LlilStmt>> {
+    let [dest, left, right] = ops else {
+        return None;
+    };
+    let dest = format!("q{}", neon_byte_register(dest, width)?);
+    let left = neon_byte_register(left, width)?;
+    let right = neon_byte_register(right, width)?;
+    let operands = vec![
+        func.reg(&dest),
+        func.reg(&format!("q{left}")),
+        func.reg(&format!("q{right}")),
+    ];
+    let src = func.vector_op(kind, VectorElementType::Int8, width, operands);
+    Some(vec![LlilStmt::SetReg { dest, src }])
+}
+
 /// Normalize the three read-modify-write forms to (mask, if set, if clear).
 fn lift_neon_bit_select(
     func: &mut LlilFunction,
@@ -3258,8 +3285,41 @@ mod tests {
     }
 
     #[test]
+    fn byte_multiply_accumulation_reads_the_destination_before_both_sources() {
+        for (mnemonic, expected) in [
+            ("mla", VectorOpKind::MulAccumulate),
+            ("mls", VectorOpKind::MulSubtract),
+        ] {
+            for (arrangement, bits) in [("8b", 64), ("16b", 128)] {
+                let ops = format!("v31.{arrangement}, v0.{arrangement}, v31.{arrangement}");
+                let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, &ops)]);
+                let [LlilStmt::SetReg { dest, src }] = f.instructions[0].stmts.as_slice() else {
+                    panic!("expected register write for {mnemonic} {ops}");
+                };
+                assert_eq!(dest, "q31");
+                let LlilExpr::VectorOp {
+                    kind,
+                    element_type,
+                    width,
+                    operands,
+                } = &f.exprs[*src]
+                else {
+                    panic!("expected vector operation");
+                };
+                assert_eq!(*kind, expected);
+                assert_eq!(*element_type, VectorElementType::Int8);
+                assert_eq!(*width, bits);
+                assert_eq!(operands.len(), 3);
+                for (&id, name) in operands.iter().zip(["q31", "q0", "q31"]) {
+                    assert_eq!(f.exprs[id], LlilExpr::Reg(name.into()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ternary_byte_operations_require_three_matching_byte_registers() {
-        for mnemonic in ["bsl", "bit", "bif"] {
+        for mnemonic in ["bsl", "bit", "bif", "mla", "mls"] {
             for operands in [
                 "v0.8b, v1.8b",
                 "v0.8b, v1.8b, v2.16b",

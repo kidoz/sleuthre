@@ -1891,6 +1891,8 @@ fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'s
         (VectorOpKind::Sub, 2) => Some(("sub_u8", "a[i] - b[i]")),
         // Use unsigned arithmetic even on targets with 16-bit int.
         (VectorOpKind::Mul, 2) => Some(("mul_u8", "(unsigned)a[i] * b[i]")),
+        (VectorOpKind::MulAccumulate, 3) => Some(("mla_u8", "d[i] + (unsigned)a[i] * b[i]")),
+        (VectorOpKind::MulSubtract, 3) => Some(("mls_u8", "d[i] - (unsigned)a[i] * b[i]")),
         (VectorOpKind::BitSelect, 3) => Some(("bit_select", "(d[i] & a[i]) | (~d[i] & b[i])")),
         (VectorOpKind::Neg, 1) => Some(("neg_u8", "0u - a[i]")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
