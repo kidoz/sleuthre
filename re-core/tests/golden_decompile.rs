@@ -1562,3 +1562,50 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_byte_logic_handles_both_widths_and_bic_operand_order() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x4e211c02, // and v2.16b,v0.16b,v1.16b
+        0x4ea11c03, // orr v3.16b,v0.16b,v1.16b
+        0x4e611c04, // bic v4.16b,v0.16b,v1.16b
+        0x0e211c05, // and v5.8b,v0.8b,v1.8b
+        0x0ea11c06, // orr v6.8b,v0.8b,v1.8b
+        0x0e611c07, // bic v7.8b,v0.8b,v1.8b
+        0x4e601c21, // bic v1.16b,v1.16b,v0.16b
+        0xad000c22, // stp q2,q3,[x1]
+        0xad011424, // stp q4,q5,[x1,#32]
+        0xad021c26, // stp q6,q7,[x1,#64]
+        0x3d801821, // str q1,[x1,#96]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["logic_le", "logic_be"]);
+    assert!(
+        !source.contains("immintrin") && !source.contains("_mm_"),
+        "{source}"
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[32], le[112], be[112];
+    for (unsigned i = 0; i < 32; ++i) input[i] = (uint8_t)(0xf0 - i * 7);
+    logic_le((intptr_t)input, (intptr_t)le);
+    logic_be((intptr_t)input, (intptr_t)be);
+    for (unsigned i = 0; i < 16; ++i) {
+        uint8_t a = input[i], b = input[16+i];
+        uint8_t expected[] = { a & b, a | b, a & ~b };
+        for (unsigned j = 0; j < 3; ++j) {
+            unsigned k = j * 16 + i;
+            if (le[k] != expected[j] || be[k] != expected[j]) return 1;
+            if (le[48+k] != (i < 8 ? expected[j] : 0)) return 2;
+            if (be[48+k] != (i < 8 ? 0 : expected[j])) return 3;
+        }
+        if (le[96+i] != (b & ~a) || be[96+i] != (b & ~a)) return 4;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

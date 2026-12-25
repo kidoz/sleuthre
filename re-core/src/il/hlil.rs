@@ -397,26 +397,27 @@ impl SourceWriter {
 
     // Work on a private copy through unsigned char so the same C works
     // for native vectors and the struct fallback, even when Qd is a source.
-    fn xor_v128(&mut self, left: &HlilExpr, right: &HlilExpr) {
+    fn bitwise_v128(&mut self, op: &str, expression: &str, left: &HlilExpr, right: &HlilExpr) {
         self.needs_vec128 = true;
-        self.helpers
-            .entry("sleuthre_xor_v128".into())
-            .or_insert_with(|| {
-                format!(
-                    "#ifndef SLEUTHRE_XOR_V128_DEFINED
-#define SLEUTHRE_XOR_V128_DEFINED
-static inline {VEC128} sleuthre_xor_v128({VEC128} left, {VEC128} right) {{
+        let name = format!("sleuthre_{op}_v128");
+        self.helpers.entry(name.clone()).or_insert_with(|| {
+            let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            format!(
+                "#ifndef {guard}
+#define {guard}
+static inline {VEC128} {name}({VEC128} left, {VEC128} right) {{
     unsigned char *a = (unsigned char *)&left;
     const unsigned char *b = (const unsigned char *)&right;
-    for (unsigned i = 0; i < sizeof(left); ++i) a[i] ^= b[i];
+    for (unsigned i = 0; i < sizeof(left); ++i) a[i] = (unsigned char)({expression});
     return left;
 }}
 #endif
 
 "
-                )
-            });
-        self.write("sleuthre_xor_v128(");
+            )
+        });
+        self.write(&name);
+        self.write("(");
         write_child(self, left, 0, false);
         self.write(", ");
         write_child(self, right, 0, true);
@@ -1775,21 +1776,6 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             w.write("]");
         }
         HlilExpr::VectorOp {
-            kind: VectorOpKind::Xor,
-            element_type: VectorElementType::Int8,
-            width: width @ (64 | 128),
-            operands,
-        } if matches!(operands.as_slice(), [HlilExpr::Var(a), HlilExpr::Var(b)]
-            if a.starts_with('q') && b.starts_with('q')) =>
-        {
-            let xor = |w: &mut SourceWriter| w.xor_v128(&operands[0], &operands[1]);
-            if *width == 64 {
-                w.low64(xor);
-            } else {
-                xor(w);
-            }
-        }
-        HlilExpr::VectorOp {
             kind: VectorOpKind::SplatByte { value },
             element_type: VectorElementType::Int8,
             width: width @ (64 | 128),
@@ -1816,11 +1802,36 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             width,
             operands,
         } => {
-            let s = fmt_vector_op(kind, *element_type, *width, operands);
-            w.write(&s);
+            if *element_type == VectorElementType::Int8
+                && matches!(width, 64 | 128)
+                && let [left @ HlilExpr::Var(a), right @ HlilExpr::Var(b)] = operands.as_slice()
+                && a.starts_with('q')
+                && b.starts_with('q')
+                && let Some((op, expression)) = q_bitwise_helper(kind)
+            {
+                let emit = |w: &mut SourceWriter| w.bitwise_v128(op, expression, left, right);
+                if *width == 64 {
+                    w.low64(emit);
+                } else {
+                    emit(w);
+                }
+            } else {
+                w.write(&fmt_vector_op(kind, *element_type, *width, operands));
+            }
         }
     }
     None
+}
+
+fn q_bitwise_helper(kind: &VectorOpKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        VectorOpKind::And => Some(("and", "a[i] & b[i]")),
+        VectorOpKind::Or => Some(("or", "a[i] | b[i]")),
+        VectorOpKind::Xor => Some(("xor", "a[i] ^ b[i]")),
+        // AArch64 BIC complements the second source, unlike x86 PANDN.
+        VectorOpKind::AndNot => Some(("bic", "a[i] & ~b[i]")),
+        _ => None,
+    }
 }
 
 /// Return the precedence level for a binary operator.

@@ -779,35 +779,11 @@ fn lift_neon_instruction(
         "sqsub" | "uqsub" => lift_neon_binop(func, VectorOpKind::SubSaturate, elem_ty, width, ops),
 
         // --- Bitwise ---
-        "and" | "ands" => lift_neon_binop(func, VectorOpKind::And, elem_ty, width, ops),
-        // Both byte arrangements alias ORR when its sources are identical.
-        "orr" if matches!(ops, [_, a, b] if a == b && (a.ends_with(".16b") || a.ends_with(".8b"))) => {
-            lift_neon_move(func, elem_ty, width, &ops[..2])
-        }
-        "orr" => lift_neon_binop(func, VectorOpKind::Or, elem_ty, width, ops),
-        "eor" => {
-            // Read both Q values before writing Qd. Either source may alias
-            // the destination. Identical sources cancel without a read.
-            if let [dest, left, right] = ops
-                && let Some(number) = neon_byte_register(dest, width)
-                && let Some(lhs) = neon_byte_register(left, width)
-                && let Some(rhs) = neon_byte_register(right, width)
-            {
-                if lhs == rhs {
-                    return Some(neon_byte_fill(func, number, width, 0));
-                }
-                let left = func.reg(&format!("q{lhs}"));
-                let right = func.reg(&format!("q{rhs}"));
-                let src = func.vector_op(VectorOpKind::Xor, elem_ty, width, vec![left, right]);
-                Some(vec![LlilStmt::SetReg {
-                    dest: format!("q{number}"),
-                    src,
-                }])
-            } else {
-                lift_neon_binop(func, VectorOpKind::Xor, elem_ty, width, ops)
-            }
-        }
-        "bic" => lift_neon_binop(func, VectorOpKind::AndNot, elem_ty, width, ops),
+        "and" => lift_neon_bitwise(func, VectorOpKind::And, elem_ty, width, ops),
+        "orr" => lift_neon_bitwise(func, VectorOpKind::Or, elem_ty, width, ops),
+        "eor" => lift_neon_bitwise(func, VectorOpKind::Xor, elem_ty, width, ops),
+        "bic" => lift_neon_bitwise(func, VectorOpKind::AndNot, elem_ty, width, ops),
+        "ands" => lift_neon_binop(func, VectorOpKind::And, elem_ty, width, ops),
         "not" | "mvn" => lift_neon_unaryop(
             func,
             VectorOpKind::Intrinsic("vnot".into()),
@@ -998,6 +974,44 @@ fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) ->
         dest: format!("q{number}"),
         src,
     }]
+}
+
+/// Byte-register logic reads both inputs before writing Qd. Either input
+/// may alias the destination. Other forms keep their existing lowering.
+fn lift_neon_bitwise(
+    func: &mut LlilFunction,
+    kind: VectorOpKind,
+    elem_ty: VectorElementType,
+    width: u16,
+    ops: &[&str],
+) -> Option<Vec<LlilStmt>> {
+    if let [dest, left, right] = ops
+        && let Some(number) = neon_byte_register(dest, width)
+        && let Some(lhs) = neon_byte_register(left, width)
+        && let Some(rhs) = neon_byte_register(right, width)
+    {
+        if lhs == rhs {
+            // AND and OR preserve the selected bytes. EOR and BIC clear
+            // them. All four clear the upper half in the 8B arrangement.
+            match kind {
+                VectorOpKind::And | VectorOpKind::Or => {
+                    return lift_neon_move(func, elem_ty, width, &ops[..2]);
+                }
+                VectorOpKind::Xor | VectorOpKind::AndNot => {
+                    return Some(neon_byte_fill(func, number, width, 0));
+                }
+                _ => {}
+            }
+        }
+        let left = func.reg(&format!("q{lhs}"));
+        let right = func.reg(&format!("q{rhs}"));
+        let src = func.vector_op(kind, elem_ty, width, vec![left, right]);
+        return Some(vec![LlilStmt::SetReg {
+            dest: format!("q{number}"),
+            src,
+        }]);
+    }
+    lift_neon_binop(func, kind, elem_ty, width, ops)
 }
 
 /// Lift a NEON register move, retaining the width read from the source.
@@ -3123,58 +3137,53 @@ mod tests {
     }
 
     #[test]
-    fn lift_neon_and_16b() {
-        let insns = [make_insn(0x1000, "and", "v0.16b, v1.16b, v2.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp {
-                kind,
-                element_type,
-                width,
-                ..
-            } = &llil.exprs[*src]
-            {
-                assert_eq!(*kind, VectorOpKind::And);
+    fn byte_logic_preserves_register_order_and_width() {
+        for (mnemonic, expected) in [
+            ("and", VectorOpKind::And),
+            ("orr", VectorOpKind::Or),
+            ("bic", VectorOpKind::AndNot),
+        ] {
+            for (arrangement, bits) in [("8b", 64), ("16b", 128)] {
+                let operands = format!("v0.{arrangement}, v31.{arrangement}, v0.{arrangement}");
+                let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, &operands)]);
+                let [LlilStmt::SetReg { dest, src }] = f.instructions[0].stmts.as_slice() else {
+                    panic!("expected register write for {mnemonic} {operands}");
+                };
+                assert_eq!(dest, "q0");
+                let LlilExpr::VectorOp {
+                    kind,
+                    element_type,
+                    width,
+                    operands,
+                } = &f.exprs[*src]
+                else {
+                    panic!("expected vector operation");
+                };
+                assert_eq!(*kind, expected);
                 assert_eq!(*element_type, VectorElementType::Int8);
-                assert_eq!(*width, 128);
-            } else {
-                panic!("expected VectorOp::And");
+                assert_eq!(*width, bits);
+                assert_eq!(operands.len(), 2);
+                assert_eq!(f.exprs[operands[0]], LlilExpr::Reg("q31".into()));
+                assert_eq!(f.exprs[operands[1]], LlilExpr::Reg("q0".into()));
             }
-        } else {
-            panic!("expected SetReg");
         }
     }
 
     #[test]
-    fn lift_neon_orr_16b() {
-        let insns = [make_insn(0x1000, "orr", "v0.16b, v1.16b, v2.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
-                assert_eq!(*kind, VectorOpKind::Or);
-            } else {
-                panic!("expected VectorOp::Or");
-            }
-        } else {
-            panic!("expected SetReg");
-        }
-    }
-
-    #[test]
-    fn lift_neon_bic() {
-        let insns = [make_insn(0x1000, "bic", "v0.16b, v1.16b, v2.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
-                assert_eq!(*kind, VectorOpKind::AndNot);
-            } else {
-                panic!("expected VectorOp::AndNot");
-            }
-        } else {
-            panic!("expected SetReg");
+    fn byte_logic_requires_three_matching_register_arrangements() {
+        for (mnemonic, operands) in [
+            ("and", "v0.16b, v1.8b, v1.8b"),
+            ("orr", "v0.4s, #0x12, lsl #8"),
+            ("bic", "v0.8h, #0xab, lsl #8"),
+            ("bic", "v0.8b, v32.8b, v32.8b"),
+        ] {
+            let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, operands)]);
+            assert!(
+                !f.instructions[0].stmts.iter().any(
+                    |stmt| matches!(stmt, LlilStmt::SetReg {dest, ..} if dest.starts_with('q'))
+                ),
+                "{mnemonic} {operands}"
+            );
         }
     }
 
@@ -3468,13 +3477,25 @@ mod tests {
     }
 
     #[test]
-    fn byte_vector_moves_and_equal_source_orr_define_q_registers() {
+    fn byte_vector_moves_and_equal_source_logic_define_q_registers() {
         for (mnemonic, operands, dest, kind) in [
             ("orr", "v31.16b, v0.16b, v0.16b", "q31", VectorOpKind::Move),
-            ("orr", "v31.16b, v0.16b, v1.16b", "v31", VectorOpKind::Or),
+            ("and", "v31.16b, v0.16b, v0.16b", "q31", VectorOpKind::Move),
+            (
+                "bic",
+                "v31.16b, v0.16b, v0.16b",
+                "q31",
+                VectorOpKind::SplatByte { value: 0 },
+            ),
             ("mov", "v31.8b, v0.8b", "q31", VectorOpKind::Move),
             ("orr", "v31.8b, v0.8b, v0.8b", "q31", VectorOpKind::Move),
-            ("orr", "v31.8b, v0.8b, v1.8b", "v31", VectorOpKind::Or),
+            ("and", "v31.8b, v0.8b, v0.8b", "q31", VectorOpKind::Move),
+            (
+                "bic",
+                "v31.8b, v0.8b, v0.8b",
+                "q31",
+                VectorOpKind::SplatByte { value: 0 },
+            ),
         ] {
             let insns = [make_insn(0x1000, mnemonic, operands)];
             let f = lift_function("test", 0x1000, &insns);

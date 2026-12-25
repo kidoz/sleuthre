@@ -156,15 +156,23 @@ The `.8B` form keeps the low eight result bytes and clears the high eight
 using the project's byte order. Inferred Q0 through Q7 parameters follow
 register order even when the instruction reads Q1 first.
 
+The same rules apply to register forms of [`AND`](https://www.scs.stanford.edu/~zyedidia/arm64/and_advsimd.html),
+[`ORR`](https://www.scs.stanford.edu/~zyedidia/arm64/orr_advsimd_reg.html)
+and [`BIC`](https://www.scs.stanford.edu/~zyedidia/arm64/bic_advsimd_reg.html).
+For each byte, `BIC` computes `left & ~right`. For example, clearing
+the bits of `0xf0` selected by `0xaa` produces `0x50`. When the two
+sources are identical, `AND` and `ORR` copy the selected bytes and
+`BIC` clears the register. The `.8B` forms always clear the high half.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
 When a straight-line leaf function has no known signature and ends with
-a Q load, byte vector move, fill, or XOR into Q0, the decompiler treats Q0
-as a possible vector return. It shows the full register state, including
-the cleared upper half after an `.8B` move or fill.
+a Q load, byte vector move, fill, or bitwise operation into Q0, the
+decompiler treats Q0 as a possible vector return. It shows the full
+register state, including the cleared upper half after an `.8B` operation.
 A store from Q0 alone does not establish a return type.
 
 ## AArch64 page-relative data references

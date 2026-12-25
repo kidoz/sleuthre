@@ -2015,3 +2015,36 @@ fn vector_eor_tracks_both_sources_and_discards_dead_inputs() {
     );
     assert!(!code.text.contains("0x55") && !code.text.contains("sleuthre_xor_v128"));
 }
+
+#[test]
+fn equal_source_byte_logic_keeps_only_the_required_vector_inputs() {
+    // All operations write Q0 and use Q1 for both sources.
+    for (word, result) in [
+        (0x4e211c20, "q1"),                      // and .16b
+        (0x0e211c20, "sleuthre_low64_le(q1)"),   // and .8b
+        (0x4ea11c20, "q1"),                      // orr .16b (mov)
+        (0x0ea11c20, "sleuthre_low64_le(q1)"),   // orr .8b (mov)
+        (0x4e611c20, "sleuthre_splat_u8(0x00)"), // bic .16b
+        (0x0e611c20, "sleuthre_splat_u8(0x00)"), // bic .8b
+    ] {
+        let mut p = fixture(&[word, RET]);
+        analyze_transfers(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        let param = if result.contains("q1") {
+            "sleuthre_vec128 q1"
+        } else {
+            "void"
+        };
+        assert!(
+            code.text
+                .contains(&format!("sleuthre_vec128 example({param})")),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text.contains(&format!("return {result};")),
+            "{}",
+            code.text
+        );
+    }
+}
