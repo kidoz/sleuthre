@@ -1065,6 +1065,58 @@ fn register_copies_keep_the_original_page_and_create_no_reference() {
 }
 
 #[test]
+fn byte_operations_on_v9_preserve_the_page_in_x9() {
+    for order in [Endianness::Little, Endianness::Big] {
+        for word in [
+            0x0e228429, // add v9.8b,v1.8b,v2.8b
+            0x2e228429, // sub v9.8b,v1.8b,v2.8b
+            0x4e228429, // add v9.16b,v1.16b,v2.16b
+            0x6e228429, // sub v9.16b,v1.16b,v2.16b
+            0x0e229c29, // mul v9.8b,v1.8b,v2.8b
+            0x4e229c29, // mul v9.16b,v1.16b,v2.16b
+            0x2e20b829, // neg v9.8b,v1.8b
+            0x6e20b829, // neg v9.16b,v1.16b
+            0x0e229429, // mla v9.8b,v1.8b,v2.8b
+            0x4e229429, // mla v9.16b,v1.16b,v2.16b
+            0x2e229429, // mls v9.8b,v1.8b,v2.8b
+            0x6e229429, // mls v9.16b,v1.16b,v2.16b
+            0x0e226c29, // smin v9.8b,v1.8b,v2.8b
+            0x2e226c29, // umin v9.8b,v1.8b,v2.8b
+            0x0e226429, // smax v9.8b,v1.8b,v2.8b
+            0x2e226429, // umax v9.8b,v1.8b,v2.8b
+            0x4e226c29, // smin v9.16b,v1.16b,v2.16b
+            0x6e226c29, // umin v9.16b,v1.16b,v2.16b
+            0x4e226429, // smax v9.16b,v1.16b,v2.16b
+            0x6e226429, // umax v9.16b,v1.16b,v2.16b
+            0x2e228c29, // cmeq v9.8b,v1.8b,v2.8b
+            0x4e223429, // cmgt v9.16b,v1.16b,v2.16b
+            0x0e223c29, // cmge v9.8b,v1.8b,v2.8b
+            0x6e223429, // cmhi v9.16b,v1.16b,v2.16b
+            0x2e223c29, // cmhs v9.8b,v1.8b,v2.8b
+            0x4e209829, // cmeq v9.16b,v1.16b,#0
+            0x0e208829, // cmgt v9.8b,v1.8b,#0
+            0x6e208829, // cmge v9.16b,v1.16b,#0
+        ] {
+            let mut p = image(0x1000, &[PAGE, word, LOAD, RET], 0x3000, 0x200, order);
+            scan(&mut p);
+            assert_eq!(p.xrefs.from_address_xrefs.len(), 1);
+            check(&p.xrefs, 0x1008, 0x3128, &[XrefType::DataRead]);
+        }
+        // Scalar arithmetic overwrites the tracked page.
+        for word in [
+            0x8b020029, // add x9,x1,x2
+            0xcb020029, // sub x9,x1,x2
+            0x9b027c29, // mul x9,x1,x2
+            0xcb0103e9, // neg x9,x1
+        ] {
+            let mut p = image(0x1000, &[PAGE, word, LOAD, RET], 0x3000, 0x200, order);
+            scan(&mut p);
+            assert!(p.xrefs.from_address_xrefs.is_empty());
+        }
+    }
+}
+
+#[test]
 fn only_full_width_register_moves_propagate_a_page() {
     for overwrite in [
         0x2a0903ea, // mov w10,w9

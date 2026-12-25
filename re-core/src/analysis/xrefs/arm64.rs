@@ -93,6 +93,19 @@ impl PcRelativeAddresses {
             }
             // A SIMD destination is independent of the same-numbered X register.
             "mov" | "orr" if word & 0xbfe0_fc00 == 0x0ea0_1c00 => {}
+            // Byte arithmetic in .8B and .16B writes Vd, leaving Xd untouched.
+            "add" | "sub" if word & 0x9fe0_fc00 == 0x0e20_8400 => {}
+            "mul" if word & 0xbfe0_fc00 == 0x0e20_9c00 => {}
+            "mla" | "mls" if word & 0x9fe0_fc00 == 0x0e20_9400 => {}
+            "neg" if word & 0xbfff_fc00 == 0x2e20_b800 => {}
+            "smin" | "umin" if word & 0x9fe0_fc00 == 0x0e20_6c00 => {}
+            "smax" | "umax" if word & 0x9fe0_fc00 == 0x0e20_6400 => {}
+            // Byte comparisons write a vector mask. The zero forms have no Rm.
+            "cmeq" if word & 0xbfe0_fc00 == 0x2e20_8c00 => {}
+            "cmgt" | "cmhi" if word & 0x9fe0_fc00 == 0x0e20_3400 => {}
+            "cmge" | "cmhs" if word & 0x9fe0_fc00 == 0x0e20_3c00 => {}
+            "cmeq" if word & 0xbfff_fc00 == 0x0e20_9800 => {}
+            "cmgt" | "cmge" if word & 0x9fff_fc00 == 0x0e20_8800 => {}
             // 64-bit ADD/SUB immediate without flags. Bit 30 selects
             // subtraction and bit 22 scales the unsigned imm12 by 4096.
             "add" | "sub" if word & 0xbf80_0000 == 0x9100_0000 => {

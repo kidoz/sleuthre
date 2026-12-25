@@ -164,6 +164,10 @@ the bits of `0xf0` selected by `0xaa` produces `0x50`. When the two
 sources are identical, `AND` and `ORR` copy the selected bytes and
 `BIC` clears the register. The `.8B` forms always clear the high half.
 
+These byte arithmetic instructions clear the high eight bytes in the
+`.8B` form. A write to V9 leaves a page address in X9 available to later
+loads and stores.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.
