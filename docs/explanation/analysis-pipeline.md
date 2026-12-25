@@ -172,6 +172,22 @@ sets the low eight bytes of Q0 to `0xff` and clears the high eight.
 Since this result is independent of Q1, the instruction alone does
 not add Q1 to the function's parameters.
 
+Three bit-selection instructions read the old destination before writing it.
+The generated C uses `sleuthre_bit_select_v128(mask, if_set, if_clear)`.
+For each bit, a one in the mask selects the bit from `if_set` and a zero
+selects the bit from `if_clear`.
+
+| Instruction | Mask | If set | If clear |
+| --- | --- | --- | --- |
+| [`BSL Vd, Vn, Vm`](https://www.scs.stanford.edu/~zyedidia/arm64/bsl_advsimd.html) | Old Vd | Vn | Vm |
+| [`BIT Vd, Vn, Vm`](https://www.scs.stanford.edu/~zyedidia/arm64/bit_advsimd.html) | Vm | Vn | Old Vd |
+| [`BIF Vd, Vn, Vm`](https://www.scs.stanford.edu/~zyedidia/arm64/bif_advsimd.html) | Vm | Old Vd | Vn |
+
+When both choices use the same register, the decompiler drops the mask
+and emits a copy. If the mask is also one of two different choices, the
+operation reduces to OR or AND. Even a self-copy in the `.8B` form clears
+the high eight bytes.
+
 These byte arithmetic instructions clear the high eight bytes in the
 `.8B` form. A write to V9 leaves a page address in X9 available to later
 loads and stores.

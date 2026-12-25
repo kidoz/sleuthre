@@ -702,6 +702,9 @@ fn lift_neon_instruction(
             | "addp"
             | "tbl"
             | "bic"
+            | "bsl"
+            | "bit"
+            | "bif"
             | "not"
             | "scvtf"
             | "ucvtf"
@@ -780,6 +783,7 @@ fn lift_neon_instruction(
         "sqsub" | "uqsub" => lift_neon_binop(func, VectorOpKind::SubSaturate, elem_ty, width, ops),
 
         // --- Bitwise ---
+        "bsl" | "bit" | "bif" => lift_neon_bit_select(func, mnemonic, width, ops),
         "and" => lift_neon_byte_binop(func, VectorOpKind::And, elem_ty, width, ops),
         "orr" => lift_neon_byte_binop(func, VectorOpKind::Or, elem_ty, width, ops),
         "orn" => lift_neon_byte_binop(func, VectorOpKind::OrNot, elem_ty, width, ops),
@@ -974,6 +978,48 @@ fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) ->
 
 /// Byte-register operations read both inputs before writing Qd. Either input
 /// may alias the destination. Other forms keep their existing lowering.
+/// Normalize the three read-modify-write forms to (mask, if set, if clear).
+fn lift_neon_bit_select(
+    func: &mut LlilFunction,
+    mnemonic: &str,
+    width: u16,
+    ops: &[&str],
+) -> Option<Vec<LlilStmt>> {
+    let [dest, left, right] = ops else {
+        return None;
+    };
+    let d = neon_byte_register(dest, width)?;
+    let n = neon_byte_register(left, width)?;
+    let m = neon_byte_register(right, width)?;
+    let (mask, set, clear) = match mnemonic {
+        "bsl" => (d, n, m),
+        "bit" => (m, n, d),
+        "bif" => (m, d, n),
+        _ => return None,
+    };
+
+    // Fold aliases before tracking inputs. In particular, identical choices
+    // eliminate the mask even when it is the old destination.
+    let mut reg = |number| func.reg(&format!("q{number}"));
+    let (kind, operands) = if set == clear {
+        (VectorOpKind::Move, vec![reg(set)])
+    } else if mask == set {
+        (VectorOpKind::Or, vec![reg(mask), reg(clear)])
+    } else if mask == clear {
+        (VectorOpKind::And, vec![reg(mask), reg(set)])
+    } else {
+        (
+            VectorOpKind::BitSelect,
+            vec![reg(mask), reg(set), reg(clear)],
+        )
+    };
+    let src = func.vector_op(kind, VectorElementType::Int8, width, operands);
+    Some(vec![LlilStmt::SetReg {
+        dest: format!("q{d}"),
+        src,
+    }])
+}
+
 fn lift_neon_byte_unaryop(
     func: &mut LlilFunction,
     kind: VectorOpKind,
@@ -3189,6 +3235,29 @@ mod tests {
                 assert_eq!(operands.len(), 2);
                 assert_eq!(f.exprs[operands[0]], LlilExpr::Reg("q31".into()));
                 assert_eq!(f.exprs[operands[1]], LlilExpr::Reg("q0".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn ternary_byte_operations_require_three_matching_byte_registers() {
+        for mnemonic in ["bsl", "bit", "bif"] {
+            for operands in [
+                "v0.8b, v1.8b",
+                "v0.8b, v1.8b, v2.16b",
+                "v0.4s, v1.4s, v2.4s",
+                "v32.16b, v1.16b, v2.16b",
+                "v0.16b, v1.16b, #1",
+                "v0.16b, v1.16b, v2.16b, v3.16b",
+            ] {
+                let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, operands)]);
+                assert!(
+                    matches!(
+                        f.instructions[0].stmts.as_slice(),
+                        [LlilStmt::Unimplemented { .. }]
+                    ),
+                    "{mnemonic} {operands}"
+                );
             }
         }
     }

@@ -117,6 +117,8 @@ pub enum VectorOpKind {
     AndNot,
     OrNot,
     Not,
+    /// Select each bit from the second or third operand using the first as a mask.
+    BitSelect,
     // Shifts
     ShiftLeft,
     ShiftRight,
@@ -203,6 +205,7 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::AndNot => "vandn",
             VectorOpKind::OrNot => "vorn",
             VectorOpKind::Not => "vnot",
+            VectorOpKind::BitSelect => "vbitselect",
             VectorOpKind::ShiftLeft => "vshl",
             VectorOpKind::ShiftRight => "vshr",
             VectorOpKind::ShiftRightArith => "vsar",

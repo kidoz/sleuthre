@@ -439,6 +439,44 @@ static inline {VEC128} {name}({VEC128} left{parameter}) {{
         self.write(")");
     }
 
+    // All three operands are passed by value. Update the private copy of
+    // the mask or accumulator so aliases always see the incoming bytes.
+    fn ternary_byte_op_v128(
+        &mut self,
+        op: &str,
+        expression: &str,
+        value: &HlilExpr,
+        left: &HlilExpr,
+        right: &HlilExpr,
+    ) {
+        self.needs_vec128 = true;
+        let name = format!("sleuthre_{op}_v128");
+        self.helpers.entry(name.clone()).or_insert_with(|| {
+            let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            format!(
+                "#ifndef {guard}
+#define {guard}
+static inline {VEC128} {name}({VEC128} value, {VEC128} left, {VEC128} right) {{
+    unsigned char *d = (unsigned char *)&value;
+    const unsigned char *a = (const unsigned char *)&left;
+    const unsigned char *b = (const unsigned char *)&right;
+    for (unsigned i = 0; i < sizeof(value); ++i)
+        d[i] = (unsigned char)({expression});
+    return value;
+}}
+#endif
+
+"
+            )
+        });
+        self.write(&name);
+        self.write("(");
+        write_child(self, value, 0, false);
+        self.write(", ");
+        write_ternary_tail(self, left, right, ", ");
+        self.write(")");
+    }
+
     fn splat_byte(&mut self, value: u8) {
         self.needs_vec128 = true;
         self.helpers
@@ -1366,6 +1404,21 @@ fn write_child(w: &mut SourceWriter, expr: &HlilExpr, prec: u8, right: bool) {
     w.path = prev;
 }
 
+// Reserve the right subtree for the last two operands of a ternary
+// expression so that all three operands have distinct expression paths.
+fn write_ternary_tail(w: &mut SourceWriter, second: &HlilExpr, third: &HlilExpr, separator: &str) {
+    let prev = w.path;
+    w.path = if prev == 0 || prev >= 1 << 62 {
+        0
+    } else {
+        prev * 2 + 1
+    };
+    write_child(w, second, 0, false);
+    w.write(separator);
+    write_child(w, third, 0, true);
+    w.path = prev;
+}
+
 fn write_expr_prec(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) {
     let start = w.code.text.len();
     let calculation = write_inner(w, expr, parent_prec);
@@ -1444,18 +1497,7 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             }
             write_child(w, &args[0], 1, false);
             w.write(" ? ");
-            // Reserve the right subtree for the two values so that each
-            // operand has a distinct expression path.
-            let prev = w.path;
-            w.path = if prev == 0 || prev >= 1 << 62 {
-                0
-            } else {
-                prev * 2 + 1
-            };
-            write_child(w, &args[1], 0, false);
-            w.write(" : ");
-            write_child(w, &args[2], 0, true);
-            w.path = prev;
+            write_ternary_tail(w, &args[1], &args[2], " : ");
             if parent_prec > 0 {
                 w.write(")");
             }
@@ -1825,8 +1867,10 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
                     .iter()
                     .all(|arg| matches!(arg, HlilExpr::Var(name) if name.starts_with('q')))
             {
-                let emit =
-                    |w: &mut SourceWriter| w.byte_op_v128(op, expression, left, rest.first());
+                let emit = |w: &mut SourceWriter| match rest {
+                    [a, b] => w.ternary_byte_op_v128(op, expression, left, a, b),
+                    _ => w.byte_op_v128(op, expression, left, rest.first()),
+                };
                 if *width == 64 {
                     w.low64(emit);
                 } else {
@@ -1842,6 +1886,7 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
 
 fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'static str)> {
     match (kind, arity) {
+        (VectorOpKind::BitSelect, 3) => Some(("bit_select", "(d[i] & a[i]) | (~d[i] & b[i])")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
         (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),
         (VectorOpKind::Or, 2) => Some(("or", "a[i] | b[i]")),

@@ -1654,3 +1654,57 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_bit_selection_reads_the_old_destination_in_both_widths() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x3dc00802, // ldr q2,[x0,#32]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x6e621c23, // bsl v3.16b,v1.16b,v2.16b
+        0x3d800023, // str q3,[x1]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x2e621c23, // bsl v3.8b,v1.8b,v2.8b
+        0x3d800423, // str q3,[x1,#16]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x6ea21c23, // bit v3.16b,v1.16b,v2.16b
+        0x3d800823, // str q3,[x1,#32]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x2ea21c23, // bit v3.8b,v1.8b,v2.8b
+        0x3d800c23, // str q3,[x1,#48]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x6ee21c23, // bif v3.16b,v1.16b,v2.16b
+        0x3d801023, // str q3,[x1,#64]
+        0x4ea01c03, // mov v3.16b,v0.16b
+        0x2ee21c23, // bif v3.8b,v1.8b,v2.8b
+        0x3d801423, // str q3,[x1,#80]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["select_le", "select_be"]);
+    source.push_str(
+        r#"
+int main(void) {
+    // The eight bit positions cover every combination of D, N and M.
+    uint8_t input[48], le[96], be[96];
+    for (unsigned i = 0; i < 16; ++i) {
+        input[i] = 0xaa;
+        input[16+i] = 0xcc;
+        input[32+i] = 0xf0;
+    }
+    select_le((intptr_t)input, (intptr_t)le);
+    select_be((intptr_t)input, (intptr_t)be);
+    const uint8_t expected[] = { 0xd8, 0xca, 0xac };
+    for (unsigned op = 0; op < 3; ++op) {
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned k = op * 32 + i;
+            if (le[k] != expected[op] || be[k] != expected[op]) return 1;
+            if (le[k+16] != (i < 8 ? expected[op] : 0)) return 2;
+            if (be[k+16] != (i >= 8 ? expected[op] : 0)) return 3;
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

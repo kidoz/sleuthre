@@ -2145,3 +2145,38 @@ fn vector_negation_and_complement_returns_track_only_live_inputs() {
         );
     }
 }
+
+#[test]
+fn ternary_byte_operations_keep_only_live_inputs_in_register_order() {
+    let three = "sleuthre_vec128 q0, sleuthre_vec128 q1, sleuthre_vec128 q2";
+    let two = "sleuthre_vec128 q0, sleuthre_vec128 q1";
+    for (word, params, result) in [
+        (0x6e621c20, three, "sleuthre_bit_select_v128(q0, q1, q2)"), // bsl
+        (0x6ea21c20, three, "sleuthre_bit_select_v128(q2, q1, q0)"), // bit
+        (0x6ee21c20, three, "sleuthre_bit_select_v128(q2, q0, q1)"), // bif
+        // BSL with equal choices drops the old Q0 mask.
+        (0x6e611c20, "sleuthre_vec128 q1", "q1"),
+        // BIT and BIF inserting Q0 into itself ignore the mask but clear the high half.
+        (0x2ea11c00, "sleuthre_vec128 q0", "sleuthre_low64_le(q0)"),
+        (0x2ee11c00, "sleuthre_vec128 q0", "sleuthre_low64_le(q0)"),
+        // The old destination also serves as the insertion mask.
+        (0x6ea01c20, two, "sleuthre_and_v128(q0, q1)"),
+        (0x6ee01c20, two, "sleuthre_or_v128(q0, q1)"),
+    ] {
+        let mut p = fixture(&[word, RET]);
+        analyze_transfers(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text
+                .contains(&format!("sleuthre_vec128 example({params})")),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text.contains(&format!("return {result};")),
+            "{}",
+            code.text
+        );
+    }
+}

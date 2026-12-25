@@ -103,6 +103,7 @@ impl MlilExpr {
             | VectorOpKind::Xor
             | VectorOpKind::AndNot
             | VectorOpKind::OrNot => 2,
+            VectorOpKind::BitSelect => 3,
             _ => return None,
         };
         (operands.len() == count
@@ -895,7 +896,7 @@ pub(super) fn eliminate_unused_definitions(
     };
 
     let mut used: HashSet<SsaVar> = HashSet::new();
-    // A dead Q operation must not keep either input live. Visit consumers before their definitions.
+    // A dead Q operation must not keep its inputs live. Visit consumers before their definitions.
     for inst in func.instructions.iter().rev() {
         for stmt in inst.stmts.iter().rev() {
             match stmt {
