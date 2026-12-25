@@ -101,6 +101,10 @@ impl MlilExpr {
             VectorOpKind::Add
             | VectorOpKind::Sub
             | VectorOpKind::Mul
+            | VectorOpKind::SignedMin
+            | VectorOpKind::UnsignedMin
+            | VectorOpKind::SignedMax
+            | VectorOpKind::UnsignedMax
             | VectorOpKind::And
             | VectorOpKind::Or
             | VectorOpKind::Xor

@@ -217,6 +217,17 @@ These byte arithmetic instructions clear the high eight bytes in the
 `.8B` form. A write to V9 leaves a page address in X9 available to later
 loads and stores.
 
+Byte-vector minimum and maximum select one original byte per lane.
+[`SMIN`](https://www.scs.stanford.edu/~zyedidia/arm64/smin_advsimd.html)
+and [`SMAX`](https://www.scs.stanford.edu/~zyedidia/arm64/smax_advsimd.html)
+compare signed values. [`UMIN`](https://www.scs.stanford.edu/~zyedidia/arm64/umin_advsimd.html)
+and [`UMAX`](https://www.scs.stanford.edu/~zyedidia/arm64/umax_advsimd.html)
+compare unsigned values. For example, `0x80` represents −128 when signed
+and 128 when unsigned. Given `0x80` and `0x7f`, the signed minimum is
+`0x80` and the unsigned minimum is `0x7f`. The signed helpers flip bit 7
+for the comparison only. Identical sources reduce to a copy, which still
+clears the upper half in the `.8B` form.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.

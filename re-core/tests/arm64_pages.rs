@@ -2072,6 +2072,14 @@ fn vector_eor_tracks_both_sources_and_discards_dead_inputs() {
 fn equal_source_byte_operations_keep_only_the_required_vector_inputs() {
     // All operations write Q0 and use Q1 for both sources.
     for (word, result) in [
+        (0x4e216c20, "q1"),                           // smin .16b
+        (0x0e216c20, "sleuthre_low64_le(q1)"),        // smin .8b
+        (0x6e216c20, "q1"),                           // umin .16b
+        (0x2e216c20, "sleuthre_low64_le(q1)"),        // umin .8b
+        (0x4e216420, "q1"),                           // smax .16b
+        (0x0e216420, "sleuthre_low64_le(q1)"),        // smax .8b
+        (0x6e216420, "q1"),                           // umax .16b
+        (0x2e216420, "sleuthre_low64_le(q1)"),        // umax .8b
         (0x4e219c20, "sleuthre_mul_u8_v128(q1, q1)"), // mul .16b
         (
             0x0e219c20,

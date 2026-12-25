@@ -838,8 +838,16 @@ fn lift_neon_instruction(
         "fmls" => lift_neon_ternaryop(func, VectorOpKind::FusedMulSub, elem_ty, width, ops),
 
         // --- Min / Max ---
-        "smin" | "umin" => lift_neon_binop(func, VectorOpKind::Min, elem_ty, width, ops),
-        "smax" | "umax" => lift_neon_binop(func, VectorOpKind::Max, elem_ty, width, ops),
+        "smin" | "umin" if !has_neon_byte_arrangement(ops) => {
+            lift_neon_binop(func, VectorOpKind::Min, elem_ty, width, ops)
+        }
+        "smax" | "umax" if !has_neon_byte_arrangement(ops) => {
+            lift_neon_binop(func, VectorOpKind::Max, elem_ty, width, ops)
+        }
+        "smin" => lift_neon_byte_binop(func, VectorOpKind::SignedMin, elem_ty, width, ops),
+        "umin" => lift_neon_byte_binop(func, VectorOpKind::UnsignedMin, elem_ty, width, ops),
+        "smax" => lift_neon_byte_binop(func, VectorOpKind::SignedMax, elem_ty, width, ops),
+        "umax" => lift_neon_byte_binop(func, VectorOpKind::UnsignedMax, elem_ty, width, ops),
 
         // --- Move / Load / Store ---
         "mov" => lift_neon_move(func, elem_ty, width, ops),
@@ -1090,7 +1098,12 @@ fn lift_neon_byte_binop(
             // Equal sources cancel in SUB. ADD doubles and MUL squares each lane.
             // Every 8B form still clears the upper half.
             match kind {
-                VectorOpKind::And | VectorOpKind::Or => {
+                VectorOpKind::And
+                | VectorOpKind::Or
+                | VectorOpKind::SignedMin
+                | VectorOpKind::UnsignedMin
+                | VectorOpKind::SignedMax
+                | VectorOpKind::UnsignedMax => {
                     return lift_neon_move(func, elem_ty, width, &ops[..2]);
                 }
                 VectorOpKind::Sub | VectorOpKind::Xor | VectorOpKind::AndNot => {
@@ -3253,6 +3266,10 @@ mod tests {
             ("add", VectorOpKind::Add),
             ("sub", VectorOpKind::Sub),
             ("mul", VectorOpKind::Mul),
+            ("smin", VectorOpKind::SignedMin),
+            ("umin", VectorOpKind::UnsignedMin),
+            ("smax", VectorOpKind::SignedMax),
+            ("umax", VectorOpKind::UnsignedMax),
             ("and", VectorOpKind::And),
             ("orr", VectorOpKind::Or),
             ("orn", VectorOpKind::OrNot),
@@ -4013,7 +4030,7 @@ mod tests {
 
     #[test]
     fn byte_arithmetic_and_comparisons_reject_malformed_operands() {
-        for mnemonic in ["add", "sub", "mul"] {
+        for mnemonic in ["add", "sub", "mul", "smin", "umin", "smax", "umax"] {
             for operands in [
                 "v0.8b, v1.8b",
                 "v0.8b, v1.8b, v2.16b",

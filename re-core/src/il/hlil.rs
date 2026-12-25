@@ -1895,6 +1895,16 @@ fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'s
         (VectorOpKind::MulSubtract, 3) => Some(("mls_u8", "d[i] - (unsigned)a[i] * b[i]")),
         (VectorOpKind::BitSelect, 3) => Some(("bit_select", "(d[i] & a[i]) | (~d[i] & b[i])")),
         (VectorOpKind::Neg, 1) => Some(("neg_u8", "0u - a[i]")),
+        // Flipping bit 7 maps signed byte order to unsigned order. Select
+        // the original byte so no out-of-range signed cast is needed.
+        (VectorOpKind::SignedMin, 2) => {
+            Some(("min_s8", "(a[i] ^ 0x80u) < (b[i] ^ 0x80u) ? a[i] : b[i]"))
+        }
+        (VectorOpKind::UnsignedMin, 2) => Some(("min_u8", "a[i] < b[i] ? a[i] : b[i]")),
+        (VectorOpKind::SignedMax, 2) => {
+            Some(("max_s8", "(a[i] ^ 0x80u) > (b[i] ^ 0x80u) ? a[i] : b[i]"))
+        }
+        (VectorOpKind::UnsignedMax, 2) => Some(("max_u8", "a[i] > b[i] ? a[i] : b[i]")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
         (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),
         (VectorOpKind::Or, 2) => Some(("or", "a[i] | b[i]")),

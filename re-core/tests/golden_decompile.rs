@@ -1827,3 +1827,54 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_byte_min_and_max_distinguish_signed_and_unsigned_order() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x4e216c02, // smin v2.16b,v0.16b,v1.16b
+        0x0e206c23, // smin v3.8b,v1.8b,v0.8b
+        0xad000c22, // stp q2,q3,[x1]
+        0x6e216c02, // umin v2.16b,v0.16b,v1.16b
+        0x2e206c23, // umin v3.8b,v1.8b,v0.8b
+        0xad010c22, // stp q2,q3,[x1,#32]
+        0x4e216402, // smax v2.16b,v0.16b,v1.16b
+        0x0e206423, // smax v3.8b,v1.8b,v0.8b
+        0xad020c22, // stp q2,q3,[x1,#64]
+        0x6e216402, // umax v2.16b,v0.16b,v1.16b
+        0x2e206420, // umax v0.8b,v1.8b,v0.8b
+        0xad030022, // stp q2,q0,[x1,#96]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["extrema_le", "extrema_be"]);
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[32], le[128], be[128];
+    // Exercise every pair in each half, with different values in adjacent lanes.
+    for (unsigned base = 0; base < 65536; base += 8) {
+        for (unsigned i = 0; i < 16; ++i) {
+            input[i] = (uint8_t)(base + i);
+            input[16+i] = (uint8_t)((base >> 8) + 37*i);
+        }
+        extrema_le((intptr_t)input, (intptr_t)le);
+        extrema_be((intptr_t)input, (intptr_t)be);
+        for (unsigned i = 0; i < 16; ++i) {
+            int a = input[i], b = input[16+i];
+            int sa = a < 128 ? a : a - 256;
+            int sb = b < 128 ? b : b - 256;
+            int expected[] = { sa < sb ? a : b, a < b ? a : b, sa > sb ? a : b, a > b ? a : b };
+            for (unsigned op = 0; op < 4; ++op) {
+                unsigned k = 32*op + i;
+                if (le[k] != expected[op] || be[k] != expected[op]) return 1;
+                if (le[k+16] != (i < 8 ? expected[op] : 0)) return 2;
+                if (be[k+16] != (i >= 8 ? expected[op] : 0)) return 3;
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}
