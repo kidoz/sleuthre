@@ -780,6 +780,10 @@ fn lift_neon_instruction(
 
         // --- Bitwise ---
         "and" | "ands" => lift_neon_binop(func, VectorOpKind::And, elem_ty, width, ops),
+        // Both byte arrangements alias ORR when its sources are identical.
+        "orr" if matches!(ops, [_, a, b] if a == b && (a.ends_with(".16b") || a.ends_with(".8b"))) => {
+            lift_neon_move(func, elem_ty, width, &ops[..2])
+        }
         "orr" => lift_neon_binop(func, VectorOpKind::Or, elem_ty, width, ops),
         "eor" => lift_neon_binop(func, VectorOpKind::Xor, elem_ty, width, ops),
         "bic" => lift_neon_binop(func, VectorOpKind::AndNot, elem_ty, width, ops),
@@ -947,7 +951,7 @@ fn lift_neon_ternaryop(
     }])
 }
 
-/// Lift NEON `mov v0.16b, v1.16b`.
+/// Lift a NEON register move, retaining the width read from the source.
 fn lift_neon_move(
     func: &mut LlilFunction,
     elem_ty: VectorElementType,
@@ -957,13 +961,31 @@ fn lift_neon_move(
     if ops.len() < 2 {
         return None;
     }
-    let dest = extract_neon_reg(ops[0]);
-    let src = func.reg(extract_neon_reg(ops[1]));
+    // Both forms define all of Qd. The 8B form clears bits 127:64.
+    // Individual lane writes do not have this property.
+    let arrangement = if width == 64 { ".8b" } else { ".16b" };
+    let (dest, source) = if let [dest, source] = ops
+        && dest.ends_with(arrangement)
+        && source.ends_with(arrangement)
+    {
+        let q = |reg: &str| {
+            let number = reg
+                .strip_prefix('v')?
+                .strip_suffix(arrangement)?
+                .parse::<u8>()
+                .ok()?;
+            (number < 32).then(|| format!("q{number}"))
+        };
+        (q(dest)?, q(source)?)
+    } else {
+        (
+            extract_neon_reg(ops[0]).to_owned(),
+            extract_neon_reg(ops[1]).to_owned(),
+        )
+    };
+    let src = func.reg(&source);
     let expr = func.vector_op(VectorOpKind::Move, elem_ty, width, vec![src]);
-    Some(vec![LlilStmt::SetReg {
-        dest: dest.to_string(),
-        src: expr,
-    }])
+    Some(vec![LlilStmt::SetReg { dest, src: expr }])
 }
 
 /// Lift NEON `dup v0.4s, w1` (broadcast scalar to all lanes).
@@ -3357,14 +3379,39 @@ mod tests {
         let insns = [make_insn(0x1000, "mov", "v0.16b, v1.16b")];
         let llil = lift_function("test", 0x1000, &insns);
         if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
+            assert_eq!(dest, "q0");
+            if let LlilExpr::VectorOp { kind, operands, .. } = &llil.exprs[*src] {
                 assert_eq!(*kind, VectorOpKind::Move);
+                assert!(
+                    matches!(operands.as_slice(), [id] if llil.exprs[*id] == LlilExpr::Reg("q1".into()))
+                );
             } else {
                 panic!("expected VectorOp::Move");
             }
         } else {
             panic!("expected SetReg");
+        }
+    }
+
+    #[test]
+    fn byte_vector_moves_and_equal_source_orr_define_q_registers() {
+        for (mnemonic, operands, dest, kind) in [
+            ("orr", "v31.16b, v0.16b, v0.16b", "q31", VectorOpKind::Move),
+            ("orr", "v31.16b, v0.16b, v1.16b", "v31", VectorOpKind::Or),
+            ("mov", "v31.8b, v0.8b", "q31", VectorOpKind::Move),
+            ("orr", "v31.8b, v0.8b, v0.8b", "q31", VectorOpKind::Move),
+            ("orr", "v31.8b, v0.8b, v1.8b", "v31", VectorOpKind::Or),
+        ] {
+            let insns = [make_insn(0x1000, mnemonic, operands)];
+            let f = lift_function("test", 0x1000, &insns);
+            let LlilStmt::SetReg { dest: reg, src } = &f.instructions[0].stmts[0] else {
+                panic!("expected register write")
+            };
+            assert_eq!(reg, dest);
+            let bits = if operands.contains(".8b") { 64 } else { 128 };
+            assert!(
+                matches!(&f.exprs[*src], LlilExpr::VectorOp { kind: op, width, .. } if op == &kind && *width == bits)
+            );
         }
     }
 

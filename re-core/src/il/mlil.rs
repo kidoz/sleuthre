@@ -82,6 +82,25 @@ pub enum MlilExpr {
     },
 }
 
+impl MlilExpr {
+    /// Keep an AArch64 vector copy explicit through SSA so that later
+    /// writes to either register cannot change which value a store uses.
+    pub(super) fn vector_copy(&self) -> Option<(&SsaVar, u16)> {
+        if let Self::VectorOp {
+            kind: VectorOpKind::Move,
+            element_type: VectorElementType::Int8,
+            width: width @ (64 | 128),
+            operands,
+        } = self
+            && let [Self::Var(source)] = operands.as_slice()
+            && source.name.starts_with('q')
+        {
+            return Some((source, *width));
+        }
+        None
+    }
+}
+
 /// MLIL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MlilStmt {
@@ -817,25 +836,20 @@ pub(super) fn eliminate_unused_definitions(
     // An unimplemented instruction reads an unknown set of registers (e.g.
     // `div ecx` implicitly reads eax/edx): any definition feeding it would
     // look dead. No elimination is sound in that case.
-    let has_unknown_effects = func.instructions.iter().any(|i| {
-        i.stmts
-            .iter()
-            .any(|s| matches!(s, MlilStmt::Unimplemented { .. }))
-    });
-    if has_unknown_effects {
-        return;
+    let mut straight_line = true;
+    for stmt in func.instructions.iter().flat_map(|i| &i.stmts) {
+        match stmt {
+            MlilStmt::Unimplemented { .. } => return,
+            MlilStmt::Call { .. } | MlilStmt::Jump { .. } | MlilStmt::BranchIf { .. } => {
+                straight_line = false;
+            }
+            _ => {}
+        }
     }
 
-    // In a straight-line leaf, an unversioned scalar read is the input,
-    // never a later definition. After propagating a register swap, retaining
-    // those copies would overwrite one input before reading the other.
-    let scalar_leaf = fp_return.is_some()
-        && func.instructions.iter().flat_map(|i| &i.stmts).all(|s| {
-            !matches!(
-                s,
-                MlilStmt::Call { .. } | MlilStmt::Jump { .. } | MlilStmt::BranchIf { .. }
-            )
-        });
+    // In a straight-line leaf, a read before the first definition is the
+    // input. Only the final definition can supply an implicit FP/SIMD return.
+    let scalar_leaf = fp_return.is_some() && straight_line;
     let final_fp = if scalar_leaf {
         func.instructions
             .iter()
@@ -852,9 +866,16 @@ pub(super) fn eliminate_unused_definitions(
     };
 
     let mut used: HashSet<SsaVar> = HashSet::new();
-    for inst in &func.instructions {
-        for stmt in &inst.stmts {
+    // In a straight-line chain, a dead vector copy must not keep its
+    // own source live. Visit consumers before their definitions.
+    for inst in func.instructions.iter().rev() {
+        for stmt in inst.stmts.iter().rev() {
             match stmt {
+                MlilStmt::Assign { dest, src }
+                    if straight_line
+                        && src.vector_copy().is_some()
+                        && !used.contains(dest)
+                        && !(implicit_return && final_fp.as_ref() == Some(dest)) => {}
                 MlilStmt::Assign { src, .. } => collect_ssavars_in_expr(src, &mut used),
                 MlilStmt::Store { addr, value, .. } => {
                     collect_ssavars_in_expr(addr, &mut used);
@@ -895,6 +916,24 @@ pub(super) fn eliminate_unused_definitions(
                 // copy. It can become dead when a call consumes a whole pair.
                 let copy = matches!(src, MlilExpr::Var(_))
                     || matches!(src, MlilExpr::Cast { operand, .. } if matches!(operand.as_ref(), MlilExpr::Var(_)));
+                // Only the last Q0 definition can supply a vector return.
+                // Keep the conservative treatment of unrelated loads and
+                // stack restores, which can balance a live spill.
+                let vector_result = fp_return == Some("q0") && dest.name == "q0"
+                    && matches!(src, MlilExpr::Load { addr, size: 16 } if !is_stack_relative_addr(addr));
+                if straight_line && (vector_result || src.vector_copy().is_some()) {
+                    if implicit_return && final_fp.as_ref() == Some(dest) {
+                        return true;
+                    }
+                    // Only a full-width self-copy is redundant. MOV .8B
+                    // clears the upper half even when the registers match.
+                    if dest.version == 0
+                        && matches!(src.vector_copy(), Some((v, 128)) if v.name == dest.name)
+                    {
+                        return false;
+                    }
+                    return used.contains(dest);
+                }
                 // Compilers also clear XMM0 before CVTSI2S* to avoid
                 // a false dependency. The scalar write supersedes that zero.
                 if scalar_leaf

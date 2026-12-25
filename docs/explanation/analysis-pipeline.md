@@ -120,13 +120,27 @@ into a temporary followed by a store of that temporary. Each helper uses
 even when the addresses are unaligned or the source and destination overlap.
 A paired load or store transfers two separate 16-byte values.
 
+[`MOV Vd.16B, Vn.16B`](https://www.scs.stanford.edu/~zyedidia/arm64/mov_orr_advsimd_reg.html)
+copies all 16 bytes between Q registers. The equivalent `ORR` uses the
+same register for both sources. For example, after `mov v2.16b, v1.16b`,
+a new load into Q1 leaves Q2 unchanged. A subsequent `str q2, [x0]`
+writes the original bytes. The copy itself creates no memory reference.
+
+`MOV Vd.8B, Vn.8B` copies the low 64 bits and clears the high 64 bits,
+even when the source and destination are the same register. For a later
+`STR Qd`, the generated C keeps the first eight bytes on little-endian
+targets and the last eight on big-endian targets. The other eight bytes
+are zero. A move between individual lanes has different semantics.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
 When a straight-line leaf function has no known signature and ends with
-a load into Q0, the decompiler treats Q0 as a possible vector return.
+a Q load or a byte vector move into Q0, the decompiler treats Q0 as a
+possible vector return. It shows the full register state, including the
+cleared upper half after an `.8B` move.
 A store from Q0 alone does not establish a return type.
 
 ## AArch64 page-relative data references

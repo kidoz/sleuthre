@@ -1381,3 +1381,65 @@ int main(void) {
 "#,
     );
 }
+
+#[test]
+fn generated_arm64_narrow_move_clears_the_high_half_and_preserves_the_source() {
+    use re_core::arch::Endianness;
+    use re_core::project::{FunctionChange, Project};
+    let words = [
+        0x3dc00000u32, // ldr q0,[x0]
+        0x0ea01c01,    // mov v1.8b,v0.8b
+        0x4ea11c22,    // mov v2.16b,v1.16b
+        0x3d800022,    // str q2,[x1]
+        0x3d800420,    // str q0,[x1,#16]
+        0xd65f03c0,    // ret
+    ];
+    let mut source = String::new();
+    for (order, name) in [
+        (Endianness::Little, "copy_le"),
+        (Endianness::Big, "copy_be"),
+    ] {
+        let bytes: Vec<_> = words
+            .into_iter()
+            .flat_map(|w| match order {
+                Endianness::Little => w.to_le_bytes(),
+                Endianness::Big => w.to_be_bytes(),
+            })
+            .collect();
+        let mut p = Project::new(name.into(), "copy.bin".into());
+        p.arch = Architecture::Arm64;
+        p.types.arch = p.arch;
+        p.endianness = order;
+        let size = bytes.len() as u64;
+        p.memory_map
+            .add_segment(MemorySegment {
+                name: "text".into(),
+                start: common::ENTRY,
+                size,
+                data: bytes,
+                permissions: Permissions::EXECUTE | Permissions::READ,
+            })
+            .unwrap();
+        p.edit_function(common::ENTRY, FunctionChange::Create(common::ENTRY + size))
+            .unwrap();
+        source.push_str(&common::code(&mut p).replace("sub_1000", name));
+        source.push('\n');
+    }
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[16], le[32], be[32];
+    for (int i = 0; i < 16; ++i) input[i] = i + 1;
+    copy_le((intptr_t)input, (intptr_t)le);
+    copy_be((intptr_t)input, (intptr_t)be);
+    for (int i = 0; i < 16; ++i) {
+        if (le[i] != (i < 8 ? input[i] : 0)) return 1;
+        if (be[i] != (i < 8 ? 0 : input[i])) return 2;
+        if (le[16+i] != input[i] || be[16+i] != input[i]) return 3;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

@@ -189,6 +189,7 @@ impl Project {
             name,
             instructions,
             self.arch,
+            self.endianness,
             &symbols,
             Some(&info),
             &self.types,

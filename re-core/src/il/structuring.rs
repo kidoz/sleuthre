@@ -143,13 +143,13 @@ fn default_word_type(arch: crate::arch::Architecture) -> &'static str {
     }
 }
 
-/// Return `true` if any expression in the MLIL function is a `VectorOp`.
+/// Whole-register copies render as plain assignments without intrinsics.
 fn mlil_uses_vector_ops(mlil: &MlilFunction) -> bool {
     fn expr_has_vector(expr: &crate::il::mlil::MlilExpr) -> bool {
         use crate::il::mlil::MlilExpr;
         match expr {
             MlilExpr::Select(args) => args.iter().any(expr_has_vector),
-            MlilExpr::VectorOp { .. } => true,
+            MlilExpr::VectorOp { .. } => expr.vector_copy().is_none(),
             MlilExpr::BinOp { left, right, .. } => expr_has_vector(left) || expr_has_vector(right),
             MlilExpr::UnaryOp { operand, .. } => expr_has_vector(operand),
             MlilExpr::Load { addr, .. } => expr_has_vector(addr),
@@ -526,9 +526,9 @@ fn collect_reads_from_expr(expr: &MlilExpr) -> Vec<String> {
     }
 }
 
-// A leaf ending with a load into the short-vector return register can
+// A leaf ending with a load or copy into the short-vector return register can
 // supply a 128-bit result. Do not guess across a call or control-flow join.
-fn returns_q0_load(mlil: &MlilFunction) -> bool {
+fn returns_q0(mlil: &MlilFunction) -> bool {
     let mut stmts = mlil.instructions.iter().flat_map(|i| &i.stmts).rev();
     if !matches!(stmts.next(), Some(MlilStmt::Return)) {
         return false;
@@ -538,7 +538,8 @@ fn returns_q0_load(mlil: &MlilFunction) -> bool {
         !matches!(s, MlilStmt::Nop)
             && !matches!(s, MlilStmt::Assign { dest, .. } if dest.name == "sp")
     });
-    matches!(last, Some(MlilStmt::Assign { dest, src: MlilExpr::Load { size: 16, .. } }) if dest.name == "q0")
+    matches!(last, Some(MlilStmt::Assign { dest, src }) if dest.name == "q0"
+        && (matches!(src, MlilExpr::Load { size: 16, .. }) || src.vector_copy().is_some()))
         && stmts.all(|s| {
             matches!(
                 s,
@@ -547,7 +548,7 @@ fn returns_q0_load(mlil: &MlilFunction) -> bool {
         })
 }
 
-// Use actual memory transfers to identify vector inputs and SSA temporaries.
+// Use memory transfers and byte vector moves to identify vector inputs and SSA temporaries.
 // The scalar type inference pass has no 128-bit integer type.
 fn type_vector_transfers(mlil: &MlilFunction, info: &mut DecompileInfo) {
     let mut vectors = HashSet::new();
@@ -557,6 +558,13 @@ fn type_vector_transfers(mlil: &MlilFunction, info: &mut DecompileInfo) {
                 dest,
                 src: MlilExpr::Load { size: 16, .. },
             } => dest,
+            MlilStmt::Assign { dest, src } => {
+                let Some((source, _)) = src.vector_copy() else {
+                    continue;
+                };
+                vectors.insert(hlil::pretty_var_name(source));
+                dest
+            }
             MlilStmt::Store {
                 value: MlilExpr::Var(src),
                 size: 16,
@@ -3116,6 +3124,7 @@ pub fn decompile(
         name,
         instructions,
         arch,
+        arch.default_endianness(),
         symbols,
         type_info,
         types,
@@ -3131,6 +3140,7 @@ pub(crate) fn decompile_with_calls(
     name: &str,
     instructions: &[crate::disasm::Instruction],
     arch: crate::arch::Architecture,
+    endianness: crate::arch::Endianness,
     symbols: &HashMap<u64, String>,
     type_info: Option<&FunctionTypeInfo>,
     types: &TypeManager,
@@ -3222,7 +3232,7 @@ pub(crate) fn decompile_with_calls(
     let vector_return = arch == crate::arch::Architecture::Arm64
         && signature.is_none()
         && !explicit_returns
-        && returns_q0_load(&mlil);
+        && returns_q0(&mlil);
     let fp_return = signature
         .and_then(|sig| float_bits(&sig.return_type))
         .and_then(|bits| resolve_abi(arch, cc)?.float_register(0, bits))
@@ -3485,7 +3495,16 @@ pub(crate) fn decompile_with_calls(
         type_vector_transfers(&mlil, &mut info);
     }
 
-    hlil::render_with_origins(name, &hlil_stmts, &info, types, origins, calls, expressions)
+    hlil::render_with_origins(
+        name,
+        &hlil_stmts,
+        &info,
+        types,
+        origins,
+        calls,
+        expressions,
+        endianness,
+    )
 }
 
 /// Walk HLIL statements looking for indirect calls through a vtable pointer.

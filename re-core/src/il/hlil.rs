@@ -3,6 +3,7 @@
 //! Structured representation with if/else, while, for, switch constructs.
 //! Generates C-like pseudocode.
 
+use crate::arch::Endianness;
 use crate::il::llil::{
     BinOp, ConversionInt, FlagCondition, RoundingMode, UnaryOp, VectorElementType, VectorOpKind,
 };
@@ -292,6 +293,7 @@ struct SourceWriter {
     helpers_at: usize,
     needs_math: bool,
     needs_vec128: bool,
+    endianness: Endianness,
     helpers: std::collections::BTreeMap<String, String>,
 }
 
@@ -308,6 +310,7 @@ impl SourceWriter {
             helpers_at: 0,
             needs_math: false,
             needs_vec128: false,
+            endianness: Endianness::Little,
             helpers: Default::default(),
         }
     }
@@ -389,6 +392,24 @@ impl SourceWriter {
         });
         self.write(&format!("{name}((uintptr_t)("));
         write_child(self, addr, 0, false);
+        self.write(")");
+    }
+
+    // Q loads and stores preserve memory order. Clear the bytes for bits
+    // 127:64 in a private copy, using the project's byte order.
+    fn low64(&mut self, source: &HlilExpr) {
+        self.needs_vec128 = true;
+        let (name, offset) = match self.endianness {
+            Endianness::Little => ("sleuthre_low64_le", 8),
+            Endianness::Big => ("sleuthre_low64_be", 0),
+        };
+        self.helpers.entry(name.into()).or_insert_with(|| {
+            let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            format!("#ifndef {guard}\n#define {guard}\n#include <string.h>\nstatic inline {VEC128} {name}({VEC128} value) {{\n    memset((unsigned char *)&value + {offset}, 0, 8);\n    return value;\n}}\n#endif\n\n")
+        });
+        self.write(name);
+        self.write("(");
+        write_child(self, source, 0, false);
         self.write(")");
     }
 
@@ -539,6 +560,9 @@ impl SourceWriter {
 
 /// Convert an MLIL expression to HLIL (strip SSA versions, simplify names).
 pub fn mlil_to_hlil_expr(expr: &MlilExpr) -> HlilExpr {
+    if let Some((source, 128)) = expr.vector_copy() {
+        return HlilExpr::Var(pretty_var_name(source));
+    }
     match expr {
         MlilExpr::Var(ssa) => HlilExpr::Var(pretty_var_name(ssa)),
         MlilExpr::Cast {
@@ -730,9 +754,11 @@ pub fn render_pseudocode_with_info(
         Default::default(),
         &Default::default(),
         Default::default(),
+        Endianness::Little,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_with_origins(
     name: &str,
     stmts: &[HlilStmt],
@@ -741,8 +767,10 @@ pub(super) fn render_with_origins(
     origins: CallOrigins,
     calls: &std::collections::BTreeMap<u64, crate::project::CallPrototype>,
     expressions: super::origins::Expressions,
+    endianness: Endianness,
 ) -> DecompiledCode {
     let mut w = SourceWriter::new();
+    w.endianness = endianness;
     w.needs_vec128 = info.return_type == VEC128
         || info
             .params
@@ -1695,6 +1723,14 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             w.write("[");
             write_expr(w, index);
             w.write("]");
+        }
+        HlilExpr::VectorOp {
+            kind: VectorOpKind::Move,
+            element_type: VectorElementType::Int8,
+            width: 64,
+            operands,
+        } if matches!(operands.as_slice(), [HlilExpr::Var(name)] if name.starts_with('q')) => {
+            w.low64(&operands[0]);
         }
         HlilExpr::VectorOp {
             kind,

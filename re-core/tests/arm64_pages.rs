@@ -1698,3 +1698,170 @@ fn vector_spill_and_reload_keep_a_full_width_stack_slot() {
     assert!(code.text.contains("var_s10 = q0;"));
     assert!(code.text.contains("return var_s10;"));
 }
+
+#[test]
+fn vector_copy_chain_preserves_full_width_loads_stores_and_origins() {
+    use re_core::il::hlil::AnnotationKind;
+
+    // Copy Q1 via Q31 to Q2. Neither MOV reads the pool a second time.
+    let mut p = fixture(&[
+        PAGE, 0x3dc04921, // ldr q1,[x9,#0x120]
+        0x4ea11c3f, // mov v31.16b,v1.16b
+        0x4ebf1fe2, // mov v2.16b,v31.16b
+        0x3d804d22, // str q2,[x9,#0x130]
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    check(&p.xrefs, 0x1010, 0x3130, &[XrefType::DataWrite]);
+    for site in [0x1008, 0x100c] {
+        assert!(!p.xrefs.from_address_xrefs.contains_key(&site));
+    }
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert_eq!(
+        code.text.matches("sleuthre_load_v128((uintptr_t)").count(),
+        1,
+        "{}",
+        code.text
+    );
+    for (site, assignment) in [(0x1008, "q31 = q1;"), (0x100c, "q2 = q31;")] {
+        assert!(
+            code.annotations.iter().any(
+                |a| matches!(a.kind, AnnotationKind::Instruction(pc) if pc == site)
+                    && code.text[a.start..a.end].contains(assignment)
+            ),
+            "{}",
+            code.text
+        );
+    }
+    for reg in ["q1", "q31", "q2"] {
+        assert!(code.text.contains(&format!("sleuthre_vec128 {reg};")));
+    }
+    assert!(
+        code.text
+            .contains("sleuthre_store_v128((uintptr_t)(counter), q2);")
+    );
+    assert!(!code.text.contains("simd Move") && !code.text.contains("immintrin"));
+}
+
+#[test]
+fn vector_copy_keeps_the_old_source_when_the_register_is_reloaded() {
+    let mut p = fixture(&[
+        0x3dc00000, // ldr q0,[x0]
+        0x4ea01c01, // mov v1.16b,v0.16b
+        0x3dc00400, // ldr q0,[x0,#16]
+        0x3d800021, // str q1,[x1]
+        0x3d800420, // str q0,[x1,#16]
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    let mut rest = code.text.as_str();
+    for line in [
+        "q0_1 = sleuthre_load_v128((uintptr_t)(arg0));",
+        "q1 = q0_1;",
+        "q0_2 = sleuthre_load_v128((uintptr_t)(arg0 + 0x10));",
+        "sleuthre_store_v128((uintptr_t)(arg1), q1);",
+        "sleuthre_store_v128((uintptr_t)(arg1 + 0x10), q0_2);",
+    ] {
+        rest = rest
+            .split_once(line)
+            .unwrap_or_else(|| panic!("missing {line} in {}", code.text))
+            .1;
+    }
+}
+
+#[test]
+fn vector_copies_keep_input_and_return_types_without_redundant_moves() {
+    for (words, signature, result) in [
+        (
+            vec![0x4ea01c00, RET],
+            "sleuthre_vec128 example(sleuthre_vec128 q0)",
+            "return q0;",
+        ),
+        (
+            vec![0x4ea01c00, 0x3d800000, RET],
+            "void example(int64_t arg0, sleuthre_vec128 q0)",
+            "sleuthre_store_v128((uintptr_t)(arg0), q0);",
+        ),
+        (
+            vec![0x9c010901, 0x4ea11c22, 0x4ea21c40, RET],
+            "sleuthre_vec128 example(void)",
+            "return q2;",
+        ),
+        // Q2 is never consumed. Q1 still holds the incoming Q0.
+        (
+            vec![0x4ea01c01, 0x4ea11c22, 0x4ea11c20, RET],
+            "sleuthre_vec128 example(sleuthre_vec128 q0)",
+            "return q1;",
+        ),
+    ] {
+        let mut p = fixture(&words);
+        analyze_transfers(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text.contains(signature) && code.text.contains(result),
+            "{}",
+            code.text
+        );
+        assert!(!code.text.contains("q0 = q0;"));
+        if words[0] == 0x4ea01c01 {
+            assert!(!code.text.contains("q2"), "{}", code.text);
+        }
+    }
+}
+
+#[test]
+fn vector_copy_does_not_remove_an_independent_stack_restore() {
+    // Spill and restore the incoming Q0 while copying Q1 through Q2.
+    let mut p = fixture(&[
+        0xd10083ff, // sub sp,sp,#32
+        0x3dc00001, // ldr q1,[x0]
+        0x3d8007e0, // str q0,[sp,#16]
+        0x4ea11c22, // mov v2.16b,v1.16b
+        0x3dc007e0, // ldr q0,[sp,#16]
+        0x3d800022, // str q2,[x1]
+        0x910083ff, // add sp,sp,#32
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    for line in [
+        "var_s10 = q0;",
+        "q2 = q1;",
+        "q0 = var_s10;",
+        "sleuthre_store_v128((uintptr_t)(arg1), q2);",
+    ] {
+        assert!(code.text.contains(line), "{}", code.text);
+    }
+}
+
+#[test]
+fn narrow_vector_self_copy_survives_return_folding_and_store_cleanup() {
+    use re_core::il::hlil::AnnotationKind;
+
+    let mov = 0x0ea01c00; // mov v0.8b,v0.8b
+    let mut p = fixture(&[mov, RET]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("return sleuthre_low64_le(q0);"),
+        "{}",
+        code.text
+    );
+
+    let mut p = fixture(&[mov, 0x3d800000, RET]); // str q0,[x0]
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.annotations
+            .iter()
+            .any(|a| matches!(a.kind, AnnotationKind::Instruction(0x1000))
+                && code.text[a.start..a.end].contains("q0 = sleuthre_low64_le(q0);")),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.text
+            .contains("sleuthre_store_v128((uintptr_t)(arg0), q0);")
+    );
+}
