@@ -97,8 +97,12 @@ impl MlilExpr {
         };
         let count = match kind {
             VectorOpKind::SplatByte { .. } => 0,
-            VectorOpKind::Move => 1,
-            VectorOpKind::And | VectorOpKind::Or | VectorOpKind::Xor | VectorOpKind::AndNot => 2,
+            VectorOpKind::Move | VectorOpKind::Not => 1,
+            VectorOpKind::And
+            | VectorOpKind::Or
+            | VectorOpKind::Xor
+            | VectorOpKind::AndNot
+            | VectorOpKind::OrNot => 2,
             _ => return None,
         };
         (operands.len() == count

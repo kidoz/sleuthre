@@ -397,17 +397,30 @@ impl SourceWriter {
 
     // Work on a private copy through unsigned char so the same C works
     // for native vectors and the struct fallback, even when Qd is a source.
-    fn bitwise_v128(&mut self, op: &str, expression: &str, left: &HlilExpr, right: &HlilExpr) {
+    fn byte_op_v128(
+        &mut self,
+        op: &str,
+        expression: &str,
+        left: &HlilExpr,
+        right: Option<&HlilExpr>,
+    ) {
         self.needs_vec128 = true;
         let name = format!("sleuthre_{op}_v128");
         self.helpers.entry(name.clone()).or_insert_with(|| {
             let guard = format!("{}_DEFINED", name.to_ascii_uppercase());
+            let (parameter, bytes) = if right.is_some() {
+                (
+                    format!(", {VEC128} right"),
+                    "\n    const unsigned char *b = (const unsigned char *)&right;",
+                )
+            } else {
+                (String::new(), "")
+            };
             format!(
                 "#ifndef {guard}
 #define {guard}
-static inline {VEC128} {name}({VEC128} left, {VEC128} right) {{
-    unsigned char *a = (unsigned char *)&left;
-    const unsigned char *b = (const unsigned char *)&right;
+static inline {VEC128} {name}({VEC128} left{parameter}) {{
+    unsigned char *a = (unsigned char *)&left;{bytes}
     for (unsigned i = 0; i < sizeof(left); ++i) a[i] = (unsigned char)({expression});
     return left;
 }}
@@ -419,8 +432,10 @@ static inline {VEC128} {name}({VEC128} left, {VEC128} right) {{
         self.write(&name);
         self.write("(");
         write_child(self, left, 0, false);
-        self.write(", ");
-        write_child(self, right, 0, true);
+        if let Some(right) = right {
+            self.write(", ");
+            write_child(self, right, 0, true);
+        }
         self.write(")");
     }
 
@@ -1804,12 +1819,14 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
         } => {
             if *element_type == VectorElementType::Int8
                 && matches!(width, 64 | 128)
-                && let [left @ HlilExpr::Var(a), right @ HlilExpr::Var(b)] = operands.as_slice()
-                && a.starts_with('q')
-                && b.starts_with('q')
-                && let Some((op, expression)) = q_bitwise_helper(kind)
+                && let Some((op, expression)) = q_byte_helper(kind, operands.len())
+                && let Some((left, rest)) = operands.split_first()
+                && operands
+                    .iter()
+                    .all(|arg| matches!(arg, HlilExpr::Var(name) if name.starts_with('q')))
             {
-                let emit = |w: &mut SourceWriter| w.bitwise_v128(op, expression, left, right);
+                let emit =
+                    |w: &mut SourceWriter| w.byte_op_v128(op, expression, left, rest.first());
                 if *width == 64 {
                     w.low64(emit);
                 } else {
@@ -1823,13 +1840,15 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
     None
 }
 
-fn q_bitwise_helper(kind: &VectorOpKind) -> Option<(&'static str, &'static str)> {
-    match kind {
-        VectorOpKind::And => Some(("and", "a[i] & b[i]")),
-        VectorOpKind::Or => Some(("or", "a[i] | b[i]")),
-        VectorOpKind::Xor => Some(("xor", "a[i] ^ b[i]")),
-        // AArch64 BIC complements the second source, unlike x86 PANDN.
-        VectorOpKind::AndNot => Some(("bic", "a[i] & ~b[i]")),
+fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'static str)> {
+    match (kind, arity) {
+        (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
+        (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),
+        (VectorOpKind::Or, 2) => Some(("or", "a[i] | b[i]")),
+        (VectorOpKind::Xor, 2) => Some(("xor", "a[i] ^ b[i]")),
+        // AArch64 BIC and ORN complement the second source.
+        (VectorOpKind::AndNot, 2) => Some(("bic", "a[i] & ~b[i]")),
+        (VectorOpKind::OrNot, 2) => Some(("orn", "a[i] | ~b[i]")),
         _ => None,
     }
 }

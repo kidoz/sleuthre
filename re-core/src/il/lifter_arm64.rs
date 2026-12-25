@@ -239,7 +239,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
 
         // --- Unary ---
         "neg" => lift_unary(func, UnaryOp::Neg, &ops_raw),
-        "mvn" => lift_unary(func, UnaryOp::Not, &ops_raw),
+        "mvn" if !has_neon_arrangement(&ops_raw) => lift_unary(func, UnaryOp::Not, &ops_raw),
 
         // --- Comparison / test ---
         "fcmp" | "fcmpe" => conditions::compare(func, &ops_raw).into_iter().collect(),
@@ -721,6 +721,7 @@ fn lift_neon_instruction(
             | "and"
             | "ands"
             | "orr"
+            | "orn"
             | "eor"
             | "mov"
             | "neg"
@@ -779,18 +780,13 @@ fn lift_neon_instruction(
         "sqsub" | "uqsub" => lift_neon_binop(func, VectorOpKind::SubSaturate, elem_ty, width, ops),
 
         // --- Bitwise ---
-        "and" => lift_neon_bitwise(func, VectorOpKind::And, elem_ty, width, ops),
-        "orr" => lift_neon_bitwise(func, VectorOpKind::Or, elem_ty, width, ops),
-        "eor" => lift_neon_bitwise(func, VectorOpKind::Xor, elem_ty, width, ops),
-        "bic" => lift_neon_bitwise(func, VectorOpKind::AndNot, elem_ty, width, ops),
+        "and" => lift_neon_byte_binop(func, VectorOpKind::And, elem_ty, width, ops),
+        "orr" => lift_neon_byte_binop(func, VectorOpKind::Or, elem_ty, width, ops),
+        "orn" => lift_neon_byte_binop(func, VectorOpKind::OrNot, elem_ty, width, ops),
+        "eor" => lift_neon_byte_binop(func, VectorOpKind::Xor, elem_ty, width, ops),
+        "bic" => lift_neon_byte_binop(func, VectorOpKind::AndNot, elem_ty, width, ops),
         "ands" => lift_neon_binop(func, VectorOpKind::And, elem_ty, width, ops),
-        "not" | "mvn" => lift_neon_unaryop(
-            func,
-            VectorOpKind::Intrinsic("vnot".into()),
-            elem_ty,
-            width,
-            ops,
-        ),
+        "not" | "mvn" => lift_neon_byte_unaryop(func, VectorOpKind::Not, width, ops),
 
         // --- Shifts ---
         "shl" => lift_neon_binop(func, VectorOpKind::ShiftLeft, elem_ty, width, ops),
@@ -976,9 +972,26 @@ fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) ->
     }]
 }
 
-/// Byte-register logic reads both inputs before writing Qd. Either input
+/// Byte-register operations read both inputs before writing Qd. Either input
 /// may alias the destination. Other forms keep their existing lowering.
-fn lift_neon_bitwise(
+fn lift_neon_byte_unaryop(
+    func: &mut LlilFunction,
+    kind: VectorOpKind,
+    width: u16,
+    ops: &[&str],
+) -> Option<Vec<LlilStmt>> {
+    let [dest, source] = ops else { return None };
+    let dest = neon_byte_register(dest, width)?;
+    let source = neon_byte_register(source, width)?;
+    let input = func.reg(&format!("q{source}"));
+    let src = func.vector_op(kind, VectorElementType::Int8, width, vec![input]);
+    Some(vec![LlilStmt::SetReg {
+        dest: format!("q{dest}"),
+        src,
+    }])
+}
+
+fn lift_neon_byte_binop(
     func: &mut LlilFunction,
     kind: VectorOpKind,
     elem_ty: VectorElementType,
@@ -992,13 +1005,16 @@ fn lift_neon_bitwise(
     {
         if lhs == rhs {
             // AND and OR preserve the selected bytes. EOR and BIC clear
-            // them. All four clear the upper half in the 8B arrangement.
+            // them, and ORN sets every byte. Every form clears the upper half.
             match kind {
                 VectorOpKind::And | VectorOpKind::Or => {
                     return lift_neon_move(func, elem_ty, width, &ops[..2]);
                 }
                 VectorOpKind::Xor | VectorOpKind::AndNot => {
                     return Some(neon_byte_fill(func, number, width, 0));
+                }
+                VectorOpKind::OrNot => {
+                    return Some(neon_byte_fill(func, number, width, u8::MAX));
                 }
                 _ => {}
             }
@@ -1011,7 +1027,14 @@ fn lift_neon_bitwise(
             src,
         }]);
     }
-    lift_neon_binop(func, kind, elem_ty, width, ops)
+    // Only the existing logical forms can fall back to the generic lifter.
+    // Reject malformed byte operations.
+    match kind {
+        VectorOpKind::And | VectorOpKind::Or | VectorOpKind::Xor | VectorOpKind::AndNot => {
+            lift_neon_binop(func, kind, elem_ty, width, ops)
+        }
+        _ => None,
+    }
 }
 
 /// Lift a NEON register move, retaining the width read from the source.
@@ -3137,10 +3160,11 @@ mod tests {
     }
 
     #[test]
-    fn byte_logic_preserves_register_order_and_width() {
+    fn byte_operations_preserve_register_order_and_width() {
         for (mnemonic, expected) in [
             ("and", VectorOpKind::And),
             ("orr", VectorOpKind::Or),
+            ("orn", VectorOpKind::OrNot),
             ("bic", VectorOpKind::AndNot),
         ] {
             for (arrangement, bits) in [("8b", 64), ("16b", 128)] {
@@ -3753,35 +3777,50 @@ mod tests {
     }
 
     #[test]
-    fn lift_neon_not_16b() {
-        let insns = [make_insn(0x1000, "not", "v0.16b, v1.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
-                assert_eq!(*kind, VectorOpKind::Intrinsic("vnot".into()));
-            } else {
-                panic!("expected VectorOp::Intrinsic(vnot)");
+    fn unary_byte_operations_read_one_q_register_in_both_widths() {
+        for (mnemonic, expected) in [("not", VectorOpKind::Not), ("mvn", VectorOpKind::Not)] {
+            for (arrangement, bits) in [("8b", 64), ("16b", 128)] {
+                let operands = format!("v0.{arrangement}, v31.{arrangement}");
+                let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, &operands)]);
+                let [LlilStmt::SetReg { dest, src }] = f.instructions[0].stmts.as_slice() else {
+                    panic!("expected register write for {mnemonic} {operands}");
+                };
+                assert_eq!(dest, "q0");
+                let LlilExpr::VectorOp {
+                    kind,
+                    element_type,
+                    width,
+                    operands,
+                } = &f.exprs[*src]
+                else {
+                    panic!("expected vector operation");
+                };
+                assert_eq!(*kind, expected);
+                assert_eq!(*element_type, VectorElementType::Int8);
+                assert_eq!(*width, bits);
+                assert_eq!(operands.len(), 1);
+                assert_eq!(f.exprs[operands[0]], LlilExpr::Reg("q31".into()));
             }
-        } else {
-            panic!("expected SetReg");
         }
     }
 
     #[test]
-    fn lift_neon_mvn_16b() {
-        // mvn is alias for not in NEON context
-        let insns = [make_insn(0x1000, "mvn", "v0.16b, v1.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
-                assert_eq!(*kind, VectorOpKind::Intrinsic("vnot".into()));
-            } else {
-                panic!("expected VectorOp::Intrinsic(vnot)");
-            }
-        } else {
-            panic!("expected SetReg");
+    fn malformed_byte_operations_do_not_become_scalar_operations() {
+        for (mnemonic, operands) in [
+            ("mvn", "v0.8b, v1.16b"),
+            ("not", "v0.16b, v32.16b"),
+            ("not", "v0.8b, v1.8b, v2.8b"),
+            ("orn", "v0.8b, v1.8b, v1.16b"),
+            ("orn", "v0.16b, v1.16b, #1"),
+        ] {
+            let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, operands)]);
+            assert!(
+                matches!(
+                    f.instructions[0].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{mnemonic} {operands}"
+            );
         }
     }
 

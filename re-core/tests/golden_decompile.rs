@@ -1609,3 +1609,48 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_complements_preserve_operand_order_and_in_place_results() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x6e205802, // not v2.16b,v0.16b
+        0x2e205823, // mvn v3.8b,v1.8b
+        0x4ee11c04, // orn v4.16b,v0.16b,v1.16b
+        0x0ee01c25, // orn v5.8b,v1.8b,v0.8b
+        0x0ee11c00, // orn v0.8b,v0.8b,v1.8b
+        0x6e205821, // not v1.16b,v1.16b
+        0xad000c22, // stp q2,q3,[x1]
+        0xad011424, // stp q4,q5,[x1,#32]
+        0xad020420, // stp q0,q1,[x1,#64]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["invert_le", "invert_be"]);
+    assert!(
+        !source.contains("immintrin") && !source.contains("/* simd"),
+        "{source}"
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[32], le[96], be[96];
+    for (unsigned i = 0; i < 32; ++i) input[i] = (uint8_t)(17 * i + 3);
+    invert_le((intptr_t)input, (intptr_t)le);
+    invert_be((intptr_t)input, (intptr_t)be);
+    for (unsigned i = 0; i < 16; ++i) {
+        uint8_t a = input[i], b = input[16+i];
+        uint8_t inv_a = 255 - a, inv_b = 255 - b;
+        uint8_t expected[] = { inv_a, inv_b, a | inv_b, b | inv_a, a | inv_b, inv_b };
+        for (unsigned j = 0; j < 6; ++j) {
+            unsigned k = j * 16 + i;
+            int narrow = j == 1 || j == 3 || j == 4;
+            if (le[k] != (narrow && i >= 8 ? 0 : expected[j])) return 1;
+            if (be[k] != (narrow && i < 8 ? 0 : expected[j])) return 2;
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

@@ -164,6 +164,14 @@ the bits of `0xf0` selected by `0xaa` produces `0x50`. When the two
 sources are identical, `AND` and `ORR` copy the selected bytes and
 `BIC` clears the register. The `.8B` forms always clear the high half.
 
+Vector [`NOT`](https://www.scs.stanford.edu/~zyedidia/arm64/not_advsimd.html)
+and its [`MVN` alias](https://www.scs.stanford.edu/~zyedidia/arm64/mvn_not_advsimd.html)
+invert each selected byte. [`ORN`](https://www.scs.stanford.edu/~zyedidia/arm64/orn_advsimd.html)
+computes `left | ~right`. For example, `orn v0.8b, v1.8b, v1.8b`
+sets the low eight bytes of Q0 to `0xff` and clears the high eight.
+Since this result is independent of Q1, the instruction alone does
+not add Q1 to the function's parameters.
+
 These byte arithmetic instructions clear the high eight bytes in the
 `.8B` form. A write to V9 leaves a page address in X9 available to later
 loads and stores.
@@ -173,11 +181,11 @@ With GCC or Clang, the generated C uses a native byte vector for the
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
-When a straight-line leaf function has no known signature and ends with
-a Q load, byte vector move, fill, or bitwise operation into Q0, the
-decompiler treats Q0 as a possible vector return. It shows the full
-register state, including the cleared upper half after an `.8B` operation.
-A store from Q0 alone does not establish a return type.
+For a straight-line leaf function without a known signature, the
+decompiler treats Q0 as a possible vector return if the final operation
+loads Q0 or writes it with one of the byte-vector operations above.
+It shows the full register state, including the cleared upper half after
+an `.8B` operation. A store from Q0 alone does not establish a return type.
 
 ## AArch64 page-relative data references
 

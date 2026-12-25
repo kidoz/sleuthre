@@ -115,6 +115,8 @@ pub enum VectorOpKind {
     Or,
     Xor,
     AndNot,
+    OrNot,
+    Not,
     // Shifts
     ShiftLeft,
     ShiftRight,
@@ -199,6 +201,8 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::Or => "vor",
             VectorOpKind::Xor => "vxor",
             VectorOpKind::AndNot => "vandn",
+            VectorOpKind::OrNot => "vorn",
+            VectorOpKind::Not => "vnot",
             VectorOpKind::ShiftLeft => "vshl",
             VectorOpKind::ShiftRight => "vshr",
             VectorOpKind::ShiftRightArith => "vsar",

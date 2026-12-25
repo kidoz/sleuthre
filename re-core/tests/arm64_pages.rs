@@ -2100,3 +2100,48 @@ fn equal_source_byte_logic_keeps_only_the_required_vector_inputs() {
         );
     }
 }
+
+#[test]
+fn vector_negation_and_complement_returns_track_only_live_inputs() {
+    for (word, params, result) in [
+        (0x6e205800, "sleuthre_vec128 q0", "sleuthre_not_v128(q0)"),
+        (
+            0x2e205800,
+            "sleuthre_vec128 q0",
+            "sleuthre_low64_le(sleuthre_not_v128(q0))",
+        ),
+        (
+            0x4ee01c20,
+            "sleuthre_vec128 q0, sleuthre_vec128 q1",
+            "sleuthre_orn_v128(q1, q0)",
+        ),
+        // Identical ORN sources produce ones regardless of the incoming bits.
+        (0x4ee11c20, "void", "sleuthre_splat_u8(0xff)"),
+        (
+            0x0eff1fe0,
+            "void",
+            "sleuthre_low64_le(sleuthre_splat_u8(0xff))",
+        ),
+        (
+            0x0ee01c00,
+            "void",
+            "sleuthre_low64_le(sleuthre_splat_u8(0xff))",
+        ),
+    ] {
+        let mut p = fixture(&[word, RET]);
+        analyze_transfers(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text
+                .contains(&format!("sleuthre_vec128 example({params})")),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text.contains(&format!("return {result};")),
+            "{}",
+            code.text
+        );
+    }
+}
