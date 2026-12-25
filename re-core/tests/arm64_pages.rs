@@ -2069,15 +2069,27 @@ fn vector_eor_tracks_both_sources_and_discards_dead_inputs() {
 }
 
 #[test]
-fn equal_source_byte_logic_keeps_only_the_required_vector_inputs() {
+fn equal_source_byte_operations_keep_only_the_required_vector_inputs() {
     // All operations write Q0 and use Q1 for both sources.
     for (word, result) in [
-        (0x4e211c20, "q1"),                      // and .16b
-        (0x0e211c20, "sleuthre_low64_le(q1)"),   // and .8b
-        (0x4ea11c20, "q1"),                      // orr .16b (mov)
-        (0x0ea11c20, "sleuthre_low64_le(q1)"),   // orr .8b (mov)
-        (0x4e611c20, "sleuthre_splat_u8(0x00)"), // bic .16b
-        (0x0e611c20, "sleuthre_splat_u8(0x00)"), // bic .8b
+        (0x4e219c20, "sleuthre_mul_u8_v128(q1, q1)"), // mul .16b
+        (
+            0x0e219c20,
+            "sleuthre_low64_le(sleuthre_mul_u8_v128(q1, q1))",
+        ), // mul .8b
+        (0x4e218420, "sleuthre_add_u8_v128(q1, q1)"), // add .16b
+        (
+            0x0e218420,
+            "sleuthre_low64_le(sleuthre_add_u8_v128(q1, q1))",
+        ), // add .8b
+        (0x6e218420, "sleuthre_splat_u8(0x00)"),      // sub .16b
+        (0x2e218420, "sleuthre_splat_u8(0x00)"),      // sub .8b
+        (0x4e211c20, "q1"),                           // and .16b
+        (0x0e211c20, "sleuthre_low64_le(q1)"),        // and .8b
+        (0x4ea11c20, "q1"),                           // orr .16b (mov)
+        (0x0ea11c20, "sleuthre_low64_le(q1)"),        // orr .8b (mov)
+        (0x4e611c20, "sleuthre_splat_u8(0x00)"),      // bic .16b
+        (0x0e611c20, "sleuthre_splat_u8(0x00)"),      // bic .8b
     ] {
         let mut p = fixture(&[word, RET]);
         analyze_transfers(&mut p);
@@ -2104,6 +2116,12 @@ fn equal_source_byte_logic_keeps_only_the_required_vector_inputs() {
 #[test]
 fn vector_negation_and_complement_returns_track_only_live_inputs() {
     for (word, params, result) in [
+        (0x6e20b820, "sleuthre_vec128 q1", "sleuthre_neg_u8_v128(q1)"),
+        (
+            0x2e20b820,
+            "sleuthre_vec128 q1",
+            "sleuthre_low64_le(sleuthre_neg_u8_v128(q1))",
+        ),
         (0x6e205800, "sleuthre_vec128 q0", "sleuthre_not_v128(q0)"),
         (
             0x2e205800,

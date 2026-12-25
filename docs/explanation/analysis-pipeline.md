@@ -188,6 +188,22 @@ and emits a copy. If the mask is also one of two different choices, the
 operation reduces to OR or AND. Even a self-copy in the `.8B` form clears
 the high eight bytes.
 
+Vector [`ADD`](https://www.scs.stanford.edu/~zyedidia/arm64/add_advsimd.html)
+and [`SUB`](https://www.scs.stanford.edu/~zyedidia/arm64/sub_advsimd.html)
+operate on each byte independently in the `.8B` and `.16B` arrangements.
+The helpers `sleuthre_add_u8_v128` and `sleuthre_sub_u8_v128` wrap results
+modulo 256. For example, `0xff + 1` yields zero and `0 - 1` yields `0xff`
+without affecting the next byte. Adding a vector to itself doubles each
+byte. Subtracting it from itself clears Qd and needs no input parameter.
+
+Vector [`MUL`](https://www.scs.stanford.edu/~zyedidia/arm64/mul_advsimd_vec.html)
+keeps the low eight bits of each byte product. Using the same source
+twice squares each byte, so `0xff * 0xff` yields `0x01`.
+[`NEG`](https://www.scs.stanford.edu/~zyedidia/arm64/neg_advsimd.html)
+subtracts each byte from zero modulo 256. It maps `0x01` to `0xff`
+and leaves `0x80` unchanged. The generated C helpers
+`sleuthre_mul_u8_v128` and `sleuthre_neg_u8_v128` use unsigned arithmetic.
+
 These byte arithmetic instructions clear the high eight bytes in the
 `.8B` form. A write to V9 leaves a page address in X9 available to later
 loads and stores.

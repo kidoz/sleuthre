@@ -1708,3 +1708,67 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_byte_arithmetic_wraps_each_lane_in_both_byte_orders() {
+    let words = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x4e218402, // add v2.16b,v0.16b,v1.16b
+        0x6e218403, // sub v3.16b,v0.16b,v1.16b
+        0x0e218404, // add v4.8b,v0.8b,v1.8b
+        0x2e208425, // sub v5.8b,v1.8b,v0.8b
+        0x4e218426, // add v6.16b,v1.16b,v1.16b
+        0x2e208407, // sub v7.8b,v0.8b,v0.8b
+        0xad000c22, // stp q2,q3,[x1]
+        0xad011424, // stp q4,q5,[x1,#32]
+        0xad021c26, // stp q6,q7,[x1,#64]
+        0x4e219c02, // mul v2.16b,v0.16b,v1.16b
+        0x6e20b803, // neg v3.16b,v0.16b
+        0x0e219c04, // mul v4.8b,v0.8b,v1.8b
+        0x2e20b825, // neg v5.8b,v1.8b
+        0x4e219c21, // mul v1.16b,v1.16b,v1.16b
+        0x2e20b800, // neg v0.8b,v0.8b
+        0xad030c22, // stp q2,q3,[x1,#96]
+        0xad041424, // stp q4,q5,[x1,#128]
+        0xad050021, // stp q1,q0,[x1,#160]
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["arithmetic_le", "arithmetic_be"]);
+    assert!(
+        !source.contains("immintrin") && !source.contains("/* simd"),
+        "{source}"
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[32], le[192], be[192];
+    // Each half sees every byte pair, with different values in adjacent lanes.
+    for (unsigned base = 0; base < 65536; base += 8) {
+        for (unsigned i = 0; i < 16; ++i) {
+            input[i] = (uint8_t)(base + i);
+            input[16+i] = (uint8_t)((base >> 8) + 37 * i);
+        }
+        arithmetic_le((intptr_t)input, (intptr_t)le);
+        arithmetic_be((intptr_t)input, (intptr_t)be);
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned a = input[i], b = input[16+i];
+            unsigned sum = (a + b) % 256;
+            unsigned product = (a * b) % 256;
+            unsigned expected[] = {
+                sum, (256+a-b)%256, sum, (256+b-a)%256, (2*b)%256, 0,
+                product, (256-a)%256, product, (256-b)%256, (b*b)%256, (256-a)%256
+            };
+            for (unsigned j = 0; j < 12; ++j) {
+                unsigned k = 16*j + i;
+                int narrow = j == 2 || j == 3 || j == 5 || j == 8 || j == 9 || j == 11;
+                if (le[k] != (narrow && i >= 8 ? 0 : expected[j])) return 1;
+                if (be[k] != (narrow && i < 8 ? 0 : expected[j])) return 2;
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

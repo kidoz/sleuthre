@@ -1886,7 +1886,13 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
 
 fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'static str)> {
     match (kind, arity) {
+        // Conversion back to unsigned char wraps each lane independently.
+        (VectorOpKind::Add, 2) => Some(("add_u8", "a[i] + b[i]")),
+        (VectorOpKind::Sub, 2) => Some(("sub_u8", "a[i] - b[i]")),
+        // Use unsigned arithmetic even on targets with 16-bit int.
+        (VectorOpKind::Mul, 2) => Some(("mul_u8", "(unsigned)a[i] * b[i]")),
         (VectorOpKind::BitSelect, 3) => Some(("bit_select", "(d[i] & a[i]) | (~d[i] & b[i])")),
+        (VectorOpKind::Neg, 1) => Some(("neg_u8", "0u - a[i]")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
         (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),
         (VectorOpKind::Or, 2) => Some(("or", "a[i] | b[i]")),

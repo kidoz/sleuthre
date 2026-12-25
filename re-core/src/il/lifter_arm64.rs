@@ -225,9 +225,9 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "adds" | "subs" | "negs" | "ands" | "tst" => {
             flag_alu::lift(func, insn, &mn).unwrap_or_default()
         }
-        "add" => lift_alu3(func, BinOp::Add, &ops_raw),
-        "sub" => lift_alu3(func, BinOp::Sub, &ops_raw),
-        "mul" => lift_alu3(func, BinOp::Mul, &ops_raw),
+        "add" if !has_neon_arrangement(&ops_raw) => lift_alu3(func, BinOp::Add, &ops_raw),
+        "sub" if !has_neon_arrangement(&ops_raw) => lift_alu3(func, BinOp::Sub, &ops_raw),
+        "mul" if !has_neon_arrangement(&ops_raw) => lift_alu3(func, BinOp::Mul, &ops_raw),
 
         // --- Bitwise ---
         "and" => lift_alu3(func, BinOp::And, &ops_raw),
@@ -238,7 +238,7 @@ fn lift_instruction(func: &mut LlilFunction, insn: &Instruction) -> Vec<LlilStmt
         "asr" => lift_alu3(func, BinOp::Sar, &ops_raw),
 
         // --- Unary ---
-        "neg" => lift_unary(func, UnaryOp::Neg, &ops_raw),
+        "neg" if !has_neon_arrangement(&ops_raw) => lift_unary(func, UnaryOp::Neg, &ops_raw),
         "mvn" if !has_neon_arrangement(&ops_raw) => lift_unary(func, UnaryOp::Not, &ops_raw),
 
         // --- Comparison / test ---
@@ -569,6 +569,11 @@ fn has_neon_arrangement(ops: &[&str]) -> bool {
         .any(|op| NEON_ARRANGEMENTS.iter().any(|arr| op.contains(arr)))
 }
 
+fn has_neon_byte_arrangement(ops: &[&str]) -> bool {
+    ops.iter()
+        .any(|op| op.contains(".8b") || op.contains(".16b"))
+}
+
 /// Parse NEON arrangement specifier from an operand like `"v0.4s"` or `"v1.16b"`.
 /// Returns `(element_type, width_bits)`.
 fn parse_neon_arrangement(op: &str) -> (VectorElementType, u16) {
@@ -766,9 +771,14 @@ fn lift_neon_instruction(
 
     match mnemonic {
         // --- Integer arithmetic (element-wise) ---
-        "add" | "adds" => lift_neon_binop(func, VectorOpKind::Add, elem_ty, width, ops),
-        "sub" | "subs" => lift_neon_binop(func, VectorOpKind::Sub, elem_ty, width, ops),
-        "mul" => lift_neon_binop(func, VectorOpKind::Mul, elem_ty, width, ops),
+        "add" => lift_neon_byte_binop(func, VectorOpKind::Add, elem_ty, width, ops),
+        "sub" => lift_neon_byte_binop(func, VectorOpKind::Sub, elem_ty, width, ops),
+        "adds" => lift_neon_binop(func, VectorOpKind::Add, elem_ty, width, ops),
+        "subs" => lift_neon_binop(func, VectorOpKind::Sub, elem_ty, width, ops),
+        "mul" => lift_neon_byte_binop(func, VectorOpKind::Mul, elem_ty, width, ops),
+        "neg" if has_neon_byte_arrangement(ops) => {
+            lift_neon_byte_unaryop(func, VectorOpKind::Neg, width, ops)
+        }
         "neg" | "negs" => lift_neon_unaryop(
             func,
             VectorOpKind::Intrinsic("vneg".into()),
@@ -1050,13 +1060,13 @@ fn lift_neon_byte_binop(
         && let Some(rhs) = neon_byte_register(right, width)
     {
         if lhs == rhs {
-            // AND and OR preserve the selected bytes. EOR and BIC clear
-            // them, and ORN sets every byte. Every form clears the upper half.
+            // Equal sources cancel in SUB. ADD doubles and MUL squares each lane.
+            // Every 8B form still clears the upper half.
             match kind {
                 VectorOpKind::And | VectorOpKind::Or => {
                     return lift_neon_move(func, elem_ty, width, &ops[..2]);
                 }
-                VectorOpKind::Xor | VectorOpKind::AndNot => {
+                VectorOpKind::Sub | VectorOpKind::Xor | VectorOpKind::AndNot => {
                     return Some(neon_byte_fill(func, number, width, 0));
                 }
                 VectorOpKind::OrNot => {
@@ -1073,10 +1083,15 @@ fn lift_neon_byte_binop(
             src,
         }]);
     }
-    // Only the existing logical forms can fall back to the generic lifter.
-    // Reject malformed byte operations.
+    // Only the existing logical and wider arithmetic forms can fall back
+    // to the generic lifter. Reject malformed byte operations.
     match kind {
         VectorOpKind::And | VectorOpKind::Or | VectorOpKind::Xor | VectorOpKind::AndNot => {
+            lift_neon_binop(func, kind, elem_ty, width, ops)
+        }
+        VectorOpKind::Add | VectorOpKind::Sub | VectorOpKind::Mul
+            if !has_neon_byte_arrangement(ops) =>
+        {
             lift_neon_binop(func, kind, elem_ty, width, ops)
         }
         _ => None,
@@ -3208,6 +3223,9 @@ mod tests {
     #[test]
     fn byte_operations_preserve_register_order_and_width() {
         for (mnemonic, expected) in [
+            ("add", VectorOpKind::Add),
+            ("sub", VectorOpKind::Sub),
+            ("mul", VectorOpKind::Mul),
             ("and", VectorOpKind::And),
             ("orr", VectorOpKind::Or),
             ("orn", VectorOpKind::OrNot),
@@ -3847,7 +3865,11 @@ mod tests {
 
     #[test]
     fn unary_byte_operations_read_one_q_register_in_both_widths() {
-        for (mnemonic, expected) in [("not", VectorOpKind::Not), ("mvn", VectorOpKind::Not)] {
+        for (mnemonic, expected) in [
+            ("not", VectorOpKind::Not),
+            ("mvn", VectorOpKind::Not),
+            ("neg", VectorOpKind::Neg),
+        ] {
             for (arrangement, bits) in [("8b", 64), ("16b", 128)] {
                 let operands = format!("v0.{arrangement}, v31.{arrangement}");
                 let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, &operands)]);
@@ -3876,6 +3898,10 @@ mod tests {
     #[test]
     fn malformed_byte_operations_do_not_become_scalar_operations() {
         for (mnemonic, operands) in [
+            ("neg", "v0.8b, v1.16b"),
+            ("neg", "v0.4s, v1.16b"),
+            ("neg", "v0.16b, v32.16b"),
+            ("neg", "v0.8b, v1.8b, v2.8b"),
             ("mvn", "v0.8b, v1.16b"),
             ("not", "v0.16b, v32.16b"),
             ("not", "v0.8b, v1.8b, v2.8b"),
@@ -3926,27 +3952,25 @@ mod tests {
     }
 
     #[test]
-    fn lift_neon_64bit_width() {
-        // Test 64-bit vector width (8b arrangement)
-        let insns = [make_insn(0x1000, "add", "v0.8b, v1.8b, v2.8b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp {
-                kind,
-                element_type,
-                width,
-                ..
-            } = &llil.exprs[*src]
-            {
-                assert_eq!(*kind, VectorOpKind::Add);
-                assert_eq!(*element_type, VectorElementType::Int8);
-                assert_eq!(*width, 64);
-            } else {
-                panic!("expected VectorOp");
+    fn byte_arithmetic_and_comparisons_reject_malformed_operands() {
+        for mnemonic in ["add", "sub", "mul"] {
+            for operands in [
+                "v0.8b, v1.8b",
+                "v0.8b, v1.8b, v2.16b",
+                "v0.4s, v1.16b, v2.4s",
+                "v0.16b, v32.16b, v1.16b",
+                "v0.16b, v1.16b, #1",
+                "v0.8b, v1.8b, v2.8b, v3.8b",
+            ] {
+                let f = lift_function("test", 0x1000, &[make_insn(0x1000, mnemonic, operands)]);
+                assert!(
+                    matches!(
+                        f.instructions[0].stmts.as_slice(),
+                        [LlilStmt::Unimplemented { .. }]
+                    ),
+                    "{mnemonic} {operands}"
+                );
             }
-        } else {
-            panic!("expected SetReg");
         }
     }
 
