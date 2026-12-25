@@ -395,9 +395,31 @@ impl SourceWriter {
         self.write(")");
     }
 
+    fn splat_byte(&mut self, value: u8) {
+        self.needs_vec128 = true;
+        self.helpers
+            .entry("sleuthre_splat_u8".into())
+            .or_insert_with(|| {
+                format!(
+                    "#ifndef SLEUTHRE_SPLAT_U8_DEFINED
+#define SLEUTHRE_SPLAT_U8_DEFINED
+#include <string.h>
+static inline {VEC128} sleuthre_splat_u8(uint8_t byte) {{
+    {VEC128} value;
+    memset(&value, byte, sizeof(value));
+    return value;
+}}
+#endif
+
+"
+                )
+            });
+        self.write(&format!("sleuthre_splat_u8(0x{value:02x})"));
+    }
+
     // Q loads and stores preserve memory order. Clear the bytes for bits
     // 127:64 in a private copy, using the project's byte order.
-    fn low64(&mut self, source: &HlilExpr) {
+    fn low64(&mut self, write_source: impl FnOnce(&mut Self)) {
         self.needs_vec128 = true;
         let (name, offset) = match self.endianness {
             Endianness::Little => ("sleuthre_low64_le", 8),
@@ -409,7 +431,7 @@ impl SourceWriter {
         });
         self.write(name);
         self.write("(");
-        write_child(self, source, 0, false);
+        write_source(self);
         self.write(")");
     }
 
@@ -1725,12 +1747,25 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             w.write("]");
         }
         HlilExpr::VectorOp {
+            kind: VectorOpKind::SplatByte { value },
+            element_type: VectorElementType::Int8,
+            width: width @ (64 | 128),
+            ..
+        } => {
+            // A zero fill already has a clear upper half in either byte order.
+            if *width == 64 && *value != 0 {
+                w.low64(|w| w.splat_byte(*value));
+            } else {
+                w.splat_byte(*value);
+            }
+        }
+        HlilExpr::VectorOp {
             kind: VectorOpKind::Move,
             element_type: VectorElementType::Int8,
             width: 64,
             operands,
         } if matches!(operands.as_slice(), [HlilExpr::Var(name)] if name.starts_with('q')) => {
-            w.low64(&operands[0]);
+            w.low64(|w| write_child(w, &operands[0], 0, false));
         }
         HlilExpr::VectorOp {
             kind,

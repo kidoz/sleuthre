@@ -951,6 +951,34 @@ fn lift_neon_ternaryop(
     }])
 }
 
+/// Register shared by NEON byte operations and LDR/STR Q.
+fn neon_byte_register(reg: &str, width: u16) -> Option<u8> {
+    let arrangement = match width {
+        64 => ".8b",
+        128 => ".16b",
+        _ => return None,
+    };
+    let number = reg
+        .strip_prefix('v')?
+        .strip_suffix(arrangement)?
+        .parse::<u8>()
+        .ok()?;
+    (number < 32).then_some(number)
+}
+
+fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) -> Vec<LlilStmt> {
+    let src = func.vector_op(
+        VectorOpKind::SplatByte { value },
+        VectorElementType::Int8,
+        width,
+        vec![],
+    );
+    vec![LlilStmt::SetReg {
+        dest: format!("q{number}"),
+        src,
+    }]
+}
+
 /// Lift a NEON register move, retaining the width read from the source.
 fn lift_neon_move(
     func: &mut LlilFunction,
@@ -968,15 +996,10 @@ fn lift_neon_move(
         && dest.ends_with(arrangement)
         && source.ends_with(arrangement)
     {
-        let q = |reg: &str| {
-            let number = reg
-                .strip_prefix('v')?
-                .strip_suffix(arrangement)?
-                .parse::<u8>()
-                .ok()?;
-            (number < 32).then(|| format!("q{number}"))
-        };
-        (q(dest)?, q(source)?)
+        (
+            format!("q{}", neon_byte_register(dest, width)?),
+            format!("q{}", neon_byte_register(source, width)?),
+        )
     } else {
         (
             extract_neon_reg(ops[0]).to_owned(),
@@ -1007,8 +1030,8 @@ fn lift_neon_broadcast(
     }])
 }
 
-/// Lift NEON `movi v0.4s, #imm`.
-/// When the immediate is 0, emit `VectorOpKind::Zero`; otherwise `Broadcast`.
+/// Both byte arrangements define all of Qd. The 8B form fills the low
+/// half and clears the high half. Other arrangements can use shifted immediates.
 fn lift_neon_movi(
     func: &mut LlilFunction,
     elem_ty: VectorElementType,
@@ -1018,8 +1041,16 @@ fn lift_neon_movi(
     if ops.len() < 2 {
         return None;
     }
+    let imm_val = parse_arm64_immediate(ops[1]);
+    if elem_ty == VectorElementType::Int8 {
+        if ops.len() != 2 && !matches!(ops, [_, _, shift] if parse_shift_amount(shift) == Some(0)) {
+            return None;
+        }
+        let number = neon_byte_register(ops[0], width)?;
+        let value = u8::try_from(imm_val?).ok()?;
+        return Some(neon_byte_fill(func, number, width, value));
+    }
     let dest = extract_neon_reg(ops[0]);
-    let imm_val = parse_arm64_immediate(ops[1].trim());
     let kind = if imm_val == Some(0) {
         VectorOpKind::Zero
     } else {
@@ -3436,6 +3467,48 @@ mod tests {
             }
         } else {
             panic!("expected SetReg");
+        }
+    }
+
+    #[test]
+    fn movi_byte_fills_validate_width_register_immediate_and_optional_shift() {
+        for (operands, value, bits) in [
+            ("v31.16b, #0", 0, 128),
+            ("v31.16b, #255", 255, 128),
+            ("v31.16b, #0x80, lsl #0", 128, 128),
+            ("v31.8b, #0", 0, 64),
+            ("v31.8b, #255", 255, 64),
+            ("v31.8b, #0x80, lsl #0", 128, 64),
+        ] {
+            let f = lift_function("test", 0x1000, &[make_insn(0x1000, "movi", operands)]);
+            let [LlilStmt::SetReg { dest, src }] = f.instructions[0].stmts.as_slice() else {
+                panic!("expected Q write for {operands}");
+            };
+            assert_eq!(dest, "q31");
+            assert!(matches!(&f.exprs[*src], LlilExpr::VectorOp {
+                kind: VectorOpKind::SplatByte { value: byte },
+                element_type: VectorElementType::Int8, width, operands
+            } if *width == bits && *byte == value && operands.is_empty()));
+        }
+        for operands in [
+            "v32.16b, #1",
+            "v0.16b, #256",
+            "v0.16b, #-1",
+            "v0.16b, w1",
+            "v0.16b, #1, lsl #8",
+            "v32.8b, #1",
+            "v0.8b, #256",
+            "v0.8b, #-1",
+            "v0.8b, #1, lsl #8",
+        ] {
+            let f = lift_function("test", 0x1000, &[make_insn(0x1000, "movi", operands)]);
+            assert!(
+                matches!(
+                    f.instructions[0].stmts.as_slice(),
+                    [LlilStmt::Unimplemented { .. }]
+                ),
+                "{operands}"
+            );
         }
     }
 

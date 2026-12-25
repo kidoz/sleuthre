@@ -161,6 +161,10 @@ pub enum VectorOpKind {
     MoveAligned,
     MoveUnaligned,
     Broadcast,
+    /// Fill each byte within the operation width with the same immediate.
+    SplatByte {
+        value: u8,
+    },
     // Math
     Sqrt,
     Reciprocal,
@@ -223,6 +227,7 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::MoveAligned => "vmova",
             VectorOpKind::MoveUnaligned => "vmovu",
             VectorOpKind::Broadcast => "vbroadcast",
+            VectorOpKind::SplatByte { value } => return write!(f, "vsplat<0x{value:02x}>"),
             VectorOpKind::Sqrt => "vsqrt",
             VectorOpKind::Reciprocal => "vrcp",
             VectorOpKind::ReciprocalSqrt => "vrsqrt",

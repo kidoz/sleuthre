@@ -143,13 +143,13 @@ fn default_word_type(arch: crate::arch::Architecture) -> &'static str {
     }
 }
 
-/// Whole-register copies render as plain assignments without intrinsics.
+/// Q register operations render without Intel intrinsics.
 fn mlil_uses_vector_ops(mlil: &MlilFunction) -> bool {
     fn expr_has_vector(expr: &crate::il::mlil::MlilExpr) -> bool {
         use crate::il::mlil::MlilExpr;
         match expr {
             MlilExpr::Select(args) => args.iter().any(expr_has_vector),
-            MlilExpr::VectorOp { .. } => expr.vector_copy().is_none(),
+            MlilExpr::VectorOp { .. } => expr.q_operands().is_none(),
             MlilExpr::BinOp { left, right, .. } => expr_has_vector(left) || expr_has_vector(right),
             MlilExpr::UnaryOp { operand, .. } => expr_has_vector(operand),
             MlilExpr::Load { addr, .. } => expr_has_vector(addr),
@@ -526,7 +526,7 @@ fn collect_reads_from_expr(expr: &MlilExpr) -> Vec<String> {
     }
 }
 
-// A leaf ending with a load or copy into the short-vector return register can
+// A leaf ending with a write to the short-vector return register can
 // supply a 128-bit result. Do not guess across a call or control-flow join.
 fn returns_q0(mlil: &MlilFunction) -> bool {
     let mut stmts = mlil.instructions.iter().flat_map(|i| &i.stmts).rev();
@@ -539,7 +539,7 @@ fn returns_q0(mlil: &MlilFunction) -> bool {
             && !matches!(s, MlilStmt::Assign { dest, .. } if dest.name == "sp")
     });
     matches!(last, Some(MlilStmt::Assign { dest, src }) if dest.name == "q0"
-        && (matches!(src, MlilExpr::Load { size: 16, .. }) || src.vector_copy().is_some()))
+        && (matches!(src, MlilExpr::Load { size: 16, .. }) || src.q_operands().is_some()))
         && stmts.all(|s| {
             matches!(
                 s,
@@ -548,7 +548,7 @@ fn returns_q0(mlil: &MlilFunction) -> bool {
         })
 }
 
-// Use memory transfers and byte vector moves to identify vector inputs and SSA temporaries.
+// Use transfers and Q operations to identify vector inputs and SSA temporaries.
 // The scalar type inference pass has no 128-bit integer type.
 fn type_vector_transfers(mlil: &MlilFunction, info: &mut DecompileInfo) {
     let mut vectors = HashSet::new();
@@ -559,10 +559,14 @@ fn type_vector_transfers(mlil: &MlilFunction, info: &mut DecompileInfo) {
                 src: MlilExpr::Load { size: 16, .. },
             } => dest,
             MlilStmt::Assign { dest, src } => {
-                let Some((source, _)) = src.vector_copy() else {
+                let Some(operands) = src.q_operands() else {
                     continue;
                 };
-                vectors.insert(hlil::pretty_var_name(source));
+                for operand in operands {
+                    if let MlilExpr::Var(source) = operand {
+                        vectors.insert(hlil::pretty_var_name(source));
+                    }
+                }
                 dest
             }
             MlilStmt::Store {

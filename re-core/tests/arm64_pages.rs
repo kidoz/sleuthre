@@ -1865,3 +1865,84 @@ fn narrow_vector_self_copy_survives_return_folding_and_store_cleanup() {
             .contains("sleuthre_store_v128((uintptr_t)(arg0), q0);")
     );
 }
+
+#[test]
+fn movi_byte_fills_preserve_all_immediates_and_their_instruction_origins() {
+    use re_core::il::hlil::AnnotationKind;
+
+    for (base, narrow) in [(0x0f00e41f, true), (0x4f00e41f, false)] {
+        for imm in 0..=255u32 {
+            // MOVI splits imm8 across bits 18:16 and 9:5.
+            let movi = base | ((imm >> 5) << 16) | ((imm & 31) << 5);
+            let mut p = fixture(&[movi, 0x3d80001f, RET]); // str q31,[x0]
+            assert!(p.xrefs.from_address_xrefs.is_empty());
+            let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+            let fill = format!("sleuthre_splat_u8(0x{imm:02x})");
+            let assignment = if narrow && imm != 0 {
+                format!("q31 = sleuthre_low64_le({fill});")
+            } else {
+                format!("q31 = {fill};")
+            };
+            assert!(
+                code.annotations.iter().any(|a| matches!(
+                    a.kind,
+                    AnnotationKind::Instruction(0x1000)
+                ) && code.text[a.start..a.end]
+                    .contains(&assignment)),
+                "{}",
+                code.text
+            );
+            assert!(code.text.contains("void example(int64_t arg0)"));
+            assert!(
+                code.text
+                    .contains("sleuthre_store_v128((uintptr_t)(arg0), q31);")
+            );
+            assert!(!code.text.contains("immintrin"));
+        }
+    }
+}
+
+#[test]
+fn movi_16b_removes_overwritten_fills_and_returns_the_last_q0() {
+    let mut p = fixture(&[
+        0x4f05e4a0, // movi v0.16b,#0xa5
+        0x4f00e400, // movi v0.16b,#0
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("sleuthre_vec128 example(void)"),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.text.contains("return sleuthre_splat_u8(0x00);"),
+        "{}",
+        code.text
+    );
+    assert!(!code.text.contains("0xa5"));
+}
+
+#[test]
+fn movi_8b_replaces_both_halves_of_a_previous_full_width_return() {
+    let mut p = fixture(&[
+        0x4f07e7e0, // movi v0.16b,#0xff
+        0x0f04e400, // movi v0.8b,#0x80
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("sleuthre_vec128 example(void)"),
+        "{}",
+        code.text
+    );
+    assert!(
+        code.text
+            .contains("return sleuthre_low64_le(sleuthre_splat_u8(0x80));"),
+        "{}",
+        code.text
+    );
+    assert!(!code.text.contains("0xff"));
+}

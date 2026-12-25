@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "40";
+const DECOMPILER_CACHE_VERSION: &str = "42";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {

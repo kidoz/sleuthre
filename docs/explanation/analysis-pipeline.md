@@ -132,15 +132,26 @@ even when the source and destination are the same register. For a later
 targets and the last eight on big-endian targets. The other eight bytes
 are zero. A move between individual lanes has different semantics.
 
+[`MOVI Vd.16B, #imm`](https://www.scs.stanford.edu/~zyedidia/arm64/movi_advsimd.html)
+fills all 16 bytes of Qd with the same unsigned byte. For example,
+`movi v1.16b, #0xa5` becomes `q1 = sleuthre_splat_u8(0xa5);`. A subsequent
+`str q1, [x0]` writes sixteen copies of `0xa5` in either byte order.
+
+`MOVI Vd.8B, #imm` fills the low eight bytes and clears the high eight,
+even when Qd previously held a nonzero value. After `movi v1.8b, #0xa5`,
+`str q1, [x0]` writes eight copies of `0xa5` followed by eight zeros on
+little-endian targets. The two halves appear in reverse order on big-endian
+targets. Neither form of the fill reads memory or the previous value of Qd.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
 When a straight-line leaf function has no known signature and ends with
-a Q load or a byte vector move into Q0, the decompiler treats Q0 as a
-possible vector return. It shows the full register state, including the
-cleared upper half after an `.8B` move.
+a Q load, byte vector move, or fill into Q0, the decompiler treats Q0
+as a possible vector return. It shows the full register state, including
+the cleared upper half after an `.8B` move or fill.
 A store from Q0 alone does not establish a return type.
 
 ## AArch64 page-relative data references

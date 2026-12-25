@@ -1382,25 +1382,13 @@ int main(void) {
     );
 }
 
-#[test]
-fn generated_arm64_narrow_move_clears_the_high_half_and_preserves_the_source() {
+fn arm64_vector_pair(words: &[u32], names: [&str; 2]) -> String {
     use re_core::arch::Endianness;
     use re_core::project::{FunctionChange, Project};
-    let words = [
-        0x3dc00000u32, // ldr q0,[x0]
-        0x0ea01c01,    // mov v1.8b,v0.8b
-        0x4ea11c22,    // mov v2.16b,v1.16b
-        0x3d800022,    // str q2,[x1]
-        0x3d800420,    // str q0,[x1,#16]
-        0xd65f03c0,    // ret
-    ];
     let mut source = String::new();
-    for (order, name) in [
-        (Endianness::Little, "copy_le"),
-        (Endianness::Big, "copy_be"),
-    ] {
+    for (order, name) in [(Endianness::Little, names[0]), (Endianness::Big, names[1])] {
         let bytes: Vec<_> = words
-            .into_iter()
+            .iter()
             .flat_map(|w| match order {
                 Endianness::Little => w.to_le_bytes(),
                 Endianness::Big => w.to_be_bytes(),
@@ -1425,10 +1413,26 @@ fn generated_arm64_narrow_move_clears_the_high_half_and_preserves_the_source() {
         source.push_str(&common::code(&mut p).replace("sub_1000", name));
         source.push('\n');
     }
+    source
+}
+
+#[test]
+fn generated_arm64_narrow_moves_and_fills_clear_the_high_half_in_both_byte_orders() {
+    let words = [
+        0x3dc00000u32, // ldr q0,[x0]
+        0x0ea01c01,    // mov v1.8b,v0.8b
+        0x4ea11c22,    // mov v2.16b,v1.16b
+        0x3d800022,    // str q2,[x1]
+        0x3d800420,    // str q0,[x1,#16]
+        0x0f05e4a0,    // movi v0.8b,#0xa5
+        0x3d800820,    // str q0,[x1,#32]
+        0xd65f03c0,    // ret
+    ];
+    let mut source = arm64_vector_pair(&words, ["copy_le", "copy_be"]);
     source.push_str(
         r#"
 int main(void) {
-    uint8_t input[16], le[32], be[32];
+    uint8_t input[16], le[48], be[48];
     for (int i = 0; i < 16; ++i) input[i] = i + 1;
     copy_le((intptr_t)input, (intptr_t)le);
     copy_be((intptr_t)input, (intptr_t)be);
@@ -1436,6 +1440,47 @@ int main(void) {
         if (le[i] != (i < 8 ? input[i] : 0)) return 1;
         if (be[i] != (i < 8 ? 0 : input[i])) return 2;
         if (le[16+i] != input[i] || be[16+i] != input[i]) return 3;
+        if (le[32+i] != (i < 8 ? 0xa5 : 0)) return 4;
+        if (be[32+i] != (i < 8 ? 0 : 0xa5)) return 5;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}
+
+#[test]
+fn generated_arm64_movi_preserves_copies_across_overwrites_and_unaligned_stores() {
+    let mut source = arm_comparisons(
+        "fill_vectors",
+        &[
+            0x4f05e4a1, // movi v1.16b,#0xa5
+            0x4ea11c22, // mov v2.16b,v1.16b
+            0x4f07e7e1, // movi v1.16b,#0xff
+            0x3d800002, // str q2,[x0]
+            0x3d800401, // str q1,[x0,#16]
+            0x0ea11c20, // mov v0.8b,v1.8b
+            0x3d800800, // str q0,[x0,#32]
+            0xd65f03c0,
+        ],
+    );
+    assert_eq!(
+        source
+            .matches("static inline sleuthre_vec128 sleuthre_splat_u8(")
+            .count(),
+        1
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t bytes[50];
+    memset(bytes, 0x37, sizeof(bytes));
+    fill_vectors((intptr_t)(bytes + 1));
+    if (bytes[0] != 0x37 || bytes[49] != 0x37) return 1;
+    for (int i = 0; i < 16; ++i) {
+        if (bytes[1+i] != 0xa5 || bytes[17+i] != 0xff) return 2;
+        if (bytes[33+i] != (i < 8 ? 0xff : 0)) return 3;
     }
     return 0;
 }

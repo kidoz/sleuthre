@@ -83,6 +83,30 @@ pub enum MlilExpr {
 }
 
 impl MlilExpr {
+    /// Sources of a register-only operation defining all of Qd. Keep
+    /// x86 vector operations and partial lane writes on their own path.
+    pub(super) fn q_operands(&self) -> Option<&[Self]> {
+        let Self::VectorOp {
+            kind,
+            element_type: VectorElementType::Int8,
+            width: 64 | 128,
+            operands,
+        } = self
+        else {
+            return None;
+        };
+        let count = match kind {
+            VectorOpKind::SplatByte { .. } => 0,
+            VectorOpKind::Move => 1,
+            _ => return None,
+        };
+        (operands.len() == count
+            && operands
+                .iter()
+                .all(|op| matches!(op, Self::Var(v) if v.name.starts_with('q'))))
+        .then_some(operands)
+    }
+
     /// Keep an AArch64 vector copy explicit through SSA so that later
     /// writes to either register cannot change which value a store uses.
     pub(super) fn vector_copy(&self) -> Option<(&SsaVar, u16)> {
@@ -866,14 +890,13 @@ pub(super) fn eliminate_unused_definitions(
     };
 
     let mut used: HashSet<SsaVar> = HashSet::new();
-    // In a straight-line chain, a dead vector copy must not keep its
-    // own source live. Visit consumers before their definitions.
+    // A dead Q operation must not keep either input live. Visit consumers before their definitions.
     for inst in func.instructions.iter().rev() {
         for stmt in inst.stmts.iter().rev() {
             match stmt {
                 MlilStmt::Assign { dest, src }
                     if straight_line
-                        && src.vector_copy().is_some()
+                        && src.q_operands().is_some()
                         && !used.contains(dest)
                         && !(implicit_return && final_fp.as_ref() == Some(dest)) => {}
                 MlilStmt::Assign { src, .. } => collect_ssavars_in_expr(src, &mut used),
@@ -921,7 +944,7 @@ pub(super) fn eliminate_unused_definitions(
                 // stack restores, which can balance a live spill.
                 let vector_result = fp_return == Some("q0") && dest.name == "q0"
                     && matches!(src, MlilExpr::Load { addr, size: 16 } if !is_stack_relative_addr(addr));
-                if straight_line && (vector_result || src.vector_copy().is_some()) {
+                if straight_line && (vector_result || src.q_operands().is_some()) {
                     if implicit_return && final_fp.as_ref() == Some(dest) {
                         return true;
                     }
