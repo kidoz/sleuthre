@@ -1946,3 +1946,72 @@ fn movi_8b_replaces_both_halves_of_a_previous_full_width_return() {
     );
     assert!(!code.text.contains("0xff"));
 }
+
+#[test]
+fn equal_source_eor_returns_zero_without_a_vector_input() {
+    use re_core::il::hlil::AnnotationKind;
+
+    // EOR V0, V31, V31 in both widths, followed by the self-zeroing forms.
+    for eor in [0x6e3f1fe0, 0x2e3f1fe0, 0x6e201c00, 0x2e201c00] {
+        let mut p = fixture(&[eor, RET]);
+        analyze_transfers(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text.contains("sleuthre_vec128 example(void)"),
+            "{}",
+            code.text
+        );
+        assert!(!code.text.contains("immintrin") && !code.text.contains("low64"));
+        assert!(
+            code.annotations
+                .iter()
+                .any(|a| matches!(a.kind, AnnotationKind::Instruction(0x1000))
+                    && code.text[a.start..a.end].contains("sleuthre_splat_u8(0x00)")),
+            "{:#x}: {}",
+            eor,
+            code.text
+        );
+    }
+}
+
+#[test]
+fn vector_eor_tracks_both_sources_and_discards_dead_inputs() {
+    use re_core::il::hlil::AnnotationKind;
+
+    let mut p = fixture(&[
+        0x4f02e6a2, // movi v2.16b,#0x55
+        0x6e221c20, // eor v0.16b,v1.16b,v2.16b
+        0x6e201fe0, // eor v0.16b,v31.16b,v0.16b
+        0x3d800000, // str q0,[x0]
+        RET,
+    ]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert_eq!(
+        code.text.matches(" = sleuthre_xor_v128(").count(),
+        2,
+        "{}",
+        code.text
+    );
+    for pc in [0x1004, 0x1008] {
+        assert!(
+            code.annotations.iter().any(
+                |a| matches!(a.kind, AnnotationKind::Instruction(addr) if addr == pc)
+                    && code.text[a.start..a.end].contains("sleuthre_xor_v128(")
+            ),
+            "{}",
+            code.text
+        );
+    }
+
+    let mut p = fixture(&[0x4f02e6a2, 0x6e221c20, 0x4f00e400, RET]);
+    analyze_transfers(&mut p);
+    let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+    assert!(
+        code.text.contains("sleuthre_vec128 example(void)"),
+        "{}",
+        code.text
+    );
+    assert!(!code.text.contains("0x55") && !code.text.contains("sleuthre_xor_v128"));
+}

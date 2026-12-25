@@ -143,13 +143,26 @@ even when Qd previously held a nonzero value. After `movi v1.8b, #0xa5`,
 little-endian targets. The two halves appear in reverse order on big-endian
 targets. Neither form of the fill reads memory or the previous value of Qd.
 
+[`EOR` with identical vector sources](https://www.scs.stanford.edu/~zyedidia/arm64/eor_advsimd.html)
+clears all 16 bytes of Qd in both byte arrangements. For example,
+`eor v0.8b, v1.8b, v1.8b` sets Q0 to zero and leaves Q1 unchanged.
+The decompiler emits `sleuthre_splat_u8(0x00)` without adding a parameter
+for Q1.
+
+With different sources, `eor v0.16b, v1.16b, v0.16b` becomes
+`q0 = sleuthre_xor_v128(q1, q0);`. The helper takes both inputs by value,
+so writing the result preserves the original operand values during the XOR.
+The `.8B` form keeps the low eight result bytes and clears the high eight
+using the project's byte order. Inferred Q0 through Q7 parameters follow
+register order even when the instruction reads Q1 first.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
 When a straight-line leaf function has no known signature and ends with
-a Q load, byte vector move, or fill into Q0, the decompiler treats Q0
+a Q load, byte vector move, fill, or XOR into Q0, the decompiler treats Q0
 as a possible vector return. It shows the full register state, including
 the cleared upper half after an `.8B` move or fill.
 A store from Q0 alone does not establish a return type.

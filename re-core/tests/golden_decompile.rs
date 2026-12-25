@@ -1488,3 +1488,77 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_eor_zeroes_only_the_destination_and_returns_a_full_zero_vector() {
+    let mut source = arm_comparisons(
+        "zero_vectors",
+        &[
+            0x4f07e7e0, // movi v0.16b,#0xff
+            0x4f05e4a1, // movi v1.16b,#0xa5
+            0x2e201c01, // eor v1.8b,v0.8b,v0.8b
+            0x3d800001, // str q1,[x0]
+            0x3d800400, // str q0,[x0,#16]
+            0x6e201c00, // eor v0.16b,v0.16b,v0.16b
+            0xd65f03c0,
+        ],
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t bytes[34], result[16];
+    memset(bytes, 0x37, sizeof(bytes));
+    sleuthre_vec128 zero = zero_vectors((intptr_t)(bytes + 1));
+    memcpy(result, &zero, sizeof(result));
+    if (bytes[0] != 0x37 || bytes[33] != 0x37) return 1;
+    for (int i = 0; i < 16; ++i) {
+        if (bytes[i+1] != 0 || bytes[i+17] != 0xff || result[i] != 0) return 2;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}
+
+#[test]
+fn generated_arm64_eor_preserves_input_order_and_clears_the_correct_half() {
+    let words = [
+        0x6e201c22, // eor v2.16b,v1.16b,v0.16b
+        0x3d800002, // str q2,[x0]
+        0x2e201c20, // eor v0.8b,v1.8b,v0.8b
+        0x3d800400, // str q0,[x0,#16]
+        0x4ea11c20, // mov v0.16b,v1.16b
+        0xd65f03c0,
+    ];
+    let mut source = arm64_vector_pair(&words, ["xor_le", "xor_be"]);
+    assert!(
+        !source.contains("immintrin") && !source.contains("_mm_"),
+        "{source}"
+    );
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t a[16], b[16], le[32], be[32];
+    for (unsigned i = 0; i < 16; ++i) {
+        a[i] = 3*i + 1;
+        b[i] = 255 - 5*i;
+    }
+    sleuthre_vec128 left, right;
+    memcpy(&left, a, 16);
+    memcpy(&right, b, 16);
+    sleuthre_vec128 x = xor_le((intptr_t)le, left, right);
+    sleuthre_vec128 y = xor_be((intptr_t)be, left, right);
+    if (memcmp(&x, b, 16) || memcmp(&y, b, 16)) return 1;
+    for (unsigned i = 0; i < 16; ++i) {
+        uint8_t expected = a[i] ^ b[i];
+        if (le[i] != expected || be[i] != expected) return 2;
+        if (le[16+i] != (i < 8 ? expected : 0)) return 3;
+        if (be[16+i] != (i < 8 ? 0 : expected)) return 4;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

@@ -395,6 +395,34 @@ impl SourceWriter {
         self.write(")");
     }
 
+    // Work on a private copy through unsigned char so the same C works
+    // for native vectors and the struct fallback, even when Qd is a source.
+    fn xor_v128(&mut self, left: &HlilExpr, right: &HlilExpr) {
+        self.needs_vec128 = true;
+        self.helpers
+            .entry("sleuthre_xor_v128".into())
+            .or_insert_with(|| {
+                format!(
+                    "#ifndef SLEUTHRE_XOR_V128_DEFINED
+#define SLEUTHRE_XOR_V128_DEFINED
+static inline {VEC128} sleuthre_xor_v128({VEC128} left, {VEC128} right) {{
+    unsigned char *a = (unsigned char *)&left;
+    const unsigned char *b = (const unsigned char *)&right;
+    for (unsigned i = 0; i < sizeof(left); ++i) a[i] ^= b[i];
+    return left;
+}}
+#endif
+
+"
+                )
+            });
+        self.write("sleuthre_xor_v128(");
+        write_child(self, left, 0, false);
+        self.write(", ");
+        write_child(self, right, 0, true);
+        self.write(")");
+    }
+
     fn splat_byte(&mut self, value: u8) {
         self.needs_vec128 = true;
         self.helpers
@@ -1745,6 +1773,21 @@ fn write_inner(w: &mut SourceWriter, expr: &HlilExpr, parent_prec: u8) -> Option
             w.write("[");
             write_expr(w, index);
             w.write("]");
+        }
+        HlilExpr::VectorOp {
+            kind: VectorOpKind::Xor,
+            element_type: VectorElementType::Int8,
+            width: width @ (64 | 128),
+            operands,
+        } if matches!(operands.as_slice(), [HlilExpr::Var(a), HlilExpr::Var(b)]
+            if a.starts_with('q') && b.starts_with('q')) =>
+        {
+            let xor = |w: &mut SourceWriter| w.xor_v128(&operands[0], &operands[1]);
+            if *width == 64 {
+                w.low64(xor);
+            } else {
+                xor(w);
+            }
         }
         HlilExpr::VectorOp {
             kind: VectorOpKind::SplatByte { value },

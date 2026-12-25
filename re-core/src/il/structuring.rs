@@ -421,7 +421,7 @@ fn detect_parameters(
     arch: crate::arch::Architecture,
     cc: CallingConvention,
 ) -> Vec<(String, String)> {
-    let abi_regs = abi_arg_regs(arch, cc);
+    let mut abi_regs = abi_arg_regs(arch, cc);
 
     let mut written: HashSet<String> = HashSet::new();
     // (register, first-seen index), preserving discovery order.
@@ -447,6 +447,11 @@ fn detect_parameters(
         }
     }
 
+    // AAPCS64 passes short vectors in a separate V0-V7 bank. Source
+    // order in an EOR need not match argument order.
+    if arch == crate::arch::Architecture::Arm64 && incoming.iter().any(|r| r.starts_with('q')) {
+        abi_regs.extend((0..8).map(|i| format!("q{i}")));
+    }
     // Order: ABI argument registers first (in ABI order), then the rest in
     // first-seen order.
     incoming.sort_by_key(|r| abi_regs.iter().position(|ar| ar == r).unwrap_or(usize::MAX));

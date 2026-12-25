@@ -785,7 +785,28 @@ fn lift_neon_instruction(
             lift_neon_move(func, elem_ty, width, &ops[..2])
         }
         "orr" => lift_neon_binop(func, VectorOpKind::Or, elem_ty, width, ops),
-        "eor" => lift_neon_binop(func, VectorOpKind::Xor, elem_ty, width, ops),
+        "eor" => {
+            // Read both Q values before writing Qd. Either source may alias
+            // the destination. Identical sources cancel without a read.
+            if let [dest, left, right] = ops
+                && let Some(number) = neon_byte_register(dest, width)
+                && let Some(lhs) = neon_byte_register(left, width)
+                && let Some(rhs) = neon_byte_register(right, width)
+            {
+                if lhs == rhs {
+                    return Some(neon_byte_fill(func, number, width, 0));
+                }
+                let left = func.reg(&format!("q{lhs}"));
+                let right = func.reg(&format!("q{rhs}"));
+                let src = func.vector_op(VectorOpKind::Xor, elem_ty, width, vec![left, right]);
+                Some(vec![LlilStmt::SetReg {
+                    dest: format!("q{number}"),
+                    src,
+                }])
+            } else {
+                lift_neon_binop(func, VectorOpKind::Xor, elem_ty, width, ops)
+            }
+        }
         "bic" => lift_neon_binop(func, VectorOpKind::AndNot, elem_ty, width, ops),
         "not" | "mvn" => lift_neon_unaryop(
             func,
@@ -2992,18 +3013,40 @@ mod tests {
     }
 
     #[test]
-    fn lift_neon_eor() {
-        let insns = [make_insn(0x1000, "eor", "v0.16b, v1.16b, v2.16b")];
-        let llil = lift_function("test", 0x1000, &insns);
-        if let LlilStmt::SetReg { dest, src } = &llil.instructions[0].stmts[0] {
-            assert_eq!(dest, "v0");
-            if let LlilExpr::VectorOp { kind, .. } = &llil.exprs[*src] {
+    fn neon_eor_only_folds_matching_byte_registers() {
+        for (operands, bits, dest_reg, sources) in [
+            ("v0.16b, v31.16b, v31.16b", 128, "q0", None),
+            ("v0.8b, v0.8b, v0.8b", 64, "q0", None),
+            ("v0.16b, v1.16b, v2.16b", 128, "q0", Some(["q1", "q2"])),
+            ("v0.8b, v0.8b, v1.8b", 64, "q0", Some(["q0", "q1"])),
+            ("v0.16b, v1.8b, v1.8b", 128, "v0", Some(["v1", "v1"])),
+            ("v0.8b, v32.8b, v32.8b", 64, "v0", Some(["v32", "v32"])),
+        ] {
+            let f = lift_function("test", 0x1000, &[make_insn(0x1000, "eor", operands)]);
+            let [LlilStmt::SetReg { dest, src }] = f.instructions[0].stmts.as_slice() else {
+                panic!("expected register write for {operands}");
+            };
+            let LlilExpr::VectorOp {
+                kind,
+                width,
+                operands: inputs,
+                ..
+            } = &f.exprs[*src]
+            else {
+                panic!("expected vector operation for {operands}");
+            };
+            assert_eq!(*width, bits);
+            assert_eq!(dest, dest_reg);
+            if let Some(sources) = sources {
                 assert_eq!(*kind, VectorOpKind::Xor);
+                assert_eq!(inputs.len(), 2);
+                for (&id, name) in inputs.iter().zip(sources) {
+                    assert_eq!(f.exprs[id], LlilExpr::Reg(name.into()));
+                }
             } else {
-                panic!("expected VectorOp::Xor");
+                assert_eq!(*kind, VectorOpKind::SplatByte { value: 0 });
+                assert!(inputs.is_empty());
             }
-        } else {
-            panic!("expected SetReg");
         }
     }
 
