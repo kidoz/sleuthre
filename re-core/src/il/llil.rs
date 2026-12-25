@@ -134,8 +134,15 @@ pub enum VectorOpKind {
     ShiftRightArith,
     // Compare
     CompareEq,
+    // Integer ordering is signed unless explicitly unsigned.
     CompareGt,
+    CompareGe,
     CompareLt,
+    CompareUnsignedGt,
+    CompareUnsignedGe,
+    CompareEqZero,
+    CompareGtZero,
+    CompareGeZero,
     // Shuffle / permute
     Shuffle {
         mask: u8,
@@ -227,6 +234,12 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::ShiftRightArith => "vsar",
             VectorOpKind::CompareEq => "vcmpeq",
             VectorOpKind::CompareGt => "vcmpgt",
+            VectorOpKind::CompareGe => "vcmpge",
+            VectorOpKind::CompareUnsignedGt => "vcmpugt",
+            VectorOpKind::CompareUnsignedGe => "vcmpuge",
+            VectorOpKind::CompareEqZero => "vcmpeq_zero",
+            VectorOpKind::CompareGtZero => "vcmpgt_zero",
+            VectorOpKind::CompareGeZero => "vcmpge_zero",
             VectorOpKind::CompareLt => "vcmplt",
             VectorOpKind::Shuffle { mask } => return write!(f, "vshuffle<0x{:02x}>", mask),
             VectorOpKind::ShuffleBytes => "vshufb",

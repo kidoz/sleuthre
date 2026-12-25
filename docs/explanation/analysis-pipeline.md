@@ -228,6 +228,24 @@ and 128 when unsigned. Given `0x80` and `0x7f`, the signed minimum is
 for the comparison only. Identical sources reduce to a copy, which still
 clears the upper half in the `.8B` form.
 
+Byte comparisons produce a mask. Each true lane contains `0xff` and each
+false lane contains `0x00`. The `.8B` form clears the high eight bytes.
+For example, comparing `0xff` with `0x01` yields `0x00` with `CMGT`
+and `0xff` with `CMHI`. A subsequent `BSL` can use the mask to select
+whole bytes.
+
+| Instruction | Comparison | Second input |
+| --- | --- | --- |
+| [`CMEQ`](https://www.scs.stanford.edu/~zyedidia/arm64/cmeq_advsimd_reg.html) | Equal | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmeq_advsimd_zero.html) |
+| [`CMGT`](https://www.scs.stanford.edu/~zyedidia/arm64/cmgt_advsimd_reg.html) | Signed greater than | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmgt_advsimd_zero.html) |
+| [`CMGE`](https://www.scs.stanford.edu/~zyedidia/arm64/cmge_advsimd_reg.html) | Signed greater than or equal | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmge_advsimd_zero.html) |
+| [`CMHI`](https://www.scs.stanford.edu/~zyedidia/arm64/cmhi_advsimd.html) | Unsigned greater than | Register |
+| [`CMHS`](https://www.scs.stanford.edu/~zyedidia/arm64/cmhs_advsimd.html) | Unsigned greater than or equal | Register |
+
+When both inputs name the same register, the result is constant.
+`CMGT` and `CMHI` clear all bytes. `CMEQ`, `CMGE`, and `CMHS` set every
+active byte to `0xff`. The comparison alone adds no input parameter.
+
 With GCC or Clang, the generated C uses a native byte vector for the
 [AArch64 short-vector calling convention](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst#short-vectors).
 The fallback for other compilers is a 16-byte struct for copying data.

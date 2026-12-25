@@ -2069,6 +2069,41 @@ fn vector_eor_tracks_both_sources_and_discards_dead_inputs() {
 }
 
 #[test]
+fn comparing_a_byte_vector_with_itself_needs_no_input_parameter() {
+    let zero = "sleuthre_splat_u8(0x00)";
+    let ones = "sleuthre_splat_u8(0xff)";
+    let low_ones = "sleuthre_low64_le(sleuthre_splat_u8(0xff))";
+    // Each instruction compares Q1 with itself and returns the mask in Q0.
+    for (word, result) in [
+        (0x2e218c20, low_ones), // cmeq .8b
+        (0x6e218c20, ones),     // cmeq .16b
+        (0x0e213420, zero),     // cmgt .8b
+        (0x4e213420, zero),     // cmgt .16b
+        (0x0e213c20, low_ones), // cmge .8b
+        (0x4e213c20, ones),     // cmge .16b
+        (0x2e213420, zero),     // cmhi .8b
+        (0x6e213420, zero),     // cmhi .16b
+        (0x2e213c20, low_ones), // cmhs .8b
+        (0x6e213c20, ones),     // cmhs .16b
+    ] {
+        let mut p = fixture(&[word, RET]);
+        analyze_transfers(&mut p);
+        assert!(p.xrefs.from_address_xrefs.is_empty());
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            code.text.contains("sleuthre_vec128 example(void)"),
+            "{}",
+            code.text
+        );
+        assert!(
+            code.text.contains(&format!("return {result};")),
+            "{}",
+            code.text
+        );
+    }
+}
+
+#[test]
 fn equal_source_byte_operations_keep_only_the_required_vector_inputs() {
     // All operations write Q0 and use Q1 for both sources.
     for (word, result) in [

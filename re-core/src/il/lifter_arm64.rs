@@ -693,6 +693,8 @@ fn lift_neon_instruction(
             | "cmeq"
             | "cmgt"
             | "cmge"
+            | "cmhi"
+            | "cmhs"
             | "cmlt"
             | "cmle"
             | "smin"
@@ -812,6 +814,9 @@ fn lift_neon_instruction(
         "sshr" => lift_neon_binop(func, VectorOpKind::ShiftRightArith, elem_ty, width, ops),
 
         // --- Compare ---
+        "cmeq" | "cmgt" | "cmge" | "cmhi" | "cmhs" if has_neon_byte_arrangement(ops) => {
+            lift_neon_byte_compare(func, mnemonic, width, ops)
+        }
         "cmeq" => lift_neon_binop(func, VectorOpKind::CompareEq, elem_ty, width, ops),
         "cmgt" | "cmge" => lift_neon_binop(func, VectorOpKind::CompareGt, elem_ty, width, ops),
         "cmlt" | "cmle" => lift_neon_binop(func, VectorOpKind::CompareLt, elem_ty, width, ops),
@@ -998,8 +1003,6 @@ fn neon_byte_fill(func: &mut LlilFunction, number: u8, width: u16, value: u8) ->
     }]
 }
 
-/// Byte-register operations read both inputs before writing Qd. Either input
-/// may alias the destination. Other forms keep their existing lowering.
 /// The first operand is both the incoming accumulator and the destination.
 /// Keep all three reads even if the accumulator is also a multiplier.
 fn lift_neon_byte_accumulate(
@@ -1082,6 +1085,35 @@ fn lift_neon_byte_unaryop(
     }])
 }
 
+/// Only equality and signed comparisons have an immediate-zero encoding.
+fn lift_neon_byte_compare(
+    func: &mut LlilFunction,
+    mnemonic: &str,
+    width: u16,
+    ops: &[&str],
+) -> Option<Vec<LlilStmt>> {
+    if let [dest, source, "#0" | "#0x0"] = ops {
+        let kind = match mnemonic {
+            "cmeq" => VectorOpKind::CompareEqZero,
+            "cmgt" => VectorOpKind::CompareGtZero,
+            "cmge" => VectorOpKind::CompareGeZero,
+            _ => return None,
+        };
+        return lift_neon_byte_unaryop(func, kind, width, &[*dest, *source]);
+    }
+    let kind = match mnemonic {
+        "cmeq" => VectorOpKind::CompareEq,
+        "cmgt" => VectorOpKind::CompareGt,
+        "cmge" => VectorOpKind::CompareGe,
+        "cmhi" => VectorOpKind::CompareUnsignedGt,
+        "cmhs" => VectorOpKind::CompareUnsignedGe,
+        _ => return None,
+    };
+    lift_neon_byte_binop(func, kind, VectorElementType::Int8, width, ops)
+}
+
+/// Byte-register operations read both inputs before writing Qd. Either input
+/// may alias the destination. Other forms keep their existing lowering.
 fn lift_neon_byte_binop(
     func: &mut LlilFunction,
     kind: VectorOpKind,
@@ -1106,10 +1138,17 @@ fn lift_neon_byte_binop(
                 | VectorOpKind::UnsignedMax => {
                     return lift_neon_move(func, elem_ty, width, &ops[..2]);
                 }
-                VectorOpKind::Sub | VectorOpKind::Xor | VectorOpKind::AndNot => {
+                VectorOpKind::Sub
+                | VectorOpKind::Xor
+                | VectorOpKind::AndNot
+                | VectorOpKind::CompareGt
+                | VectorOpKind::CompareUnsignedGt => {
                     return Some(neon_byte_fill(func, number, width, 0));
                 }
-                VectorOpKind::OrNot => {
+                VectorOpKind::OrNot
+                | VectorOpKind::CompareEq
+                | VectorOpKind::CompareGe
+                | VectorOpKind::CompareUnsignedGe => {
                     return Some(neon_byte_fill(func, number, width, u8::MAX));
                 }
                 _ => {}
@@ -1124,7 +1163,7 @@ fn lift_neon_byte_binop(
         }]);
     }
     // Only the existing logical and wider arithmetic forms can fall back
-    // to the generic lifter. Reject malformed byte operations.
+    // to the generic lifter. Reject malformed byte comparisons.
     match kind {
         VectorOpKind::And | VectorOpKind::Or | VectorOpKind::Xor | VectorOpKind::AndNot => {
             lift_neon_binop(func, kind, elem_ty, width, ops)
@@ -3270,6 +3309,11 @@ mod tests {
             ("umin", VectorOpKind::UnsignedMin),
             ("smax", VectorOpKind::SignedMax),
             ("umax", VectorOpKind::UnsignedMax),
+            ("cmeq", VectorOpKind::CompareEq),
+            ("cmgt", VectorOpKind::CompareGt),
+            ("cmge", VectorOpKind::CompareGe),
+            ("cmhi", VectorOpKind::CompareUnsignedGt),
+            ("cmhs", VectorOpKind::CompareUnsignedGe),
             ("and", VectorOpKind::And),
             ("orr", VectorOpKind::Or),
             ("orn", VectorOpKind::OrNot),
@@ -4030,7 +4074,18 @@ mod tests {
 
     #[test]
     fn byte_arithmetic_and_comparisons_reject_malformed_operands() {
-        for mnemonic in ["add", "sub", "mul", "smin", "umin", "smax", "umax"] {
+        for mnemonic in ["cmhi", "cmhs"] {
+            let insn = make_insn(0x1000, mnemonic, "v0.16b, v1.16b, #0");
+            let f = lift_function("test", 0x1000, &[insn]);
+            assert!(matches!(
+                f.instructions[0].stmts.as_slice(),
+                [LlilStmt::Unimplemented { .. }]
+            ));
+        }
+        for mnemonic in [
+            "add", "sub", "mul", "smin", "umin", "smax", "umax", "cmeq", "cmgt", "cmge", "cmhi",
+            "cmhs",
+        ] {
             for operands in [
                 "v0.8b, v1.8b",
                 "v0.8b, v1.8b, v2.16b",

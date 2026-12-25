@@ -1878,3 +1878,74 @@ int main(void) {
     );
     run_generated_c(source);
 }
+
+#[test]
+fn generated_arm64_comparisons_produce_full_byte_masks_in_both_byte_orders() {
+    let registers = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x6e218c02, // cmeq v2.16b,v0.16b,v1.16b
+        0x2e208c23, // cmeq v3.8b,v1.8b,v0.8b
+        0xad000c22, // stp q2,q3,[x1,#0]
+        0x4e213402, // cmgt v2.16b,v0.16b,v1.16b
+        0x0e203423, // cmgt v3.8b,v1.8b,v0.8b
+        0xad010c22, // stp q2,q3,[x1,#32]
+        0x4e213c02, // cmge v2.16b,v0.16b,v1.16b
+        0x0e203c23, // cmge v3.8b,v1.8b,v0.8b
+        0xad020c22, // stp q2,q3,[x1,#64]
+        0x6e213402, // cmhi v2.16b,v0.16b,v1.16b
+        0x2e203423, // cmhi v3.8b,v1.8b,v0.8b
+        0xad030c22, // stp q2,q3,[x1,#96]
+        0x6e213c02, // cmhs v2.16b,v0.16b,v1.16b
+        0x2e203c20, // cmhs v0.8b,v1.8b,v0.8b
+        0xad040022, // stp q2,q0,[x1,#128]
+        0xd65f03c0, // ret
+    ];
+    let zero = [
+        0xad400400, // ldp q0,q1,[x0]
+        0x4e209802, // cmeq v2.16b,v0.16b,#0
+        0x0e209823, // cmeq v3.8b,v1.8b,#0
+        0xad000c22, // stp q2,q3,[x1,#0]
+        0x4e208802, // cmgt v2.16b,v0.16b,#0
+        0x0e208823, // cmgt v3.8b,v1.8b,#0
+        0xad010c22, // stp q2,q3,[x1,#32]
+        0x6e208802, // cmge v2.16b,v0.16b,#0
+        0x2e208820, // cmge v0.8b,v1.8b,#0
+        0xad020022, // stp q2,q0,[x1,#64]
+        0xd65f03c0, // ret
+    ];
+    let mut source = arm64_vector_pair(&registers, ["compare_le", "compare_be"]);
+    source.push_str(&arm64_vector_pair(&zero, ["zero_le", "zero_be"]));
+    source.push_str(
+        r#"
+int main(void) {
+    uint8_t input[32], le[256], be[256];
+    // Both halves see every pair. The narrow instructions reverse the input order.
+    for (unsigned base = 0; base < 65536; base += 8) {
+        for (unsigned i = 0; i < 16; ++i) {
+            input[i] = (uint8_t)(base + i);
+            input[16+i] = (uint8_t)((base >> 8) + 37*i);
+        }
+        compare_le((intptr_t)input, (intptr_t)le);
+        compare_be((intptr_t)input, (intptr_t)be);
+        zero_le((intptr_t)input, (intptr_t)(le+160));
+        zero_be((intptr_t)input, (intptr_t)(be+160));
+        for (unsigned i = 0; i < 16; ++i) {
+            int a = input[i], b = input[16+i];
+            int sa = a < 128 ? a : a - 256;
+            int sb = b < 128 ? b : b - 256;
+            int wide[] = { a == b, sa > sb, sa >= sb, a > b, a >= b, a == 0, sa > 0, sa >= 0 };
+            int narrow[] = { b == a, sb > sa, sb >= sa, b > a, b >= a, b == 0, sb > 0, sb >= 0 };
+            for (unsigned op = 0; op < 8; ++op) {
+                unsigned k = 32*op + i;
+                if (le[k] != 255*wide[op] || be[k] != 255*wide[op]) return 1;
+                if (le[k+16] != (i < 8 ? 255*narrow[op] : 0)) return 2;
+                if (be[k+16] != (i >= 8 ? 255*narrow[op] : 0)) return 3;
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}

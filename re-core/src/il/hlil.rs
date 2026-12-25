@@ -1905,6 +1905,21 @@ fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'s
             Some(("max_s8", "(a[i] ^ 0x80u) > (b[i] ^ 0x80u) ? a[i] : b[i]"))
         }
         (VectorOpKind::UnsignedMax, 2) => Some(("max_u8", "a[i] > b[i] ? a[i] : b[i]")),
+        // Comparison results are full byte masks, including when used by BSL.
+        (VectorOpKind::CompareEq, 2) => Some(("eq_u8", "a[i] == b[i] ? 0xff : 0")),
+        (VectorOpKind::CompareGt, 2) => {
+            Some(("gt_s8", "(a[i] ^ 0x80u) > (b[i] ^ 0x80u) ? 0xff : 0"))
+        }
+        (VectorOpKind::CompareGe, 2) => {
+            Some(("ge_s8", "(a[i] ^ 0x80u) >= (b[i] ^ 0x80u) ? 0xff : 0"))
+        }
+        (VectorOpKind::CompareUnsignedGt, 2) => Some(("gt_u8", "a[i] > b[i] ? 0xff : 0")),
+        (VectorOpKind::CompareUnsignedGe, 2) => Some(("ge_u8", "a[i] >= b[i] ? 0xff : 0")),
+        (VectorOpKind::CompareEqZero, 1) => Some(("eq_zero_u8", "a[i] == 0 ? 0xff : 0")),
+        (VectorOpKind::CompareGtZero, 1) => {
+            Some(("gt_zero_s8", "a[i] != 0 && a[i] < 0x80u ? 0xff : 0"))
+        }
+        (VectorOpKind::CompareGeZero, 1) => Some(("ge_zero_s8", "a[i] < 0x80u ? 0xff : 0")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
         (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),
         (VectorOpKind::Or, 2) => Some(("or", "a[i] | b[i]")),
