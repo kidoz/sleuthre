@@ -218,6 +218,20 @@ impl Project {
         )
     }
 
+    /// Headless requests require a known function entry. Keep missing entries
+    /// distinct from decoder errors so each frontend can report them.
+    pub fn decompile_function(
+        &mut self,
+        disasm: &Disassembler,
+        address: u64,
+    ) -> Result<Option<DecompiledCode>> {
+        if self.functions.get_function(address).is_none() {
+            return Ok(None);
+        }
+        self.decompile_at(disasm, address).map(Some)
+    }
+
+    /// The interactive editor also previews mapped code without a function record.
     pub fn decompile_at(&mut self, disasm: &Disassembler, address: u64) -> Result<DecompiledCode> {
         let instructions = self.function_instructions(disasm, address)?;
         let code = self.decompile_instructions(address, &instructions);
@@ -256,6 +270,8 @@ mod tests {
             })
             .unwrap();
         let ds = p.disassembler().unwrap();
+        assert!(p.decompile_function(&ds, 0x1000).unwrap().is_none());
+        assert!(p.cached_decompilation(0x1000).is_none());
         let original = p.decompile_at(&ds, 0x1000).unwrap();
         let preview = p.preview_register_value(&ds, 0x1000, 0x1002, 5).unwrap();
         assert_eq!(preview.register, "rax");

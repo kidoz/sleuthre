@@ -354,11 +354,11 @@ impl McpServer {
                 let (Some(project), Some(disasm)) = (&mut self.project, &self.disasm) else {
                     return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"No project loaded"}});
                 };
-                if project.functions.get_function(addr).is_none() {
-                    return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32004,"message":format!("No function found at address {addr:#x}")}});
-                }
-                match project.decompile_at(disasm, addr) {
-                    Ok(code) => tool_text_result(&id, &code.text),
+                match project.decompile_function(disasm, addr) {
+                    Ok(Some(code)) => tool_text_result(&id, &code.text),
+                    Ok(None) => {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32004,"message":format!("No function found at address {addr:#x}")}})
+                    }
                     Err(e) => {
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":e.to_string()}})
                     }

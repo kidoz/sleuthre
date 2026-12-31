@@ -446,9 +446,9 @@ fn cmd_decompile(path: &Path, address: u64, snapshot: bool) -> Result<()> {
     } else {
         run_analysis(path)?.project
     };
-    if project.functions.get_function(address).is_some() {
-        let disasm = project.disassembler()?;
-        println!("{}", project.decompile_at(&disasm, address)?.text);
+    let disasm = project.disassembler()?;
+    if let Some(code) = project.decompile_function(&disasm, address)? {
+        println!("{}", code.text);
     } else {
         println!("No function found at address 0x{:x}", address);
     }
