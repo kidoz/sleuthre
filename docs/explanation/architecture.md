@@ -11,7 +11,7 @@ re-cli ─┘
 | Crate | Role | Error style |
 |---|---|---|
 | `re-core` | Loaders, memory map, disassembly, analysis, IL, decompiler, project database, collaboration, debugger transport | `thiserror` |
-| `re-gui` | egui/eframe desktop application | `anyhow` at application boundaries |
+| `re-gui` | egui/eframe desktop application | Toasts and output log |
 | `re-mcp` | JSON-RPC over stdio for MCP clients | `anyhow` at application boundaries |
 | `re-cli` | Batch analysis commands | `anyhow` at application boundaries |
 
@@ -50,6 +50,19 @@ The project database stores the memory map bytes as well as analysis, which is w
 can be reopened without the original executable. It also means a project is a snapshot: reopening
 it shows the analysis and annotations that were saved, not a fresh interpretation of the binary.
 Use **Re-Analyze** when you want the pipeline to run again.
+
+### Editing and derived state
+
+`Project::with_arch` initializes decoding and type layout for one target.
+Use `Project::patch_memory` to capture old bytes and record an undoable edit.
+Patch, undo and redo rescan affected instruction spans in both reference indexes.
+Patches clear the decompiler cache and its dependency graph together because
+changes to data can also affect jump tables. The original triage report stays fixed.
+
+Symbol imports from dialogs and scripts use `Project::import_symbols`. The GUI
+keeps worker coordination in `app/analysis.rs`, command actions in `layout/commands.rs`
+and script actions in `layout/scripts.rs`. MCP dispatch uses separate modules for
+the catalog, tools, resources and transport.
 
 ## Threading model
 
