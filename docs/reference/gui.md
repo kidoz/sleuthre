@@ -621,8 +621,10 @@ A dot in the title and **Unsaved changes** in the status bar indicate edits. Clo
 window or opening another project prompts you to save, discard or cancel. If a save fails,
 cancel the switch and use **File → Save Project As…** with an unused filename.
 
-Every five minutes, autosave updates a named project or writes a recovery copy for an
-edited binary. Use **Save Project** to choose a permanent filename for a recovery copy.
+Every five minutes, autosave checks for edits since the last write. It updates a named project
+or writes a recovery copy for an edited binary. Navigation alone leaves the file and its
+revision unchanged. Use **Save Project** to keep a new view address or choose a permanent
+filename for a recovery copy.
 See [Project format](project-format.md#saving) for file locations and revision checks.
 
 ## Menus

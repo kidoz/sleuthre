@@ -252,9 +252,7 @@ impl eframe::App for SleuthreApp {
             && !self.is_loading()
             && self.workspace.pending.is_none()
         {
-            if self.has_edits() || self.workspace.named {
-                self.autosave_project();
-            }
+            self.autosave_project();
             self.last_save_time = now;
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(30));

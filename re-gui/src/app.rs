@@ -849,6 +849,7 @@ impl SleuthreApp {
         self.last_published_undo_idx = 0;
         self.workspace.named = project.database_path().is_some();
         self.workspace.saved_generation = project.edit_generation();
+        self.workspace.recovery_generation = None;
         self.last_edit = project.edit_generation();
         self.last_save_time = 0.0;
         self.approval_queue_open = !project.pending_actions().is_empty();

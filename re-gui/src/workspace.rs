@@ -26,6 +26,7 @@ pub(crate) struct Workspace {
     pub focus_origin: Option<Tab>,
     pub pending: Option<Transition>,
     pub saved_generation: u64,
+    pub recovery_generation: Option<u64>,
     pub named: bool,
     pub closing: bool,
     pub inspector: bool,
@@ -226,6 +227,7 @@ impl SleuthreApp {
             Ok(()) => {
                 self.workspace.saved_generation = project.edit_generation();
                 self.workspace.named = true;
+                self.workspace.recovery_generation = None;
                 self.workspace
                     .recovery
                     .retain(|p| Some(p) != recovery.as_ref());
@@ -248,6 +250,16 @@ impl SleuthreApp {
     }
 
     pub(crate) fn autosave_project(&mut self) {
+        // A recovery copy still needs Save As, but an unchanged copy does
+        // not need another write or a new revision.
+        if !self.has_edits()
+            || self
+                .project
+                .as_ref()
+                .is_some_and(|p| self.workspace.recovery_generation == Some(p.edit_generation()))
+        {
+            return;
+        }
         self.remember_view_address();
         let Some(project) = &mut self.project else {
             return;
@@ -257,6 +269,7 @@ impl SleuthreApp {
                 if self.workspace.named {
                     self.workspace.saved_generation = project.edit_generation();
                 } else {
+                    self.workspace.recovery_generation = Some(project.edit_generation());
                     self.workspace.remember(&path, true);
                     self.store_workspace();
                 }
@@ -421,6 +434,33 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn idle_autosave_does_not_invalidate_another_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("named.slre");
+        let mut app = edited(dir.path());
+        assert!(app.save_to(&path));
+        let mut other = Project::load(&path).unwrap();
+        app.last_save_time = 1.0;
+        draw(&mut app, &egui::Context::default(), vec![]);
+        assert!(app.last_save_time > 1.0);
+        other.execute(UndoCommand::AddBookmark {
+            address: 32,
+            note: "other".into(),
+        });
+        other.save(&path).unwrap();
+        app.project
+            .as_mut()
+            .unwrap()
+            .execute(UndoCommand::AddBookmark {
+                address: 48,
+                note: "mine".into(),
+            });
+        app.autosave_project();
+        assert!(app.has_edits());
+        assert_eq!(Project::load(&path).unwrap().bookmarks[&32], "other");
     }
 
     #[test]
