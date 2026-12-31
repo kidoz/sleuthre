@@ -92,7 +92,10 @@ impl PcRelativeAddresses {
                 }
             }
             // A SIMD destination is independent of the same-numbered X register.
-            "mov" | "orr" if word & 0xbfe0_fc00 == 0x0ea0_1c00 => {}
+            // Q selects 8B/16B. U and size select the logical operation.
+            "mov" | "and" | "bic" | "orr" | "orn" | "eor" | "bsl" | "bit" | "bif"
+                if word & 0x9f20_fc00 == 0x0e20_1c00 => {}
+            "not" | "mvn" if word & 0xbfff_fc00 == 0x2e20_5800 => {}
             // Byte arithmetic in .8B and .16B writes Vd, leaving Xd untouched.
             "add" | "sub" if word & 0x9fe0_fc00 == 0x0e20_8400 => {}
             "mul" if word & 0xbfe0_fc00 == 0x0e20_9c00 => {}

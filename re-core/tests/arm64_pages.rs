@@ -1068,6 +1068,16 @@ fn register_copies_keep_the_original_page_and_create_no_reference() {
 fn byte_operations_on_v9_preserve_the_page_in_x9() {
     for order in [Endianness::Little, Endianness::Big] {
         for word in [
+            0x4e221c29, // and v9.16b,v1.16b,v2.16b
+            0x0e621c29, // bic v9.8b,v1.8b,v2.8b
+            0x4ea21c29, // orr v9.16b,v1.16b,v2.16b
+            0x0ee21c29, // orn v9.8b,v1.8b,v2.8b
+            0x6e221c29, // eor v9.16b,v1.16b,v2.16b
+            0x2e621c29, // bsl v9.8b,v1.8b,v2.8b
+            0x6ea21c29, // bit v9.16b,v1.16b,v2.16b
+            0x2ee21c29, // bif v9.8b,v1.8b,v2.8b
+            0x6e205829, // not v9.16b,v1.16b
+            0x2e205829, // mvn v9.8b,v1.8b
             0x0e228429, // add v9.8b,v1.8b,v2.8b
             0x2e228429, // sub v9.8b,v1.8b,v2.8b
             0x4e228429, // add v9.16b,v1.16b,v2.16b
@@ -1104,6 +1114,7 @@ fn byte_operations_on_v9_preserve_the_page_in_x9() {
         }
         // Scalar arithmetic overwrites the tracked page.
         for word in [
+            0xca020029, // eor x9,x1,x2
             0x8b020029, // add x9,x1,x2
             0xcb020029, // sub x9,x1,x2
             0x9b027c29, // mul x9,x1,x2
