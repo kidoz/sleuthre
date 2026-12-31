@@ -677,7 +677,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 - **Compare with graph** — show Disassembly, Graph and Pseudocode together.
 - **Theme** — Dark, Light, or Solarized.
 - **AI Naming Heuristics** — run the local naming heuristics.
-- **Re-Analyze…** — choose pipeline stages to re-run.
+- **Re-Analyze…** — choose pipeline stages to re-run. See [debug symbol extraction](../how-to/use-debug-symbols.md#automatic-extraction) for source requirements.
 
 ### Debugger
 

@@ -127,6 +127,22 @@ impl SleuthreApp {
             return;
         }
 
+        let source = if self.reanalyze_config.extract_debug_info
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.analysis_source().is_none())
+        {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Select original binary for debug information")
+                .pick_file()
+            else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
         self.leave_focus();
         let Some(mut project) = self.project.take() else {
             return;
@@ -144,9 +160,10 @@ impl SleuthreApp {
             // afterwards and can ship it back (possibly part-analyzed, but
             // alive) instead of dropping it and wedging the loading state.
             let analysis = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                re_core::analysis::pipeline::reanalyze_with_cancellation(
+                re_core::analysis::pipeline::reanalyze_with_source(
                     &mut project,
                     &config,
+                    source.as_deref(),
                     Some(&worker_cancellation),
                     |stage| {
                         let _ = tx.send(ReanalysisProgress::Stage(stage.to_string()));
@@ -199,8 +216,7 @@ impl SleuthreApp {
                     self.load_stage = Some(s);
                 }
                 ReanalysisProgress::Done { project, findings } => {
-                    let mut project = *project;
-                    project.mark_edited();
+                    let project = *project;
                     self.reset_xrefs();
                     self.string_browser = Default::default();
                     self.import_browser = Default::default();

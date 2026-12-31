@@ -51,6 +51,18 @@ impl Default for AnalysisConfig {
 }
 
 impl AnalysisConfig {
+    pub const NONE: Self = Self {
+        discover_functions: false,
+        recursive_descent: false,
+        scan_strings: false,
+        scan_xrefs: false,
+        scan_constants: false,
+        scan_vtables: false,
+        extract_debug_info: false,
+        type_propagation: false,
+        run_analysis_passes: false,
+    };
+
     pub fn for_mode(mode: AnalysisMode) -> Self {
         match mode {
             AnalysisMode::QuickTriage => Self {
@@ -128,6 +140,7 @@ pub enum AnalysisStage {
     StringXrefs,
     ScanningConstants,
     ExtractingDebugInfo,
+    DebugInfoUnavailable,
     TypePropagation,
     RunningAnalysisPasses,
     Done,
@@ -144,6 +157,9 @@ impl std::fmt::Display for AnalysisStage {
             Self::StringXrefs => write!(f, "Scanning string references..."),
             Self::ScanningConstants => write!(f, "Scanning constants..."),
             Self::ExtractingDebugInfo => write!(f, "Extracting debug info..."),
+            Self::DebugInfoUnavailable => {
+                write!(f, "No original container available for debug info")
+            }
             Self::TypePropagation => write!(f, "Propagating types..."),
             Self::RunningAnalysisPasses => write!(f, "Running analysis passes..."),
             Self::Done => write!(f, "Done"),
@@ -366,6 +382,9 @@ fn analyze_loaded_with_bytes(
         path.to_path_buf(),
         loaded.arch,
     );
+    if loaded.format != BinaryFormat::Raw && !raw_bytes.is_empty() {
+        project.analysis_source = Some(path.to_owned());
+    }
     project.memory_map = loaded.memory_map;
     project.imports = loaded.imports;
     project.exports = loaded.exports;
@@ -841,9 +860,80 @@ pub fn reanalyze_with_cancellation(
     project: &mut Project,
     config: &AnalysisConfig,
     cancellation: Option<&AnalysisCancellation>,
+    on_progress: impl FnMut(AnalysisStage),
+) -> Result<Vec<AnalysisFinding>> {
+    reanalyze_with_source(project, config, None, cancellation, on_progress)
+}
+
+/// Reopened snapshots can use a caller-selected original container. The
+/// snapshot itself never supplies a filesystem path for debug extraction.
+pub fn reanalyze_with_source(
+    project: &mut Project,
+    config: &AnalysisConfig,
+    source: Option<&Path>,
+    cancellation: Option<&AnalysisCancellation>,
     mut on_progress: impl FnMut(AnalysisStage),
 ) -> Result<Vec<AnalysisFinding>> {
     check_cancelled(cancellation)?;
+    if *config == AnalysisConfig::NONE {
+        return Err(crate::Error::Analysis(
+            "Select at least one analysis stage".into(),
+        ));
+    }
+    if config.extract_debug_info {
+        if let Some(path) = source.or_else(|| project.analysis_source()) {
+            on_progress(AnalysisStage::ExtractingDebugInfo);
+            check_cancelled(cancellation)?;
+            let bytes = loader::read_binary(path)?;
+            if let Some(report) = &project.triage_report {
+                use sha2::{Digest, Sha256};
+                if hex::encode(Sha256::digest(&bytes)) != report.sha256 {
+                    return Err(crate::Error::DebugInfo(
+                        "Original file SHA-256 mismatch".into(),
+                    ));
+                }
+            } else if source.is_some() {
+                return Err(crate::Error::DebugInfo(
+                    "Missing original file identity".into(),
+                ));
+            }
+            check_cancelled(cancellation)?;
+            let info = debuginfo::extract_debug_info(&bytes, project.arch)?;
+            let pdb = if project.binary_format == BinaryFormat::Pe {
+                let name = loader::pe_debug_path(&bytes)?;
+                Some(sibling_pdb_info(
+                    path,
+                    name.as_deref(),
+                    project.arch,
+                    project.image_base,
+                ))
+            } else {
+                None
+            };
+            check_cancelled(cancellation)?;
+            project.analysis_source = Some(path.to_owned());
+            project.merge_debug_info(info);
+            if let Some(pdb) = pdb {
+                project.merge_debug_info(pdb);
+            }
+        } else {
+            // In-memory and legacy projects still support the other stages.
+            on_progress(AnalysisStage::DebugInfoUnavailable);
+            if *config
+                == (AnalysisConfig {
+                    extract_debug_info: true,
+                    ..AnalysisConfig::NONE
+                })
+            {
+                return Err(crate::Error::DebugInfo(
+                    "Select the original binary for debug extraction".into(),
+                ));
+            }
+        }
+    }
+    // Source validation failures leave a clean project clean. Subsequent
+    // stages may change persistent state even if a later pass is cancelled.
+    project.mark_edited();
     let pinned = project.pinned_functions();
     let result = reanalyze_inner(project, config, cancellation, &mut on_progress, &pinned);
     for f in pinned {
@@ -1068,6 +1158,47 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(project.comments[&16], "keep");
         assert!(project.decompilation_cache.is_empty());
+    }
+
+    #[test]
+    fn debug_only_reanalysis_checks_the_original_before_applying_changes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let binary = dir.join("triage.pe");
+        let (analysis, report) =
+            analyze_binary_with_triage(&binary, AnalysisMode::QuickTriage, None, |_| {}).unwrap();
+        let mut p = analysis.project;
+        p.triage_report = Some(report.into());
+        let config = AnalysisConfig {
+            extract_debug_info: true,
+            ..AnalysisConfig::NONE
+        };
+        let mut stages = Vec::new();
+        reanalyze_with_cancellation(&mut p, &config, None, |s| stages.push(s)).unwrap();
+        assert_eq!(
+            stages,
+            [AnalysisStage::ExtractingDebugInfo, AnalysisStage::Done]
+        );
+        let db_path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+        p.comments.insert(16, "keep".into());
+        p.save_new(&db_path).unwrap();
+        drop(p);
+        let mut p = Project::load(&db_path).unwrap();
+        assert!(p.analysis_source().is_none());
+        p.decompilation_cache.insert(16, Default::default());
+        let generation = p.edit_generation();
+        assert!(reanalyze_with_cancellation(&mut p, &config, None, |_| {}).is_err());
+        let wrong = dir.join("two-regions.raw");
+        let err = reanalyze_with_source(&mut p, &config, Some(&wrong), None, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(p.analysis_source().is_none());
+        assert_eq!(p.edit_generation(), generation);
+        assert!(p.decompilation_cache.contains_key(&16));
+        reanalyze_with_source(&mut p, &config, Some(&binary), None, |_| {}).unwrap();
+        assert_eq!(p.analysis_source(), Some(binary.as_path()));
+        assert_eq!(p.comments[&16], "keep");
+        assert!(p.decompilation_cache.is_empty());
+        drop(p);
+        std::fs::remove_file(db_path).unwrap();
     }
 
     #[test]

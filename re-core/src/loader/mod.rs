@@ -462,6 +462,12 @@ fn load_pe(pe: pe::PE, bytes: &[u8]) -> Result<LoadedBinary> {
     })
 }
 
+/// Read the CodeView hint without constructing a second mapped image.
+pub(crate) fn pe_debug_path(bytes: &[u8]) -> Result<Option<PathBuf>> {
+    let pe = pe::PE::parse(bytes).map_err(|error| Error::Loader(error.to_string()))?;
+    Ok(extract_pe_pdb_path(&pe))
+}
+
 fn extract_pe_pdb_path(pe: &pe::PE) -> Option<PathBuf> {
     if let Some(ref debug_data) = pe.debug_data
         && let Some(ref codeview) = debug_data.codeview_pdb70_debug_info

@@ -760,10 +760,15 @@ impl SleuthreApp {
                 );
                 ui.checkbox(&mut self.reanalyze_config.scan_constants, "Scan Constants");
                 ui.checkbox(&mut self.reanalyze_config.scan_vtables, "Scan VTables");
-                ui.checkbox(
+                let debug_available = self.project.as_ref().is_some_and(|p|
+                    p.binary_format != re_core::loader::BinaryFormat::Raw
+                    && (p.analysis_source().is_some() || p.triage_report.is_some()));
+                self.reanalyze_config.extract_debug_info &= debug_available;
+                ui.add_enabled(debug_available, egui::Checkbox::new(
                     &mut self.reanalyze_config.extract_debug_info,
                     "Extract Debug Info",
-                );
+                )).on_hover_text("Read the original binary. Reopened projects require selecting the matching file.")
+                  .on_disabled_hover_text("Requires a container and its original file identity.");
                 ui.checkbox(
                     &mut self.reanalyze_config.type_propagation,
                     "Type Propagation",
@@ -777,24 +782,17 @@ impl SleuthreApp {
                     if ui.button("Select All").clicked() {
                         self.reanalyze_config =
                             re_core::analysis::pipeline::AnalysisConfig::default();
+                        self.reanalyze_config.extract_debug_info = debug_available;
                     }
                     if ui.button("Select None").clicked() {
-                        self.reanalyze_config = re_core::analysis::pipeline::AnalysisConfig {
-                            discover_functions: false,
-                            recursive_descent: false,
-                            scan_strings: false,
-                            scan_xrefs: false,
-                            scan_constants: false,
-                            scan_vtables: false,
-                            extract_debug_info: false,
-                            type_propagation: false,
-                            run_analysis_passes: false,
-                        };
+                        self.reanalyze_config = re_core::analysis::pipeline::AnalysisConfig::NONE;
                     }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Run").clicked() && !self.is_loading() {
+                    let can_run = !self.is_loading()
+                        && self.reanalyze_config != re_core::analysis::pipeline::AnalysisConfig::NONE;
+                    if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
                         self.start_reanalysis(ctx);
                         self.reanalyze_active = false;
                     }

@@ -237,6 +237,8 @@ impl RawImageMapping {
 pub struct Project {
     pub name: String,
     pub path: PathBuf,
+    /// Only populated from a file selected in this session. Never serialized.
+    pub(crate) analysis_source: Option<PathBuf>,
     pub memory_map: MemoryMap,
     pub functions: FunctionManager,
     pub xrefs: XrefManager,
@@ -441,6 +443,7 @@ impl Project {
         Self {
             name,
             path,
+            analysis_source: None,
             memory_map: MemoryMap::default(),
             functions: FunctionManager::default(),
             xrefs: XrefManager::new(),
@@ -514,6 +517,26 @@ impl Project {
         for (name, class_info) in &di.classes {
             self.types.classes.insert(name.clone(), class_info.clone());
         }
+    }
+
+    /// During re-analysis fill missing information without replacing analyst
+    /// definitions, local corrections or previously accepted type decisions.
+    pub(crate) fn merge_debug_info(&mut self, mut info: crate::debuginfo::DebugInfo) {
+        info.types
+            .retain(|ty| self.types.get_type(ty.name()).is_none());
+        info.function_signatures.retain(|addr, _| {
+            self.types
+                .function_signatures
+                .get(addr)
+                .is_none_or(|sig| sig.source.is_inferred())
+        });
+        info.global_variables
+            .retain(|addr, _| !self.types.global_variables.contains_key(addr));
+        info.local_variables
+            .retain(|addr, _| !self.types.local_variables.contains_key(addr));
+        info.classes
+            .retain(|name, _| !self.types.classes.contains_key(name));
+        self.apply_debug_info(&info);
     }
 
     /// In-memory change counter for editors. Navigation and cache fills are not edits.
@@ -1118,6 +1141,10 @@ impl Project {
     /// Create a new project snapshot without replacing an existing file.
     pub fn save_new(&mut self, path: &std::path::Path) -> Result<()> {
         self.save_snapshot(path, true)
+    }
+
+    pub fn analysis_source(&self) -> Option<&std::path::Path> {
+        self.analysis_source.as_deref()
     }
 
     pub fn database_path(&self) -> Option<&std::path::Path> {
@@ -2533,6 +2560,24 @@ mod tests {
         };
         assert!(err.to_string().contains("overlaps"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn debug_refresh_preserves_existing_definitions_and_adds_missing_ones() {
+        use crate::types::CompoundType;
+        let mut p = test_project();
+        let record = |name: &str, size| CompoundType::Struct {
+            name: name.into(),
+            size,
+            fields: vec![],
+        };
+        p.types.add_type(record("Edited", 32));
+        p.merge_debug_info(crate::debuginfo::DebugInfo {
+            types: vec![record("Edited", 8), record("New", 4)],
+            ..Default::default()
+        });
+        assert_eq!(p.types.types["Edited"].size(p.arch), 32);
+        assert_eq!(p.types.types["New"].size(p.arch), 4);
     }
 
     #[test]

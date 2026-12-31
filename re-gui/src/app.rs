@@ -842,6 +842,9 @@ impl SleuthreApp {
         self.value_probe = Default::default();
         self.replay = Default::default();
         self.triage.clone_from(&project.triage_report);
+        self.reanalyze_config.extract_debug_info = project.analysis_source().is_some()
+            && re_core::analysis::pipeline::AnalysisConfig::for_mode(self.analysis_mode)
+                .extract_debug_info;
         self.plugin_jobs.clear();
         self.collab_broadcaster = None;
         self.collab_status = None;

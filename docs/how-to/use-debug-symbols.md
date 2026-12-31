@@ -20,7 +20,11 @@ When debug information is found, sleuthre uses it to:
   `get_source_line`.
 
 Quick-triage analysis skips debug-info extraction. Use **View → Re-Analyze…** with
-**Extract Debug Info** enabled if a project was opened in that mode.
+**Extract Debug Info** enabled if a project was opened in that mode. The worker reads
+the original container again and fills missing definitions while preserving existing edits.
+After reopening a saved project, enable this stage and select the original binary. Its SHA-256
+must match the saved triage report. The selected path is remembered only for this session.
+Raw images and reopened projects without a recorded file identity cannot use this stage.
 
 ## Import a symbol map
 
