@@ -542,10 +542,47 @@ fn collect_reads_from_expr(expr: &MlilExpr) -> Vec<String> {
     }
 }
 
-// A leaf ending with a write to the short-vector return register can
-// supply a 128-bit result. Do not guess across a call or control-flow join.
+// Infer a short-vector result for a leaf only when each exit defines Q0
+// independently. Do not carry a definition across a call or a join.
 fn returns_q0(mlil: &MlilFunction) -> bool {
-    let mut stmts = mlil.instructions.iter().flat_map(|i| &i.stmts).rev();
+    let insts = &mlil.instructions;
+    let Some((branch, target)) =
+        insts
+            .iter()
+            .enumerate()
+            .find_map(|(i, inst)| match inst.stmts.last()? {
+                MlilStmt::BranchIf {
+                    target: MlilExpr::Const(target),
+                    ..
+                } => Some((i, *target)),
+                _ => None,
+            })
+    else {
+        return straight_line_q0(insts);
+    };
+    let Ok(split) = insts.binary_search_by_key(&target, |inst| inst.address) else {
+        return false;
+    };
+    // Two disjoint arms, both ending in ret. The prefix must fall through.
+    split > branch + 1
+        && insts[branch].stmts.len() == 1
+        && insts[..branch]
+            .iter()
+            .flat_map(|i| &i.stmts)
+            .all(is_linear_statement)
+        && straight_line_q0(&insts[branch + 1..split])
+        && straight_line_q0(&insts[split..])
+}
+
+fn is_linear_statement(stmt: &MlilStmt) -> bool {
+    matches!(
+        stmt,
+        MlilStmt::Assign { .. } | MlilStmt::Store { .. } | MlilStmt::Nop
+    )
+}
+
+fn straight_line_q0(insts: &[crate::il::mlil::MlilInst]) -> bool {
+    let mut stmts = insts.iter().flat_map(|i| &i.stmts).rev();
     if !matches!(stmts.next(), Some(MlilStmt::Return)) {
         return false;
     }
@@ -556,12 +593,7 @@ fn returns_q0(mlil: &MlilFunction) -> bool {
     });
     matches!(last, Some(MlilStmt::Assign { dest, src }) if dest.name == "q0"
         && (matches!(src, MlilExpr::Load { size: 16, .. }) || src.q_operands().is_some()))
-        && stmts.all(|s| {
-            matches!(
-                s,
-                MlilStmt::Assign { .. } | MlilStmt::Store { .. } | MlilStmt::Nop
-            )
-        })
+        && stmts.all(is_linear_statement)
 }
 
 // Use transfers and Q operations to identify vector inputs and SSA temporaries.

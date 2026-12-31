@@ -253,9 +253,12 @@ With GCC or Clang, the generated C uses a native byte vector for the
 The fallback for other compilers is a 16-byte struct for copying data.
 Its calling convention can differ from a native vector's.
 
-For a straight-line leaf function without a known signature, the
-decompiler treats Q0 as a possible vector return if the final operation
-loads Q0 or writes it with one of the byte-vector operations above.
+For a leaf function without a known signature, the decompiler treats Q0
+as a possible vector return when the final operation loads Q0 or writes
+it with one of the byte-vector operations above. It also recognizes a
+single forward conditional branch when both paths independently produce
+Q0 and return. A shared return or a missing definition on either path
+prevents this inference.
 It shows the full register state, including the cleared upper half after
 an `.8B` operation. A store from Q0 alone does not establish a return type.
 

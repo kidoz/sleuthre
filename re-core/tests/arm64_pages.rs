@@ -1903,6 +1903,27 @@ fn vector_copies_keep_input_and_return_types_without_redundant_moves() {
 }
 
 #[test]
+fn vector_return_requires_a_definition_on_both_paths() {
+    for words in [
+        // The taken edge jumps straight to a shared return.
+        vec![0xb4000040, 0x4f05e4a0, RET],
+        // Only the fallthrough arm produces a vector.
+        vec![0xb4000060, 0x4f05e4a0, RET, 0xd2800020, RET],
+        // Only the taken arm produces a vector.
+        vec![0xb4000060, 0xd2800020, RET, 0x4f05e4a0, RET],
+    ] {
+        let mut p = fixture(&words);
+        analyze_transfers(&mut p);
+        let code = p.decompile_at(&p.disassembler().unwrap(), 0x1000).unwrap();
+        assert!(
+            !code.text.contains("sleuthre_vec128 example("),
+            "{}",
+            code.text
+        );
+    }
+}
+
+#[test]
 fn vector_copy_does_not_remove_an_independent_stack_restore() {
     // Spill and restore the incoming Q0 while copying Q1 through Q2.
     let mut p = fixture(&[

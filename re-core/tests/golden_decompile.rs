@@ -1417,6 +1417,32 @@ fn arm64_vector_pair(words: &[u32], names: [&str; 2]) -> String {
 }
 
 #[test]
+fn generated_arm64_vector_leaf_returns_the_selected_value_from_both_arms() {
+    let words = [
+        0xb4000060, // cbz x0, second
+        0x4f05e4a0, // movi v0.16b,#0xa5
+        0xd65f03c0, // ret
+        0x4f07e7e0, // second: movi v0.16b,#0xff
+        0xd65f03c0, // ret
+    ];
+    let mut source = arm64_vector_pair(&words, ["choose_le", "choose_be"]);
+    source.push_str(
+        r#"
+int main(void) {
+    for (int selector = -1; selector <= 1; ++selector) {
+        sleuthre_vec128 le = choose_le(selector), be = choose_be(selector);
+        uint8_t expected[16];
+        memset(expected, selector ? 0xa5 : 0xff, sizeof(expected));
+        if (memcmp(&le, expected, 16) || memcmp(&be, expected, 16)) return 1;
+    }
+    return 0;
+}
+"#,
+    );
+    run_generated_c(source);
+}
+
+#[test]
 fn generated_arm64_narrow_moves_and_fills_clear_the_high_half_in_both_byte_orders() {
     let words = [
         0x3dc00000u32, // ldr q0,[x0]
