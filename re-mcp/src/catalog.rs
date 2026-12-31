@@ -1,0 +1,332 @@
+//! MCP tool and resource descriptions.
+use super::{MAX_DISASM_COUNT, MAX_PAGE, MAX_SEARCH_RESULTS, RawMapping};
+use serde_json::{Value, json};
+
+pub(super) fn tools(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "tools": [
+                {
+                    "name":"open_project",
+                    "description":"Read a saved .slre project snapshot from the workspace with analyst corrections",
+                    "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+                },
+                {
+                    "name": "open_binary",
+                    "description": "Load a binary file (ELF/PE/Mach-O/raw) for analysis",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" }, "raw": RawMapping::schema() },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "get_triage_report",
+                    "description": "Return the opened sample's original triage report as UTF-8 text (up to 8 MiB).",
+                    "annotations": { "readOnlyHint": true },
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "format": { "type": "string", "enum": ["json", "markdown"], "default": "json" } },
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "get_disasm",
+                    "description": "Get disassembly listing at address",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "count": { "type": "integer", "minimum": 0, "maximum": MAX_DISASM_COUNT }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "submit_rename",
+                    "description": "Propose a new name for a function (requires user approval)",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "name": { "type": "string" },
+                            "rationale": { "type": "string" }
+                        },
+                        "required": ["address", "name"]
+                    }
+                },
+                {
+                    "name": "get_xrefs",
+                    "description": "Get cross-references for an address",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "offset": {"type":"integer","minimum":0},
+                            "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
+                            "address": { "type": "number" },
+                            "direction": { "type": "string", "enum": ["to", "from", "both"] }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "add_comment",
+                    "description": "Propose adding or removing a comment for GUI approval",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "text": { "type": "string" }
+                        },
+                        "required": ["address", "text"]
+                    }
+                },
+                {
+                    "name": "get_strings",
+                    "description": "Get discovered strings from the binary",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "offset": {"type":"integer","minimum":0},
+                            "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
+                            "filter": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "get_cfg",
+                    "description": "Get control flow graph for a function",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "save_project",
+                    "description": "Save the current project to a file",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "get_decompilation",
+                    "description": "Decompile a function at a given address into pseudocode",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "search_memory",
+                    "description": "Search binary memory for byte patterns (hex bytes with ?? wildcards, e.g. '48 89 E5 ?? ??')",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 0, "maximum": MAX_SEARCH_RESULTS }
+                        },
+                        "required": ["pattern"]
+                    }
+                },
+                {
+                    "name": "get_imports",
+                    "description": "List imported functions, optionally filtered by name",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "offset": {"type":"integer","minimum":0},
+                            "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
+                            "filter": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "get_exports",
+                    "description": "List exported functions, optionally filtered by name",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "offset": {"type":"integer","minimum":0},
+                            "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
+                            "filter": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "detect_patterns",
+                    "description": "List built-in signature matches. Use submit_rename to propose a name.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                },
+                {
+                    "name": "run_analysis_passes",
+                    "description": "Run all registered analysis passes (plugins) and return findings",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                },
+                {
+                    "name": "get_bookmarks",
+                    "description": "List all bookmarks as address-note pairs",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "offset": {"type":"integer","minimum":0},
+                            "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE}}
+                    }
+                },
+                {
+                    "name": "add_bookmark",
+                    "description": "Propose a bookmark with an optional note for GUI approval",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "note": { "type": "string" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "get_function_signature",
+                    "description": "Get the typed function signature for a function at an address (from debug info or type libraries)",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "load_pdb",
+                    "description": "Import debug symbols from a workspace PDB. Requires host opt-in via SLEUTHRE_ALLOW_PDB_IMPORT=1.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "get_source_line",
+                    "description": "Get the source file and line number for an address (requires debug info)",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "get_microcode",
+                    "description": "Return the LLIL/MLIL textual microcode for the function containing the given address.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "tier": { "type": "string", "enum": ["llil", "mlil"], "default": "mlil" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "get_ssa_form",
+                    "description": "Enumerate SSA variables (name and version) used in the function at the given address.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "rewrite_il",
+                    "description": "Propose a local variable type for GUI approval.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "function": { "type": "number" },
+                            "variable": { "type": "string" },
+                            "type": { "type": "string" }
+                        },
+                        "required": ["function", "variable", "type"]
+                    }
+                },
+                {
+                    "name": "get_variable_uses",
+                    "description": "Report every instruction address that reads or writes the named SSA variable in a function.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" },
+                            "variable": { "type": "string" },
+                            "version": { "type": "number" }
+                        },
+                        "required": ["address", "variable"]
+                    }
+                },
+                {
+                    "name": "diff_against_source",
+                    "description": "Recompile the decompiled C for a function with the system C compiler and compare instruction-category histograms against the original.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "address": { "type": "number" }
+                        },
+                        "required": ["address"]
+                    }
+                },
+                {
+                    "name": "merge_jsonl_3way",
+                    "description": "Three-way merge of three JSONL project exports. Returns merged text plus conflict stats. Used for git-friendly async collab.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "base": { "type": "string" },
+                            "left": { "type": "string" },
+                            "right": { "type": "string" }
+                        },
+                        "required": ["base", "left", "right"]
+                    }
+                }
+            ]
+        }
+    })
+}
+
+pub(super) fn resources(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "resources": [
+                { "uri": "sleuthre://project/functions", "name": "Function List", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/strings", "name": "Extracted Strings", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/xrefs", "name": "Cross References", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/comments", "name": "User Comments", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/imports", "name": "Imported Functions", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/exports", "name": "Exported Functions", "mimeType": "application/json" },
+                { "uri": "sleuthre://project/bookmarks", "name": "Bookmarks", "mimeType": "application/json" }
+            ]
+        }
+    })
+}

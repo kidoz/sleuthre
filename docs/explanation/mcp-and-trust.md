@@ -53,7 +53,7 @@ directory. A final symlink is rejected. Saving to a different destination requir
 ### Limits
 
 Each request line can contain up to 1 MiB including the newline. Tool and resource text is
-limited to 8 MiB. Use [pagination](../reference/mcp-server.md#pagination) for large lists.
+limited to 8 MiB. The encoded response budget is 17 MiB. Use [pagination](../reference/mcp-server.md#pagination) for large lists.
 Disassembly and memory searches each return at most 1000 entries per request. The project
 review queue holds up to 1024 proposals across all origins.
 
