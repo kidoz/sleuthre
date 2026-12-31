@@ -83,6 +83,15 @@ snapshots. Only the desktop project loader migrates compatible older schemas.
 A project stores the original file identity for replay. A reopened project requires
 an explicitly selected input for debug extraction or replay.
 
+The [workspace manifest](../../Cargo.toml) selects the Capstone backends and bundled
+SQLite. The [lockfile](../../Cargo.lock) records registry sources and checksums for
+the native wrapper crates. For this dependency set, Capstone 0.14 uses
+`capstone-sys` 0.18.0 and rusqlite 0.44 uses `libsqlite3-sys` 0.41.0.
+These numbers identify the Rust packages. Review the bundled C source versions
+separately when upgrading. Verify the resolved paths and enabled features with
+`cargo tree --frozen -e features -i capstone-sys` and
+`cargo tree --frozen -e features -i libsqlite3-sys`.
+
 ## Operational guidance
 
 - Open untrusted samples in the GUI or CLI, not in a privileged environment.

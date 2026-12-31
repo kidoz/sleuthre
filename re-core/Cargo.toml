@@ -3,6 +3,8 @@ name = "re-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
@@ -21,7 +23,7 @@ gimli = { workspace = true }
 object = { workspace = true }
 pdb = { workspace = true }
 rhai = { workspace = true }
-flate2 = "1.1"
+flate2 = "1.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
