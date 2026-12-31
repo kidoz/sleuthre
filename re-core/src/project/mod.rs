@@ -884,7 +884,7 @@ impl Project {
 
     /// The projection itself, without cache invalidation — used on load, where
     /// the restored cache was already produced with these overlays applied.
-    fn derive_overlay_globals(&mut self, loading: bool) {
+    fn derive_overlay_globals(&mut self, legacy_annotations: bool) {
         use crate::types::{TypeAnnotation, TypeRef, VariableInfo, VariableLocation};
 
         // Drop globals/annotations previously derived from overlays.
@@ -923,8 +923,7 @@ impl Project {
                     location: VariableLocation::Address(overlay.address),
                 },
             );
-            // Saved projects include derived annotations. During editing even
-            // an identical annotation predating the overlay belongs to the user.
+            // Only legacy snapshots require inferring ownership by value.
             let owned = match self.types.annotations.entry(overlay.address) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(TypeAnnotation {
@@ -935,7 +934,9 @@ impl Project {
                     true
                 }
                 std::collections::btree_map::Entry::Occupied(slot) => {
-                    loading && slot.get().name == overlay.label && slot.get().type_ref == type_ref
+                    legacy_annotations
+                        && slot.get().name == overlay.label
+                        && slot.get().type_ref == type_ref
                 }
             };
             self.overlay_derived_globals.insert(overlay.address, owned);
@@ -1301,7 +1302,21 @@ impl Project {
             for ty in self.types.types.values() {
                 db.save_type(ty)?;
             }
+            // Older snapshots stored overlay-generated annotations alongside
+            // user annotations. New snapshots can reconstruct the former exactly.
+            db.set_metadata("annotation_storage", "explicit")?;
             for ann in self.types.annotations.values() {
+                if self.overlay_derived_globals.get(&ann.address) == Some(&true)
+                    && self
+                        .types
+                        .global_variables
+                        .get(&ann.address)
+                        .is_some_and(|global| {
+                            global.name == ann.name && global.type_ref == ann.type_ref
+                        })
+                {
+                    continue;
+                }
                 db.save_type_annotation(ann)?;
             }
 
@@ -1540,7 +1555,7 @@ impl Project {
         project.struct_candidates = db.load_struct_candidates()?;
 
         // Re-derive overlay globals (they are deliberately not persisted).
-        project.derive_overlay_globals(true);
+        project.derive_overlay_globals(db.get_metadata("annotation_storage")?.is_none());
 
         // Restore class metadata.
         project.types.classes = db.load_classes()?;

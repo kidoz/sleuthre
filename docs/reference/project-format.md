@@ -34,6 +34,10 @@ copying data. Older projects use their raw mapping's byte order when available a
 retain the historical little-endian decoder. Reanalyze an older big-endian container from the
 original file to capture its byte order.
 
+New saves store explicit type annotations and recreate overlay annotations on load.
+This preserves a pre-existing annotation even when its label and type match the overlay.
+Older files lack this distinction, so the reader retains the previous matching rule.
+
 ### Saving
 
 - **Save Project** writes the project through a single transaction: the existing data is cleared

@@ -538,6 +538,30 @@ mod tests {
     }
 
     #[test]
+    fn overlay_ownership_survives_reopen_even_if_user_annotation_matches() {
+        let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+        let mut p = sample();
+        p.types.annotate(TypeAnnotation {
+            address: 16,
+            name: "items".into(),
+            type_ref: parse_type_str("Record[2]"),
+        });
+        p.add_struct_overlay(overlay(16, "items"));
+        p.add_struct_overlay(overlay(64, "derived"));
+        p.save_new(&path).unwrap();
+        drop(p);
+        let mut p = Project::load(&path).unwrap();
+        assert_eq!(p.types.annotations[&64].name, "derived");
+        p.remove_struct_overlay(1);
+        p.remove_struct_overlay(0);
+        assert_eq!(p.types.annotations[&16].name, "items");
+        assert!(!p.types.annotations.contains_key(&64));
+        assert!(p.types.global_variables.is_empty());
+        drop(p);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn type_history_overlay_restores_indices_globals_and_prior_annotations() {
         let mut p = sample();
         p.types.annotate(TypeAnnotation {
