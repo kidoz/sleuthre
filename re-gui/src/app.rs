@@ -1,4 +1,5 @@
 mod analysis;
+pub(crate) use analysis::LoadedAnalysis;
 
 use eframe::egui;
 use re_core::analysis::cfg::ControlFlowGraph;
@@ -525,12 +526,7 @@ pub(crate) enum CommandAction {
 
 pub(crate) enum LoadProgress {
     Stage(String),
-    Done(
-        std::result::Result<
-            Box<(re_core::analysis::pipeline::AnalysisResult, TriageReport)>,
-            String,
-        >,
-    ),
+    Done(std::result::Result<Box<LoadedAnalysis>, String>),
 }
 
 pub(crate) enum ReanalysisProgress {

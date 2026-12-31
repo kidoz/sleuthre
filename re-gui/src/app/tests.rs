@@ -1,5 +1,42 @@
 use super::*;
 
+#[test]
+fn worker_load_renders_and_reopens_a_saved_project() {
+    let path = std::env::var_os("SLEUTHRE_TEST_BINARY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../re-core/tests/fixtures/triage.pe")
+        });
+    let ctx = egui::Context::default();
+    let mut app = SleuthreApp::default();
+    app.start_file_load(&ctx, path, re_core::loader::load_binary_from_bytes);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while app.is_loading() {
+        assert!(std::time::Instant::now() < deadline, "worker timed out");
+        app.poll_load();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.project.is_some(), "{}", app.output);
+    assert!(!app.entropy_map.as_ref().unwrap().samples.is_empty());
+    assert!(!draw(&mut app, &ctx, 1200.0, vec![]).shapes.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("worker.slre");
+    let project = app.project.as_mut().unwrap();
+    let count = project.functions.functions.len();
+    assert!(count > 0);
+    project.save_new(&saved).unwrap();
+    drop(app);
+    let mut reopened = SleuthreApp::default();
+    reopened.set_project(Project::load(&saved).unwrap());
+    assert_eq!(
+        reopened.project.as_ref().unwrap().functions.functions.len(),
+        count
+    );
+    assert!(reopened.triage.is_some());
+    assert!(!draw(&mut reopened, &ctx, 1200.0, vec![]).shapes.is_empty());
+}
+
 fn fixture() -> SleuthreApp {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../re-core/tests/fixtures/triage.pe");
@@ -11,7 +48,10 @@ fn fixture() -> SleuthreApp {
     )
     .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(LoadProgress::Done(Ok(Box::new(result)))).unwrap();
+    tx.send(LoadProgress::Done(Ok(Box::new(
+        crate::app::LoadedAnalysis::new(result, None),
+    ))))
+    .unwrap();
     let mut app = SleuthreApp::default();
     app.load_receiver = Some(rx);
     app.poll_load();

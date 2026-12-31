@@ -4,6 +4,31 @@ use super::{
     egui, project_start_address,
 };
 
+use re_core::analysis::{entropy, pipeline::AnalysisResult};
+use re_core::debuginfo::unwind::StackUnwinder;
+
+pub(crate) struct LoadedAnalysis {
+    analysis: AnalysisResult,
+    report: TriageReport,
+    entropy: entropy::EntropyMap,
+    unwinder: Option<StackUnwinder>,
+}
+
+impl LoadedAnalysis {
+    pub(crate) fn new(
+        (analysis, report): (AnalysisResult, TriageReport),
+        unwinder: Option<StackUnwinder>,
+    ) -> Self {
+        let entropy = entropy::compute_entropy_map(&analysis.project.memory_map, 256, 256);
+        Self {
+            analysis,
+            report,
+            entropy,
+            unwinder,
+        }
+    }
+}
+
 /// Best-effort extraction of a panic payload's message for user display.
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
@@ -42,7 +67,8 @@ impl SleuthreApp {
             // must not unwind past this thread without a Done message, or
             // the UI stays wedged in the loading state.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                re_core::analysis::pipeline::analyze_file_with_triage(
+                let mut unwinder = None;
+                let result = re_core::analysis::pipeline::analyze_file_with_triage(
                     &path,
                     mode,
                     Some(&worker_cancellation),
@@ -50,8 +76,20 @@ impl SleuthreApp {
                         let _ = tx.send(LoadProgress::Stage(stage.to_string()));
                         ctx_clone.request_repaint();
                     },
-                    load,
-                )
+                    |bytes| {
+                        let loaded = load(bytes)?;
+                        // Keep debugger data tied to the same snapshot as the report.
+                        if loaded.format != re_core::loader::BinaryFormat::Raw {
+                            unwinder = StackUnwinder::from_bytes(bytes);
+                        }
+                        Ok(loaded)
+                    },
+                )?;
+                let loaded = LoadedAnalysis::new(result, unwinder);
+                if worker_cancellation.is_cancelled() {
+                    return Err(re_core::Error::Analysis("Analysis cancelled".into()));
+                }
+                Ok(loaded)
             }));
             let payload = match result {
                 Ok(r) => r.map(Box::new).map_err(|e| e.to_string()),
@@ -263,11 +301,13 @@ impl SleuthreApp {
         self.load_receiver.is_some() || self.reanalysis_receiver.is_some()
     }
 
-    pub(crate) fn install_analysis(
-        &mut self,
-        result: (re_core::analysis::pipeline::AnalysisResult, TriageReport),
-    ) {
-        let (mut result, report) = result;
+    pub(crate) fn install_analysis(&mut self, loaded: LoadedAnalysis) {
+        let LoadedAnalysis {
+            analysis: mut result,
+            report,
+            entropy,
+            unwinder,
+        } = loaded;
         // Create a fresh Disassembler on the main thread
         // (Capstone is !Send so it cannot come from the worker)
         self.disasm = result.project.disassembler().ok();
@@ -287,24 +327,7 @@ impl SleuthreApp {
         result.project.triage_report = Some(std::sync::Arc::new(report));
         self.set_project(result.project);
         self.plugin_findings = result.findings;
-        // Compute entropy map
-        if let Some(ref project) = self.project {
-            self.entropy_map = Some(re_core::analysis::entropy::compute_entropy_map(
-                &project.memory_map,
-                256,
-                256,
-            ));
-        }
-        // Build the DWARF stack-unwinder from the binary so the
-        // debugger panel can walk frames without requiring frame
-        // pointers. Best-effort: a binary without `.eh_frame`
-        // simply leaves the option as `None`.
-        self.debugger_unwinder = None;
-        if let Some(ref project) = self.project
-            && project.raw_mapping.is_none()
-            && let Ok(bytes) = re_core::loader::read_binary(&project.path)
-        {
-            self.debugger_unwinder = re_core::debuginfo::unwind::StackUnwinder::from_bytes(&bytes);
-        }
+        self.entropy_map = Some(entropy);
+        self.debugger_unwinder = unwinder;
     }
 }

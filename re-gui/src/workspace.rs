@@ -3,8 +3,8 @@ pub(crate) mod layouts;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::app::LoadedAnalysis;
 use eframe::egui;
-use re_core::analysis::{pipeline::AnalysisResult, triage::TriageReport};
 
 use crate::app::{SleuthreApp, Tab, ToastKind};
 use crate::theme::ThemeMode;
@@ -14,7 +14,7 @@ use re_core::project::Project;
 pub(crate) enum Transition {
     Quit,
     Load(PathBuf),
-    Replace(Box<(AnalysisResult, TriageReport)>),
+    Replace(Box<LoadedAnalysis>),
 }
 
 #[derive(Default)]
