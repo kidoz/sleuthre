@@ -441,13 +441,14 @@ impl Project {
     }
 
     pub(crate) fn scan_listing_xrefs(&mut self, ds: &Disassembler) -> Result<()> {
+        let ranges = self.listing_ranges();
+        self.xrefs
+            .scan_ranges(&self.memory_map, ds, &ranges, &self.strings.strings)
+    }
+
+    fn listing_ranges(&self) -> Vec<(u64, u64)> {
         if self.listing.ranges.is_empty() {
-            return self.xrefs.scan_all(
-                &self.memory_map,
-                ds,
-                &self.functions,
-                &self.strings.strings,
-            );
+            return function_ranges(&self.functions).collect();
         }
         let mut ranges = vec![];
         for (start, end) in function_ranges(&self.functions) {
@@ -499,8 +500,48 @@ impl Project {
             }
             ranges = contiguous;
         }
-        self.xrefs
-            .scan_ranges(&self.memory_map, ds, &ranges, &self.strings.strings)
+        ranges
+    }
+
+    /// Capture the original bytes at the same time as the edit.
+    pub fn patch_memory(&mut self, address: u64, bytes: &[u8]) -> Result<String> {
+        let old = self
+            .memory_map
+            .get_data(address, bytes.len())
+            .ok_or_else(|| Error::Analysis("Patch is outside mapped memory".into()))?;
+        if bytes.is_empty() || old == bytes {
+            return Err(Error::Analysis("Patch would not change memory".into()));
+        }
+        let command = UndoCommand::PatchMemory {
+            address,
+            old_bytes: old.to_vec(),
+            new_bytes: bytes.to_vec(),
+        };
+        self.try_execute(command)
+    }
+
+    pub(super) fn apply_patch(&mut self, address: u64, bytes: &[u8]) -> Result<()> {
+        let end = address
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::Analysis("Patch address overflow".into()))?;
+        let ds = self.disassembler()?;
+        self.memory_map.write_data(address, bytes)?;
+        // Variable-length instructions can shift subsequent boundaries, and a
+        // change to an ADRP can affect later loads. Rescan whole affected spans.
+        let mut strings = None;
+        for (start, stop) in self.listing_ranges() {
+            if start >= end || stop <= address || start >= stop {
+                continue;
+            }
+            let strings = strings
+                .get_or_insert_with(|| self.strings.strings.iter().map(|s| s.address).collect());
+            let mut refs = vec![];
+            collect_range_xrefs(&self.memory_map, &ds, start, stop, strings, &mut refs);
+            self.xrefs.replace_sources(start..stop, &refs);
+        }
+        // Data patches can also change the targets of jump tables.
+        self.clear_decompilations();
+        Ok(())
     }
 }
 

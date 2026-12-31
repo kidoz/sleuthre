@@ -159,6 +159,33 @@ fn page_consumers_resolve_strings_import_slots_and_globals() {
 }
 
 #[test]
+fn patch_refreshes_both_reference_indexes_through_history_and_reopen() {
+    let mut p = fixture(&[PAGE, LOAD, RET]);
+    let verify = |p: &Project, target, absent| {
+        check(&p.xrefs, 0x1004, target, &[XrefType::DataRead]);
+        assert!(!p.xrefs.to_address_xrefs.contains_key(&absent));
+    };
+    verify(&p, 0x3128, 0x3130);
+    assert!(p.patch_memory(0x100b, &[1, 2]).is_err());
+    assert!(!p.can_undo());
+    p.patch_memory(0x1005, &[0x99]).unwrap();
+    verify(&p, 0x3130, 0x3128);
+    p.undo().unwrap();
+    verify(&p, 0x3128, 0x3130);
+    p.redo().unwrap();
+    verify(&p, 0x3130, 0x3128);
+    p.patch_memory(0x1000, &NEXT_PAGE.to_le_bytes()).unwrap();
+    assert!(p.xrefs.from_address_xrefs.is_empty());
+    assert!(p.xrefs.to_address_xrefs.is_empty());
+    p.undo().unwrap();
+    let path = std::env::temp_dir().join(format!("patch_{}.slre", uuid::Uuid::new_v4()));
+    p.save_new(&path).unwrap();
+    drop(p);
+    verify(&Project::read_snapshot(&path).unwrap(), 0x3130, 0x3128);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn page_offsets_use_the_producer_pc_and_transfer_width() {
     for order in [Endianness::Little, Endianness::Big] {
         // ADRP is at the last instruction of the page. Other consumers are

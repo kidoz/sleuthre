@@ -74,9 +74,22 @@ impl XrefManager {
 
     pub(crate) fn replace_sources(&mut self, range: std::ops::Range<u64>, refs: &[Xref]) {
         let mut targets = std::collections::HashSet::new();
-        for a in range.clone() {
-            if let Some(old) = self.from_address_xrefs.remove(&a) {
-                targets.extend(old.into_iter().map(|x| x.to_address));
+        // An unknown function end may be separated from the next start
+        // by a large unmapped gap. Visit at most the indexed sources.
+        if range.end.saturating_sub(range.start) > self.from_address_xrefs.len() as u64 {
+            self.from_address_xrefs.retain(|a, old| {
+                if range.contains(a) {
+                    targets.extend(old.iter().map(|x| x.to_address));
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            for a in range.clone() {
+                if let Some(old) = self.from_address_xrefs.remove(&a) {
+                    targets.extend(old.into_iter().map(|x| x.to_address));
+                }
             }
         }
         for a in targets {

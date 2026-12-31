@@ -349,18 +349,13 @@ impl SleuthreApp {
         if let Some((addr, val)) = patch_request
             && let Some(ref mut project) = self.project
         {
-            let Some(&[old_byte]) = project.memory_map.get_data(addr, 1) else {
-                return;
-            };
-            project.execute(re_core::project::UndoCommand::PatchMemory {
-                address: addr,
-                old_bytes: vec![old_byte],
-                new_bytes: vec![val],
-            });
-            self.add_toast(
-                crate::app::ToastKind::Success,
-                format!("Patched 0x{:X}", addr),
-            );
+            match project.patch_memory(addr, &[val]) {
+                Ok(_) => self.add_toast(
+                    crate::app::ToastKind::Success,
+                    format!("Patched 0x{addr:X}"),
+                ),
+                Err(error) => self.add_toast(crate::app::ToastKind::Warning, error.to_string()),
+            }
         }
     }
 

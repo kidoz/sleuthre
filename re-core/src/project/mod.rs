@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const DECOMPILER_CACHE_VERSION: &str = "52";
+const DECOMPILER_CACHE_VERSION: &str = "53";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -529,16 +529,24 @@ impl Project {
     /// Execute a command and push it onto the undo stack, clearing redo.
     /// Returns a description for the output log.
     pub fn execute(&mut self, cmd: UndoCommand) -> String {
-        let desc = self.apply_command(&cmd, false);
+        self.try_execute(cmd)
+            .unwrap_or_else(|error| format!("Edit failed: {error}"))
+    }
+
+    fn try_execute(&mut self, cmd: UndoCommand) -> Result<String> {
+        let desc = self.apply_command(&cmd, false)?;
         self.undo_stack.push(cmd);
         self.redo_stack.clear();
-        desc
+        Ok(desc)
     }
 
     /// Undo the most recent command. Returns a description for the output log.
     pub fn undo(&mut self) -> Option<String> {
         let cmd = self.undo_stack.pop()?;
-        let desc = self.apply_command(&cmd, true);
+        let Ok(desc) = self.apply_command(&cmd, true) else {
+            self.undo_stack.push(cmd);
+            return None;
+        };
         self.redo_stack.push(cmd);
         Some(desc)
     }
@@ -546,7 +554,10 @@ impl Project {
     /// Redo the most recently undone command.
     pub fn redo(&mut self) -> Option<String> {
         let cmd = self.redo_stack.pop()?;
-        let desc = self.apply_command(&cmd, false);
+        let Ok(desc) = self.apply_command(&cmd, false) else {
+            self.redo_stack.push(cmd);
+            return None;
+        };
         self.undo_stack.push(cmd);
         Some(desc)
     }
@@ -560,9 +571,8 @@ impl Project {
     }
 
     /// Apply a command forward (undo=false) or in reverse (undo=true).
-    fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> String {
-        self.mark_edited();
-        match cmd {
+    fn apply_command(&mut self, cmd: &UndoCommand, undo: bool) -> Result<String> {
+        let description = match cmd {
             UndoCommand::Pseudocode(edit) => self.apply_decision(edit, undo),
             UndoCommand::Listing(edit) => self.apply_listing(edit, undo),
             UndoCommand::TypeEdit(edit) => self.apply_type_edit(edit, undo),
@@ -681,23 +691,16 @@ impl Project {
                 new_bytes,
             } => {
                 let bytes = if undo { old_bytes } else { new_bytes };
-                // Best-effort write; if the address is invalid the undo/redo is
-                // a no-op (the project state is already inconsistent).
-                let _ = self.memory_map.write_data(*address, bytes);
-
-                // Invalidate decompilation cache for any functions that overlap with this patch
-                let patch_end = *address + bytes.len() as u64;
-                let mut to_remove = Vec::new();
-                for (&f_addr, f) in self.functions.functions.range(..patch_end) {
-                    let f_end = f.end_address.unwrap_or(f_addr + 0x1000);
-                    if *address < f_end {
-                        to_remove.push(f_addr);
-                    }
+                let expected = if undo { new_bytes } else { old_bytes };
+                if bytes.is_empty()
+                    || bytes.len() != expected.len()
+                    || self.memory_map.get_data(*address, bytes.len()) != Some(expected.as_slice())
+                {
+                    return Err(Error::Analysis(
+                        "Patch does not match the current bytes".into(),
+                    ));
                 }
-                for f_addr in to_remove {
-                    self.decompilation_cache.remove(&f_addr);
-                }
-
+                self.apply_patch(*address, bytes)?;
                 if undo {
                     format!("Undo patch at {:08X} ({} bytes)", address, old_bytes.len())
                 } else {
@@ -834,7 +837,9 @@ impl Project {
                 };
                 format!("{} struct candidate '{}' at {:08X}", verb, base, function)
             }
-        }
+        };
+        self.mark_edited();
+        Ok(description)
     }
 
     /// Project each struct overlay into a typed, named global variable and a

@@ -58,6 +58,12 @@ struct Context<'a> {
 impl Browser {
     fn collect(&mut self, project: &Project, scope: Scope) {
         let address = scope.address();
+        if self
+            .key
+            .is_some_and(|(_, generation)| generation != project.edit_generation())
+        {
+            self.sources = None;
+        }
         let refs = &project.xrefs;
         self.rows.clear();
         if let Some(incoming) = refs.to_address_xrefs.get(&address) {
@@ -688,6 +694,29 @@ mod tests {
             .end_address = Some(0x1130);
         browser.collect(&project, Scope::Function(0x1000));
         assert_eq!(browser.rows.len(), 3);
+    }
+
+    #[test]
+    fn patched_instruction_adds_a_source_to_an_open_function_browser() {
+        let mut project = sample();
+        let mut browser = Browser::default();
+        let scope = Scope::Function(0x1000);
+        browser.collect(&project, scope);
+        let has_call = |b: &Browser| {
+            b.rows
+                .iter()
+                .any(|r| r.from_address == 0x1010 && r.to_address == 0x1200)
+        };
+        assert!(!has_call(&browser));
+        // call 0x1200 at 0x1010, following eight two-byte ADD instructions.
+        project
+            .patch_memory(0x1010, &[0xe8, 0xeb, 0x01, 0, 0])
+            .unwrap();
+        browser.collect(&project, scope);
+        assert!(has_call(&browser));
+        project.undo().unwrap();
+        browser.collect(&project, scope);
+        assert!(!has_call(&browser));
     }
 
     #[test]
