@@ -39,7 +39,21 @@ impl Default for XrefManager {
 pub(crate) fn function_ranges(
     functions: &crate::analysis::functions::FunctionManager,
 ) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let mut entries = functions.functions.iter().peekable();
+    function_ranges_from(functions, 0)
+}
+
+/// Start at the possible containing function, keeping the next entry available
+/// for clipping even when it starts beyond the end of the patch.
+pub(crate) fn function_ranges_from(
+    functions: &crate::analysis::functions::FunctionManager,
+    address: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let map = &functions.functions;
+    let first = map
+        .range(..=address)
+        .next_back()
+        .map_or(address, |(&start, _)| start);
+    let mut entries = map.range(first..).peekable();
     std::iter::from_fn(move || {
         let (&start, function) = entries.next()?;
         // Only use the fallback when the last function has no known end.
@@ -526,6 +540,38 @@ fn parse_address_from_operands(op_str: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_ranges_match_full_scan_at_boundaries_gaps_and_unknown_ends() {
+        use crate::analysis::functions::{Function, FunctionManager};
+        let mut functions = FunctionManager::default();
+        for (start_address, end_address) in [(10, Some(15)), (20, None), (30, Some(70)), (40, None)]
+        {
+            functions.add_function(Function {
+                name: String::new(),
+                start_address,
+                end_address,
+                calling_convention: Default::default(),
+                stack_frame_size: 0,
+            });
+        }
+        let all: Vec<_> = function_ranges(&functions).collect();
+        assert_eq!(all, [(10, 15), (20, 30), (30, 40), (40, 40 + 0x10000)]);
+        for start in 0..50 {
+            for end in start + 1..55 {
+                let found: Vec<_> = function_ranges_from(&functions, start)
+                    .take_while(|&(a, _)| a < end)
+                    .filter(|&(_, b)| b > start)
+                    .collect();
+                let expected: Vec<_> = all
+                    .iter()
+                    .copied()
+                    .filter(|&(a, b)| b > start && a < end)
+                    .collect();
+                assert_eq!(found, expected);
+            }
+        }
+    }
 
     #[test]
     fn parse_address_hex_variants() {

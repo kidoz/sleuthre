@@ -103,10 +103,41 @@ fn bench_histogram(c: &mut Criterion) {
     });
 }
 
+fn bench_project_edits(c: &mut Criterion) {
+    use re_core::analysis::functions::Function;
+    use re_core::project::Project;
+
+    let mut project = Project::with_arch("bench".into(), "fixture".into(), Architecture::X86_64);
+    project.memory_map = fixture_memory();
+    for start in (0x40_0000..0x41_0000).step_by(16) {
+        project.functions.add_function(Function {
+            name: format!("fn_{start:x}"),
+            start_address: start,
+            end_address: Some(start + 16),
+            calling_convention: Default::default(),
+            stack_frame_size: 0,
+        });
+    }
+    c.bench_function("project/patch_undo_4096", |b| {
+        b.iter(|| {
+            project.patch_memory(0x40_8007, &[0x30]).unwrap();
+            project.undo().unwrap();
+        });
+    });
+    let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+    project.save_new(&path).unwrap();
+    c.bench_function("project/save_4096", |b| {
+        b.iter(|| project.save(&path).unwrap());
+    });
+    drop(project);
+    std::fs::remove_file(path).unwrap();
+}
+
 criterion_group!(
     benches,
     bench_disassembly,
     bench_signature_scan,
-    bench_histogram
+    bench_histogram,
+    bench_project_edits
 );
 criterion_main!(benches);

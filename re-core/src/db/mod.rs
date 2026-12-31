@@ -431,28 +431,34 @@ impl Database {
         Ok(comments)
     }
 
+    // Snapshot writes repeat the same statement for every row of each table.
+    fn write_row(&self, sql: &str, values: impl rusqlite::Params) -> Result<()> {
+        self.conn
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.execute(values))
+            .map_err(|e| Error::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn save_function(&self, func: &Function) -> Result<()> {
         let cc = serde_json::to_string(&func.calling_convention)
             .map_err(|e| Error::Database(e.to_string()))?;
-        self.conn
-            .execute(
-                "INSERT INTO functions \
+        self.write_row(
+            "INSERT INTO functions \
                  (start_address, name, end_address, calling_convention, stack_frame_size) \
                  VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(start_address) DO UPDATE SET name = excluded.name, \
                  end_address = excluded.end_address, \
                  calling_convention = excluded.calling_convention, \
                  stack_frame_size = excluded.stack_frame_size",
-                params![
-                    as_i64(func.start_address),
-                    func.name,
-                    func.end_address.map(as_i64),
-                    cc,
-                    as_i64(func.stack_frame_size),
-                ],
-            )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
+            params![
+                as_i64(func.start_address),
+                func.name,
+                func.end_address.map(as_i64),
+                cc,
+                as_i64(func.stack_frame_size),
+            ],
+        )
     }
 
     pub fn set_name(&self, address: u64, name: &str) -> Result<()> {
@@ -508,13 +514,10 @@ impl Database {
             XrefType::DataWrite => "DataWrite",
             XrefType::StringRef => "StringRef",
         };
-        self.conn
-            .execute(
+        self.write_row(
                 "INSERT OR REPLACE INTO xrefs (from_address, to_address, xref_type) VALUES (?1, ?2, ?3)",
                 params![as_i64(xref.from_address), as_i64(xref.to_address), type_str],
             )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
     }
 
     pub fn load_xrefs(&self) -> Result<Vec<Xref>> {
@@ -554,13 +557,10 @@ impl Database {
             StringEncoding::Utf16Le => "Utf16Le",
             StringEncoding::Utf16Be => "Utf16Be",
         };
-        self.conn
-            .execute(
+        self.write_row(
                 "INSERT OR REPLACE INTO strings (address, value, length, section_name, encoding) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![as_i64(s.address), s.value, s.length as i64, s.section_name, enc],
             )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
     }
 
     pub fn clear_strings(&self) -> Result<()> {
@@ -660,13 +660,10 @@ impl Database {
     }
 
     pub fn save_constant(&self, c: &DiscoveredConstant) -> Result<()> {
-        self.conn
-            .execute(
+        self.write_row(
                 "INSERT OR REPLACE INTO constants (address, value_hex, description) VALUES (?1, ?2, ?3)",
                 params![as_i64(c.address), c.value_hex, c.description],
             )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
     }
 
     pub fn load_constants(&self) -> Result<Vec<DiscoveredConstant>> {
@@ -762,13 +759,10 @@ impl Database {
             SymbolKind::Object => "Object",
             SymbolKind::Other => "Other",
         };
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO symbols (name, address, size, kind) VALUES (?1, ?2, ?3, ?4)",
-                params![sym.name, as_i64(sym.address), as_i64(sym.size), kind_str],
-            )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
+        self.write_row(
+            "INSERT OR REPLACE INTO symbols (name, address, size, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![sym.name, as_i64(sym.address), as_i64(sym.size), kind_str],
+        )
     }
 
     // --- Type persistence ---
@@ -1226,8 +1220,7 @@ impl Database {
     // --- Source line persistence ---
 
     pub fn save_source_line(&self, address: u64, info: &SourceLineInfo) -> Result<()> {
-        self.conn
-            .execute(
+        self.write_row(
                 "INSERT OR REPLACE INTO source_lines (address, file, line, column) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     as_i64(address),
@@ -1236,8 +1229,6 @@ impl Database {
                     info.column.map(|c| c as i64)
                 ],
             )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
     }
 
     pub fn load_source_lines(&self) -> Result<std::collections::BTreeMap<u64, SourceLineInfo>> {

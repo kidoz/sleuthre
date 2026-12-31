@@ -529,7 +529,15 @@ impl Project {
         // Variable-length instructions can shift subsequent boundaries, and a
         // change to an ADRP can affect later loads. Rescan whole affected spans.
         let mut strings = None;
-        for (start, stop) in self.listing_ranges() {
+        let ranges = if self.listing.ranges.is_empty() {
+            crate::analysis::xrefs::function_ranges_from(&self.functions, address)
+                .take_while(|&(start, _)| start < end)
+                .collect()
+        } else {
+            // Explicit Code ranges can extend across function boundaries.
+            self.listing_ranges()
+        };
+        for (start, stop) in ranges {
             if start >= end || stop <= address || start >= stop {
                 continue;
             }
