@@ -127,7 +127,7 @@ impl SleuthreApp {
                 .clicked()
                 && let Some(ref mut project) = self.project
             {
-                project.decompilation_cache.remove(&entry);
+                project.invalidate_decompilation(entry);
                 self.decompiled_target = None;
                 self.trigger_decompile = true;
             }

@@ -1517,11 +1517,11 @@ fn edit_history_filtered_range_requires_confirmation_and_preserves_cursor() {
     assert!(graph_text(&filtered, "1 of 3 edits").is_some());
     click(&mut app, &ctx, "Undo 3 edits…");
     click(&mut app, &ctx, "Cancel");
-    assert_eq!(app.project.as_ref().unwrap().undo_stack.len(), 3);
+    assert_eq!(app.project.as_ref().unwrap().applied_edits().len(), 3);
     click(&mut app, &ctx, "Undo 3 edits…");
     click(&mut app, &ctx, "Confirm undo");
     let p = app.project.as_ref().unwrap();
-    assert_eq!(p.redo_stack.len(), 3);
+    assert_eq!(p.undone_edits().len(), 3);
     assert!(!p.types.types.contains_key("Résumé"));
     assert!(!p.comments.contains_key(&address));
     click(&mut app, &ctx, "Redo this edit");
@@ -1591,7 +1591,7 @@ fn edit_history_new_edit_replaces_redo_and_saved_project_reopens_without_history
     click(&mut app, &ctx, "Undone 1");
     let p = app.project.as_mut().unwrap();
     p.rename_type("Header", "Packet");
-    assert!(p.redo_stack.is_empty());
+    assert!(p.undone_edits().is_empty());
     let frame = draw(&mut app, &ctx, 800.0, vec![]);
     assert!(graph_text(&frame, "Undone 0").is_some());
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -1599,7 +1599,7 @@ fn edit_history_new_edit_replaces_redo_and_saved_project_reopens_without_history
     app.project.as_mut().unwrap().save(&file).unwrap();
     let loaded = Project::load(&file).unwrap();
     assert!(loaded.types.types.contains_key("Packet"));
-    assert!(loaded.undo_stack.is_empty() && loaded.redo_stack.is_empty());
+    assert!(loaded.applied_edits().is_empty() && loaded.undone_edits().is_empty());
     app.set_project(loaded);
     app.focus_or_open_tab(Tab::EditHistory);
     let frame = draw(&mut app, &ctx, 800.0, vec![]);
@@ -3538,7 +3538,7 @@ fn layout_history_menu_and_palette_keep_edits_and_navigation_intact() {
     let project = app.project.as_ref().unwrap();
     let generation = project.edit_generation();
     let history = project.nav_history.clone();
-    let edits = project.undo_stack.len();
+    let edits = project.applied_edits().len();
     click(&mut app, &ctx, "Layout  ·  Default  ▾");
     click(&mut app, &ctx, "Undo Layout Change");
     assert_eq!(app.dock_state.iter_leaves().count(), 1);
@@ -3555,7 +3555,7 @@ fn layout_history_menu_and_palette_keep_edits_and_navigation_intact() {
     let project = app.project.as_ref().unwrap();
     assert_eq!(project.nav_history, history);
     assert_eq!(project.edit_generation(), generation);
-    assert_eq!(project.undo_stack.len(), edits);
+    assert_eq!(project.applied_edits().len(), edits);
     app.workspace.layouts.toggle_pin(Tab::Strings);
     draw(&mut app, &ctx, 800.0, vec![]);
     assert!(app.layout_step_description(Redo).is_none());
@@ -3890,7 +3890,7 @@ fn workspace_layout_shortcuts_preserve_project_and_restore_independent_panes() {
     assert_eq!(app.cursor(), origin);
     let p = app.project.as_ref().unwrap();
     assert_eq!(p.edit_generation(), generation);
-    assert_eq!(p.undo_stack.len(), 1);
+    assert_eq!(p.applied_edits().len(), 1);
 }
 
 #[test]

@@ -1148,7 +1148,7 @@ mod tests {
         let cancel = AnalysisCancellation::new();
         let mut project = Project::new("test".into(), "test.bin".into());
         project.comments.insert(16, "keep".into());
-        project.decompilation_cache.insert(16, Default::default());
+        project.cache_decompilation(16, Default::default());
         let result = reanalyze_with_cancellation(
             &mut project,
             &AnalysisConfig::default(),
@@ -1157,7 +1157,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(project.comments[&16], "keep");
-        assert!(project.decompilation_cache.is_empty());
+        assert!(project.cached_decompilation(16).is_none());
     }
 
     #[test]
@@ -1184,7 +1184,7 @@ mod tests {
         drop(p);
         let mut p = Project::load(&db_path).unwrap();
         assert!(p.analysis_source().is_none());
-        p.decompilation_cache.insert(16, Default::default());
+        p.cache_decompilation(16, Default::default());
         let generation = p.edit_generation();
         assert!(reanalyze_with_cancellation(&mut p, &config, None, |_| {}).is_err());
         let wrong = dir.join("two-regions.raw");
@@ -1192,11 +1192,11 @@ mod tests {
         assert!(err.to_string().contains("SHA-256 mismatch"));
         assert!(p.analysis_source().is_none());
         assert_eq!(p.edit_generation(), generation);
-        assert!(p.decompilation_cache.contains_key(&16));
+        assert!(p.cached_decompilation(16).is_some());
         reanalyze_with_source(&mut p, &config, Some(&binary), None, |_| {}).unwrap();
         assert_eq!(p.analysis_source(), Some(binary.as_path()));
         assert_eq!(p.comments[&16], "keep");
-        assert!(p.decompilation_cache.is_empty());
+        assert!(p.cached_decompilation(16).is_none());
         drop(p);
         std::fs::remove_file(db_path).unwrap();
     }

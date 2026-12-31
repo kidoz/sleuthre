@@ -287,8 +287,7 @@ impl SleuthreApp {
             .values()
             .map(|f| {
                 let decompiled = project
-                    .decompilation_cache
-                    .get(&f.start_address)
+                    .cached_decompilation(f.start_address)
                     .map(|c| c.text.clone());
                 (f.start_address, f.name.clone(), decompiled)
             })
@@ -350,7 +349,7 @@ impl SleuthreApp {
 
     fn get_decompiled_for_address(&self, address: u64) -> String {
         if let Some(ref project) = self.project
-            && let Some(cached) = project.decompilation_cache.get(&address)
+            && let Some(cached) = project.cached_decompilation(address)
         {
             return cached.text.clone();
         }

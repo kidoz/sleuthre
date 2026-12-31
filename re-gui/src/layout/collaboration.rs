@@ -50,12 +50,12 @@ impl SleuthreApp {
         let Some(ref project) = self.project else {
             return;
         };
-        let stack_len = project.undo_stack.len();
+        let stack_len = project.applied_edits().len();
         if stack_len <= self.last_published_undo_idx {
             self.last_published_undo_idx = stack_len;
             return;
         }
-        let pending = &project.undo_stack[self.last_published_undo_idx..stack_len];
+        let pending = &project.applied_edits()[self.last_published_undo_idx..stack_len];
         for event in pending.iter().flat_map(undo_command_to_events) {
             if let Err(e) = bcast.publish(event) {
                 self.output
@@ -389,7 +389,7 @@ mod review_tests {
         project
             .accept_grouped_layout(0x1000, "rdi", "Word")
             .unwrap();
-        let event = undo_command_to_events(project.undo_stack.last().unwrap())
+        let event = undo_command_to_events(project.applied_edits().last().unwrap())
             .next()
             .unwrap();
         assert_eq!(event.kind, "accept_grouped_layout");
@@ -484,7 +484,7 @@ mod review_tests {
         click_review_button(&mut app, &ctx, "Approve");
         click_review_button(&mut app, &ctx, "Reject");
         let project = app.project.as_mut().unwrap();
-        assert_eq!(project.undo_stack.len(), 1);
+        assert_eq!(project.applied_edits().len(), 1);
         assert!(project.pending_actions().is_empty());
         project.save_new(&path).unwrap();
         drop(app);

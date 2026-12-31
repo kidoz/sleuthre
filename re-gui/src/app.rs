@@ -260,7 +260,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) collab_status: Option<String>,
     pub(crate) collab_dialog_active: bool,
     pub(crate) collab_port_input: String,
-    /// High-water mark of `project.undo_stack` indices already published over
+    /// High-water mark of `project.applied_edits()` indices already published over
     /// the collab broadcaster.
     pub(crate) last_published_undo_idx: usize,
 
@@ -1103,7 +1103,7 @@ impl SleuthreApp {
         else {
             return;
         };
-        if let Some(cached) = project.decompilation_cache.get(&entry) {
+        if let Some(cached) = project.cached_decompilation(entry) {
             self.decompiled_code = cached.clone();
             return;
         }

@@ -257,13 +257,13 @@ pub struct Project {
     pub types: TypeManager,
     pub bookmarks: BTreeMap<u64, String>,
     pub tags: BTreeMap<u64, Vec<String>>,
-    pub decompilation_cache: HashMap<u64, crate::il::hlil::DecompiledCode>,
+    decompilation_cache: HashMap<u64, crate::il::hlil::DecompiledCode>,
     /// Dependency graph for surgical decompile-cache invalidation.
-    pub cache_deps: CacheDependencyGraph,
+    cache_deps: CacheDependencyGraph,
     pub nav_history: Vec<u64>,
     pub nav_position: usize,
-    pub undo_stack: Vec<UndoCommand>,
-    pub redo_stack: Vec<UndoCommand>,
+    undo_stack: Vec<UndoCommand>,
+    redo_stack: Vec<UndoCommand>,
     pub type_libs: TypeLibraryManager,
     pub arch: Architecture,
     pub endianness: Endianness,
@@ -583,6 +583,24 @@ impl Project {
         };
         self.undo_stack.push(cmd);
         Some(desc)
+    }
+
+    /// Applied commands in chronological order, also used to publish new edits.
+    pub fn applied_edits(&self) -> &[UndoCommand] {
+        &self.undo_stack
+    }
+
+    /// Undone commands in stack order. The next redo is last.
+    pub fn undone_edits(&self) -> &[UndoCommand] {
+        &self.redo_stack
+    }
+
+    /// Look up an edit in chronological order, including the redo branch.
+    pub fn history_entry(&self, index: usize) -> Option<&UndoCommand> {
+        self.undo_stack.get(index).or_else(|| {
+            let offset = index.checked_sub(self.undo_stack.len())?;
+            self.redo_stack.iter().rev().nth(offset)
+        })
     }
 
     pub fn can_undo(&self) -> bool {
@@ -2319,6 +2337,28 @@ mod tests {
 
         p.redo();
         assert_eq!(p.bookmarks[&0x1000], "interesting");
+    }
+
+    #[test]
+    fn history_stays_chronological_across_undo_and_redo() {
+        let mut p = test_project();
+        for address in 1..=3 {
+            p.execute(UndoCommand::AddBookmark {
+                address,
+                note: String::new(),
+            });
+        }
+        p.undo().unwrap();
+        p.undo().unwrap();
+        for i in 0..3 {
+            assert!(
+                matches!(p.history_entry(i), Some(UndoCommand::AddBookmark {address, ..}) if *address == i as u64 + 1)
+            );
+        }
+        assert!(p.history_entry(usize::MAX).is_none());
+        p.redo().unwrap();
+        assert_eq!(p.applied_edits().len(), 2);
+        assert_eq!(p.undone_edits().len(), 1);
     }
 
     #[test]

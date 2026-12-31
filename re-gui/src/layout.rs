@@ -832,9 +832,9 @@ impl SleuthreApp {
         ] {
             let item = self.project.as_ref().and_then(|p| {
                 if redo {
-                    p.redo_stack.last()
+                    p.undone_edits().last()
                 } else {
-                    p.undo_stack.last()
+                    p.applied_edits().last()
                 }
             });
             let mut button = egui::Button::new(label);

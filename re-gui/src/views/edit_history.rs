@@ -322,13 +322,6 @@ pub(crate) fn title(cmd: &UndoCommand) -> String {
     Entry::from_command(cmd, "").title
 }
 
-fn command(project: &Project, i: usize) -> Option<&UndoCommand> {
-    project.undo_stack.get(i).or_else(|| {
-        let total = project.undo_stack.len() + project.redo_stack.len();
-        project.redo_stack.get(total.checked_sub(i + 1)?)
-    })
-}
-
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Scope {
     #[default]
@@ -349,8 +342,8 @@ pub(crate) struct History {
 
 impl History {
     fn refresh(&mut self, project: &Project, query: &str) {
-        let applied = project.undo_stack.len();
-        let total = applied + project.redo_stack.len();
+        let applied = project.applied_edits().len();
+        let total = applied + project.undone_edits().len();
         self.rows.clear();
         // Keep only stack positions, never copies of patches or type definitions.
         self.rows.extend((0..total).rev().filter(|&i| {
@@ -361,7 +354,8 @@ impl History {
             };
             visible
                 && (query.is_empty()
-                    || command(project, i)
+                    || project
+                        .history_entry(i)
                         .is_some_and(|cmd| Entry::from_command(cmd, query).matches(query)))
         }));
         self.selected = self
@@ -381,8 +375,8 @@ impl History {
         active: bool,
         enabled: bool,
     ) -> Option<usize> {
-        let applied = project.undo_stack.len();
-        let undone = project.redo_stack.len();
+        let applied = project.applied_edits().len();
+        let undone = project.undone_edits().len();
         let total = applied + undone;
         let mut target = None;
         let id = ui.scope_id().with("history_query");
@@ -509,7 +503,7 @@ impl History {
                 }
                 for pos in range {
                     let i = self.rows[pos];
-                    let Some(cmd) = command(project, i) else {
+                    let Some(cmd) = project.history_entry(i) else {
                         continue;
                     };
                     let (status, color) = if i >= applied {
@@ -555,7 +549,7 @@ impl History {
             self.confirming = false;
         }
         let i = self.rows[self.selected];
-        let entry = Entry::from_command(command(project, i)?, &query);
+        let entry = Entry::from_command(project.history_entry(i)?, &query);
         let destination = if i < applied { i } else { i + 1 };
         let count = destination.abs_diff(applied);
         let verb = if destination < applied {
@@ -625,7 +619,7 @@ impl History {
 impl SleuthreApp {
     pub(crate) fn history_step(&mut self, redo: bool) {
         if let Some(p) = &self.project {
-            let position = p.undo_stack.len();
+            let position = p.applied_edits().len();
             self.move_history(if redo {
                 position + 1
             } else {
@@ -636,8 +630,8 @@ impl SleuthreApp {
 
     fn move_history(&mut self, target: usize) {
         let Some(p) = &mut self.project else { return };
-        let start = p.undo_stack.len();
-        if target == start || target > start + p.redo_stack.len() {
+        let start = p.applied_edits().len();
+        if target == start || target > start + p.undone_edits().len() {
             return;
         }
         let redo = target > start;
@@ -655,7 +649,7 @@ impl SleuthreApp {
             self.output.push_str(&format!("{verb} {count} edits\n"));
         }
         // Traversing existing edits must not broadcast them as fresh proposals.
-        self.last_published_undo_idx = p.undo_stack.len();
+        self.last_published_undo_idx = p.applied_edits().len();
     }
 
     pub(crate) fn show_edit_history(&mut self, ui: &mut egui::Ui) {

@@ -209,7 +209,7 @@ impl SleuthreApp {
                                     format!("Collab server listening on {}", b.local_addr()),
                                 );
                                 self.last_published_undo_idx =
-                                    self.project.as_ref().map_or(0, |p| p.undo_stack.len());
+                                    self.project.as_ref().map_or(0, |p| p.applied_edits().len());
                                 self.collab_broadcaster = Some(b);
                             }
                             Err(e) => self.add_toast(
@@ -578,7 +578,7 @@ impl SleuthreApp {
                     if project.review_history.last().is_some_and(|record| {
                         matches!(record.proposal.origin, ProposalOrigin::Peer(_))
                     }) {
-                        self.last_published_undo_idx = project.undo_stack.len();
+                        self.last_published_undo_idx = project.applied_edits().len();
                     }
                     self.cached_func_list_dirty = true;
                     self.decompile_current_function();

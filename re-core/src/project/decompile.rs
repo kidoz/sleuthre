@@ -12,7 +12,12 @@ impl Project {
         self.cache_deps = Default::default();
     }
 
-    pub(super) fn invalidate_decompilation(&mut self, address: u64) {
+    pub fn cached_decompilation(&self, address: u64) -> Option<&DecompiledCode> {
+        self.decompilation_cache.get(&address)
+    }
+
+    /// Evict the rendered result and its recorded dependencies together.
+    pub fn invalidate_decompilation(&mut self, address: u64) {
         self.decompilation_cache.remove(&address);
         self.cache_deps.forget(address);
     }
@@ -216,10 +221,14 @@ impl Project {
     pub fn decompile_at(&mut self, disasm: &Disassembler, address: u64) -> Result<DecompiledCode> {
         let instructions = self.function_instructions(disasm, address)?;
         let code = self.decompile_instructions(address, &instructions);
+        self.cache_decompilation(address, code.clone());
+        Ok(code)
+    }
+
+    pub(crate) fn cache_decompilation(&mut self, address: u64, code: DecompiledCode) {
         let (callees, types) = code.dependencies();
         self.cache_deps.set_dependencies(address, callees, types);
-        self.decompilation_cache.insert(address, code.clone());
-        Ok(code)
+        self.decompilation_cache.insert(address, code);
     }
 }
 

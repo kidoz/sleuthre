@@ -252,7 +252,7 @@ fn edit_independent_operands_keep_utf8_spans_and_reject_stale_targets() {
         }),
     )
     .unwrap();
-    assert!(!p.decompilation_cache.contains_key(&ENTRY));
+    assert!(p.cached_decompilation(ENTRY).is_none());
     assert!(p.set_expression(ENTRY, &root, Some(Complement)).is_err());
     p.set_expression(ENTRY, &right, Some(Integer(42))).unwrap();
     let changed = p.decompile_at(&ds, ENTRY).unwrap();
@@ -654,8 +654,7 @@ fn reviewed_layout_follows_field_edits_across_calls_and_project_reopen() {
         p.decompile_at(&ds, callee).unwrap();
         p.edit_field("Record", Some(1), Some((edited, 12))).unwrap();
         assert!(
-            !p.decompilation_cache.contains_key(&ENTRY)
-                && !p.decompilation_cache.contains_key(&callee)
+            p.cached_decompilation(ENTRY).is_none() && p.cached_decompilation(callee).is_none()
         );
         let changed = code(&mut p);
         assert!(
@@ -900,7 +899,7 @@ fn grouped_records_arrays_and_unions_roundtrip() {
         f.name = "id".into();
         p.edit_field("Packet_item_0", Some(0), Some((f, 4)))
             .unwrap();
-        assert!(!p.decompilation_cache.contains_key(&ENTRY));
+        assert!(p.cached_decompilation(ENTRY).is_none());
         let edited = code(&mut p);
         assert!(
             edited.contains("items_0[0].id") && edited.contains("items_0[1].id"),

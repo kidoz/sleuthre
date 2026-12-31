@@ -38,7 +38,7 @@ fn classification_controls_listing_xrefs_decompilation_and_history() {
     let bytes = p.memory_map.get_data(CALL, 6).unwrap().to_vec();
     assert!(p.xrefs.from_address_xrefs.contains_key(&CALL));
     p.set_listing_kind(CALL, CALL + 6, Kind::Data).unwrap();
-    assert!(p.decompilation_cache.is_empty());
+    assert!(p.cached_decompilation(ENTRY).is_none());
     assert_eq!(
         p.listing_instructions(&ds, CALL, 6).unwrap()[0].mnemonic,
         ".byte"
