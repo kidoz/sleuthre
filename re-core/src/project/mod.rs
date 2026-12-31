@@ -8,6 +8,7 @@ pub use listing::{CallPrototype, FunctionChange, ListingEdit, ListingKind};
 mod merge;
 mod replay;
 mod review;
+mod symbols;
 pub use replay::{AnalysisRecipe, Replay, ReplayOutcome};
 mod type_edits;
 pub use merge::{MergeConflict, MergeResult, MergeReview, MergeSide, merge_jsonl_3way};

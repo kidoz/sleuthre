@@ -224,42 +224,5 @@ pub(crate) fn import_symbols_from_path(
     let fmt = detect_format(&content);
     let symbols = parse_symbols(&content, fmt)?;
 
-    let mut applied = 0usize;
-    for sym in &symbols {
-        let old_name = project
-            .functions
-            .functions
-            .get(&sym.address)
-            .map(|f| f.name.clone());
-        match old_name {
-            Some(old) if old != sym.name => {
-                project.execute(re_core::project::UndoCommand::Rename {
-                    address: sym.address,
-                    old_name: old,
-                    new_name: sym.name.clone(),
-                });
-                applied += 1;
-            }
-            None => {
-                // No function record yet; register rename via symbols list and comments map.
-                project.symbols.push(re_core::loader::Symbol {
-                    name: sym.name.clone(),
-                    address: sym.address,
-                    size: 0,
-                    kind: re_core::loader::SymbolKind::Function,
-                });
-                applied += 1;
-            }
-            _ => {}
-        }
-        if let Some(ref c) = sym.comment {
-            let old_comment = project.comments.get(&sym.address).cloned();
-            project.execute(re_core::project::UndoCommand::Comment {
-                address: sym.address,
-                old_comment,
-                new_comment: Some(c.clone()),
-            });
-        }
-    }
-    Ok(applied)
+    Ok(project.import_symbols(&symbols))
 }

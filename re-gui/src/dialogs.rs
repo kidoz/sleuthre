@@ -8,10 +8,7 @@ pub(crate) mod raw_image;
 pub(crate) mod search;
 
 use eframe::egui;
-use re_core::import::symbols::ImportedSymbol;
-use re_core::project::{
-    ActionKind, PendingAction, Project, ProposalOrigin, ReviewDecision, UndoCommand,
-};
+use re_core::project::{ActionKind, PendingAction, ProposalOrigin, ReviewDecision, UndoCommand};
 
 use crate::app::SleuthreApp;
 
@@ -130,47 +127,6 @@ pub(crate) fn parse_hex_pattern(input: &str) -> Result<Vec<Option<u8>>, String> 
             ))
         })
         .collect()
-}
-
-fn apply_symbol_renames(project: &mut Project, symbols: &[ImportedSymbol]) -> usize {
-    let mut applied = 0usize;
-    for sym in symbols {
-        let old_name = project
-            .functions
-            .functions
-            .get(&sym.address)
-            .map(|f| f.name.clone());
-        match old_name {
-            Some(old) if old != sym.name => {
-                project.execute(UndoCommand::Rename {
-                    address: sym.address,
-                    old_name: old,
-                    new_name: sym.name.clone(),
-                });
-                applied += 1;
-            }
-            None => {
-                project.mark_edited();
-                project.symbols.push(re_core::loader::Symbol {
-                    name: sym.name.clone(),
-                    address: sym.address,
-                    size: 0,
-                    kind: re_core::loader::SymbolKind::Function,
-                });
-                applied += 1;
-            }
-            _ => {}
-        }
-        if let Some(ref c) = sym.comment {
-            let old_comment = project.comments.get(&sym.address).cloned();
-            project.execute(UndoCommand::Comment {
-                address: sym.address,
-                old_comment,
-                new_comment: Some(c.clone()),
-            });
-        }
-    }
-    applied
 }
 
 fn edit_text(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> bool {
@@ -437,7 +393,7 @@ impl SleuthreApp {
                             .map(|(_, s)| s.clone())
                             .unwrap_or_default();
                         if let Some(ref mut project) = self.project {
-                            let applied = apply_symbol_renames(project, &symbols);
+                            let applied = project.import_symbols(&symbols);
                             self.add_toast(
                                 crate::app::ToastKind::Success,
                                 format!("Applied {} symbols", applied),
