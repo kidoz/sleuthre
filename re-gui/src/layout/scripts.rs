@@ -204,8 +204,11 @@ impl SleuthreApp {
                 self.output.push('\n');
             }
             ScriptAction::ImportSymbols { path } => {
-                if let Some(ref mut project) = self.project {
-                    let _ = import_symbols_from_path(project, &path);
+                if let Some(ref mut project) = self.project
+                    && let Err(error) = import_symbols_from_path(project, &path)
+                {
+                    self.output
+                        .push_str(&format!("Import symbols failed: {error}\n"));
                 }
             }
         }
@@ -218,11 +221,6 @@ pub(crate) fn import_symbols_from_path(
     project: &mut re_core::project::Project,
     path: &str,
 ) -> Result<usize, String> {
-    use re_core::import::symbols::{detect_format, parse_symbols};
-
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let fmt = detect_format(&content);
-    let symbols = parse_symbols(&content, fmt)?;
-
+    let (_, symbols) = re_core::import::symbols::read_symbol_file(path)?;
     Ok(project.import_symbols(&symbols))
 }

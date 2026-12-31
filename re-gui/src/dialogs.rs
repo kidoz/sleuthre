@@ -327,7 +327,12 @@ impl SleuthreApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("File:");
-                    ui.text_edit_singleline(&mut self.import_symbols_path);
+                    if ui
+                        .text_edit_singleline(&mut self.import_symbols_path)
+                        .changed()
+                    {
+                        self.import_symbols_preview = None;
+                    }
                     if ui.button("Browse...").clicked()
                         && let Some(p) = rfd::FileDialog::new()
                             .add_filter("Symbol files", &["map", "idc", "csv", "txt"])
@@ -340,28 +345,18 @@ impl SleuthreApp {
                 ui.separator();
 
                 if ui.button("Preview").clicked() {
-                    match std::fs::read_to_string(&self.import_symbols_path) {
-                        Ok(content) => {
-                            let fmt = re_core::import::symbols::detect_format(&content);
-                            match re_core::import::symbols::parse_symbols(&content, fmt) {
-                                Ok(symbols) => {
-                                    self.import_symbols_preview = Some((fmt, symbols));
-                                }
-                                Err(e) => {
-                                    self.add_toast(
-                                        crate::app::ToastKind::Error,
-                                        format!("Parse error: {}", e),
-                                    );
-                                }
+                    self.import_symbols_preview =
+                        match re_core::import::symbols::read_symbol_file(&self.import_symbols_path)
+                        {
+                            Ok(preview) => Some(preview),
+                            Err(error) => {
+                                self.add_toast(
+                                    crate::app::ToastKind::Error,
+                                    format!("Symbol import failed: {error}"),
+                                );
+                                None
                             }
-                        }
-                        Err(e) => {
-                            self.add_toast(
-                                crate::app::ToastKind::Error,
-                                format!("Read error: {}", e),
-                            );
-                        }
-                    }
+                        };
                 }
 
                 if let Some((fmt, syms)) = &self.import_symbols_preview {

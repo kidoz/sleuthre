@@ -3,7 +3,7 @@ pub mod plugin;
 
 use crate::formats::archive::default_registry as default_archive_registry;
 use crate::formats::bytecode::{OpcodeDefinition, OperandType, disassemble_with_table};
-use crate::import::symbols::{detect_format, parse_symbols};
+use crate::import::symbols::read_symbol_file;
 use crate::project::Project;
 use rhai::{Dynamic, Engine, EvalAltResult, Scope};
 use std::cell::RefCell;
@@ -266,11 +266,8 @@ impl ScriptEngine {
         engine.register_fn(
             "parse_symbol_file",
             |path: rhai::ImmutableString| -> Result<i64, Box<EvalAltResult>> {
-                let content = std::fs::read_to_string(path.as_str())
-                    .map_err(|e| Box::new(EvalAltResult::from(e.to_string())))?;
-                let fmt = detect_format(&content);
-                let syms =
-                    parse_symbols(&content, fmt).map_err(|e| Box::new(EvalAltResult::from(e)))?;
+                let (_, syms) = read_symbol_file(path.as_str())
+                    .map_err(|e| Box::new(EvalAltResult::from(e)))?;
                 Ok(syms.len() as i64)
             },
         );

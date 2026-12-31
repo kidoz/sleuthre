@@ -30,6 +30,39 @@ pub struct ImportResult {
     pub errors: Vec<String>,
 }
 
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FILE_LINES: usize = 250_000;
+
+/// The GUI and scripting APIs share one bounded, UTF-8 snapshot per import.
+pub fn read_symbol_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(SymbolFormat, Vec<ImportedSymbol>), String> {
+    use std::io::Read;
+    let path = path.as_ref();
+    let check = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+            Err("Expected a regular symbol file of at most 16 MiB".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    check(path.metadata().map_err(|e| e.to_string())?)?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    check(file.metadata().map_err(|e| e.to_string())?)?;
+    let mut content = String::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .map_err(|e| e.to_string())?;
+    if content.len() as u64 > MAX_FILE_BYTES {
+        return Err("Symbol file exceeds 16 MiB".into());
+    }
+    if content.lines().nth(MAX_FILE_LINES).is_some() {
+        return Err("Symbol file exceeds 250,000 lines".into());
+    }
+    let format = detect_format(&content);
+    Ok((format, parse_symbols(&content, format)?))
+}
+
 /// Auto-detect the symbol file format from its content.
 pub fn detect_format(content: &str) -> SymbolFormat {
     // IDC: contains MakeName( or MakeNameEx(
@@ -255,7 +288,7 @@ fn parse_csv(content: &str) -> Result<Vec<ImportedSymbol>, String> {
             continue;
         }
 
-        let fields: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
+        let fields: Vec<&str> = trimmed.split(',').take(4).map(str::trim).collect();
         if fields.len() < 2 {
             continue;
         }
@@ -348,6 +381,29 @@ fn extract_quoted_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_import_checks_size_line_count_and_utf8_before_returning_symbols() {
+        use std::io::Write;
+        let dir = std::env::temp_dir();
+        assert!(read_symbol_file(&dir).is_err());
+        let path = dir.join(format!("{}.map", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(b"0x1000 start\n").unwrap();
+        let (format, symbols) = read_symbol_file(&path).unwrap();
+        assert_eq!(format, SymbolFormat::TextMap);
+        assert_eq!(symbols[0].address, 0x1000);
+        file.write_all(&vec![b'\n'; MAX_FILE_LINES - 1]).unwrap();
+        assert_eq!(read_symbol_file(&path).unwrap().1.len(), 1);
+        file.write_all(b"\n").unwrap();
+        assert!(read_symbol_file(&path).unwrap_err().contains("lines"));
+        file.write_all(&[0xff]).unwrap();
+        assert!(read_symbol_file(&path).is_err());
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert!(read_symbol_file(&path).unwrap_err().contains("16 MiB"));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn detect_text_map() {

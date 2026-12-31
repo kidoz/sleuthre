@@ -92,6 +92,8 @@ The console evaluates against the live project. `script <expr>` evaluates one ex
 | `println(message)` | Write to the Output panel |
 | `import_symbols(path)` | Parse and apply a symbol file |
 
+`parse_symbol_file` and `import_symbols` accept regular UTF-8 files up to 16 MiB and 250,000 lines.
+
 `BinaryFile` reads are bounds-checked and return a script error on an invalid offset or length.
 `read_string` stops at the first NUL byte.
 

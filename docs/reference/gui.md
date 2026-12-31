@@ -640,7 +640,7 @@ See [Project format](project-format.md#saving) for file locations and revision c
 | **Load Project…** | Open a saved `.slre` project |
 | **Review JSONL merge…** | Three-way merge using ancestor and incoming JSONL exports |
 | **Review changes…** | Approve or reject pending proposals and view decision history |
-| **Import Symbols…** | Parse MAP, IDC, CSV, or text symbols, preview, and apply |
+| **Import Symbols…** | Preview and apply UTF-8 MAP, IDC, CSV, or text files up to 16 MiB and 250,000 lines |
 | **Quit** | Close the application |
 
 ### Edit
