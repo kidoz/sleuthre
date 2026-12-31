@@ -20,7 +20,6 @@ allow = [
 [advisories]
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; transitive dependency with no safe upgrade path" },
-    { id = "RUSTSEC-2026-0249", reason = "smartstring is unmaintained; pulled in via rhai, no safe upgrade path" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 is unmaintained; via ab_glyph -> winit -> eframe, no safe upgrade path" },
     # Linux screen reader support uses AccessKit/AT-SPI. Remove these three
     # exceptions when that stack migrates to zbus 6 and its integrated modules.
