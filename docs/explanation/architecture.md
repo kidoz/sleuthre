@@ -59,20 +59,44 @@ Patch, undo and redo rescan affected instruction spans in both reference indexes
 Patches clear the decompiler cache and its dependency graph together because
 changes to data can also affect jump tables. The original triage report stays fixed.
 
-Symbol imports from dialogs and scripts use `Project::import_symbols`. The GUI
-keeps worker coordination in `app/analysis.rs`, command actions in `layout/commands.rs`
-and script actions in `layout/scripts.rs`. MCP dispatch uses separate modules for
+The project owns the edit stacks. Use `applied_edits()` and `undone_edits()` for
+read-only access, or `history_entry(index)` to read across both in chronological
+order. Use `cached_decompilation(address)` for a cached result and
+`invalidate_decompilation(address)` to discard it and its dependencies together.
+CLI and MCP use `decompile_function` for known entries. The GUI can also use
+`decompile_at` to preview a mapped snippet.
+
+Symbol imports from dialogs and scripts use `read_symbol_file` and
+`Project::import_symbols`. The GUI keeps worker coordination in `app/analysis.rs`,
+commands in `layout/commands.rs`, collaboration review in `layout/collaboration.rs`
+and scripts in `layout/scripts.rs`. MCP dispatch uses separate modules for
 the catalog, tools, resources and transport.
 
 ## Threading model
 
-GUI analysis runs on a background worker so the UI stays responsive. Capstone handles are not
-`Send`, so worker code creates its own disassembler instead of sharing one across threads. Per-function IL
+The GUI file worker builds the debugger unwinder from the same bytes used for
+analysis and prepares the entropy map before handing the result to the UI.
+The UI installs these together when it accepts the project. Each thread creates
+its own disassembler because Capstone handles do not implement `Send`. Per-function IL
 lifting and the xref scan use worker threads with per-thread Capstone handles and merge results in
 range order to keep output deterministic.
 
 MCP and CLI run analysis synchronously in their own process. The MCP server keeps one project in
 memory and processes requests one line at a time.
+
+## Checking edit performance
+
+Run `cargo bench --frozen -p re-core --bench analysis -- project/ --sample-size 20 --warm-up-time 1 --measurement-time 3`
+to measure patch and undo together and repeated saves separately. The fixture
+has 4,096 functions in a 64 KiB segment. It uses automatic listing boundaries
+and a temporary SQLite file. Explicit listing overrides still require rebuilding
+the classified ranges. Saves still write a complete snapshot in one transaction
+and reuse SQL statements across rows.
+
+For a headless GUI smoke test on a local executable, run `cargo build --frozen --release -p re-cli`
+followed by `SLEUTHRE_TEST_BINARY="$PWD/target/release/re-cli" cargo test --frozen -p re-gui worker_load_renders`.
+Without the variable the test uses the checked-in PE fixture. It runs the file
+worker, renders an egui frame, saves a temporary project and renders it after reopening.
 
 ## Why four crates
 
