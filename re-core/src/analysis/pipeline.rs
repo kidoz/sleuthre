@@ -358,19 +358,19 @@ fn analyze_loaded_with_bytes(
     mut on_progress: impl FnMut(AnalysisStage),
 ) -> Result<AnalysisResult> {
     check_cancelled(cancellation)?;
-    let mut project = Project::new(
+    let mut project = Project::with_arch(
         path.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string(),
         path.to_path_buf(),
+        loaded.arch,
     );
     project.memory_map = loaded.memory_map;
     project.imports = loaded.imports;
     project.exports = loaded.exports;
     project.symbols.clone_from(&loaded.symbols);
     project.libraries = loaded.libraries;
-    project.arch = loaded.arch;
     project.endianness = loaded.endianness;
     project.binary_format = loaded.format;
     project.raw_mapping = loaded.raw_source.map(|source| RawImageMapping {

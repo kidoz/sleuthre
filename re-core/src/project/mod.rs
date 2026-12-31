@@ -432,6 +432,11 @@ impl Project {
     }
 
     pub fn new(name: String, path: PathBuf) -> Self {
+        Self::with_arch(name, path, Architecture::default())
+    }
+
+    /// Initialize the decoder and type layout for the same target.
+    pub fn with_arch(name: String, path: PathBuf, arch: Architecture) -> Self {
         Self {
             name,
             path,
@@ -450,7 +455,10 @@ impl Project {
             exports: Vec::new(),
             symbols: Vec::new(),
             libraries: Vec::new(),
-            types: TypeManager::default(),
+            types: TypeManager {
+                arch,
+                ..Default::default()
+            },
             bookmarks: BTreeMap::new(),
             tags: BTreeMap::new(),
             decompilation_cache: HashMap::new(),
@@ -460,7 +468,7 @@ impl Project {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             type_libs: TypeLibraryManager::default(),
-            arch: Architecture::X86_64,
+            arch,
             endianness: Endianness::Little,
             binary_format: BinaryFormat::Raw,
             raw_mapping: None,
@@ -1406,13 +1414,19 @@ impl Project {
             ));
         }
 
-        let mut project = Project::new(
+        let arch = match db.get_metadata("arch")? {
+            Some(value) => serde_json::from_str(&value)
+                .map_err(|e| Error::Database(format!("Invalid architecture: {e}")))?,
+            None => Architecture::default(),
+        };
+        let mut project = Project::with_arch(
             db_path
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string(),
             db_path.to_path_buf(),
+            arch,
         );
 
         for seg in db.load_segments()? {
@@ -1501,13 +1515,6 @@ impl Project {
         // Restore debugger profiles.
         project.debug_profiles = db.load_debug_profiles()?;
 
-        // Restore architecture / format (absent in pre-provenance project files,
-        // which keep the defaults).
-        if let Some(v) = db.get_metadata("arch")?
-            && let Ok(arch) = serde_json::from_str(&v)
-        {
-            project.arch = arch;
-        }
         if let Some(v) = db.get_metadata("binary_format")?
             && let Ok(format) = serde_json::from_str(&v)
         {

@@ -9,6 +9,40 @@ fn project_path() -> PathBuf {
 }
 
 #[test]
+fn pointer_layout_follows_target_on_analysis_and_snapshot_reads() {
+    use re_core::types::{PrimitiveType, TypeRef};
+    let pointer = TypeRef::Pointer(Box::new(TypeRef::Primitive(PrimitiveType::U8)));
+    let array = TypeRef::Array {
+        element: Box::new(pointer.clone()),
+        count: 3,
+    };
+    for arch in [
+        Architecture::X86,
+        Architecture::Arm,
+        Architecture::Mips,
+        Architecture::RiscV32,
+        Architecture::X86_64,
+    ] {
+        let path = project_path();
+        let image = re_core::loader::load_raw_binary(&[0; 8], 0x1000, arch, None).unwrap();
+        let mut p = analyze_loaded(&path.with_extension("raw"), image, |_| {})
+            .unwrap()
+            .project;
+        let check = |p: &Project| {
+            assert_eq!(p.types.arch, arch);
+            assert_eq!(p.types.size_of(&pointer), arch.pointer_size());
+            assert_eq!(p.types.size_of(&array), 3 * arch.pointer_size());
+        };
+        check(&p);
+        p.save_new(&path).unwrap();
+        drop(p);
+        check(&Project::load(&path).unwrap());
+        check(&Project::read_snapshot(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn two_raw_regions_survive_save_and_reopen() {
     let path = project_path();
     let source = path.with_extension("raw");
