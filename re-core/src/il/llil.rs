@@ -143,6 +143,8 @@ pub enum VectorOpKind {
     CompareEqZero,
     CompareGtZero,
     CompareGeZero,
+    CompareLtZero,
+    CompareLeZero,
     // Shuffle / permute
     Shuffle {
         mask: u8,
@@ -240,6 +242,8 @@ impl fmt::Display for VectorOpKind {
             VectorOpKind::CompareEqZero => "vcmpeq_zero",
             VectorOpKind::CompareGtZero => "vcmpgt_zero",
             VectorOpKind::CompareGeZero => "vcmpge_zero",
+            VectorOpKind::CompareLtZero => "vcmplt_zero",
+            VectorOpKind::CompareLeZero => "vcmple_zero",
             VectorOpKind::CompareLt => "vcmplt",
             VectorOpKind::Shuffle { mask } => return write!(f, "vshuffle<0x{:02x}>", mask),
             VectorOpKind::ShuffleBytes => "vshufb",

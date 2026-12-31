@@ -102,7 +102,9 @@ impl MlilExpr {
             | VectorOpKind::Neg
             | VectorOpKind::CompareEqZero
             | VectorOpKind::CompareGtZero
-            | VectorOpKind::CompareGeZero => 1,
+            | VectorOpKind::CompareGeZero
+            | VectorOpKind::CompareLtZero
+            | VectorOpKind::CompareLeZero => 1,
             VectorOpKind::CompareEq
             | VectorOpKind::CompareGt
             | VectorOpKind::CompareGe

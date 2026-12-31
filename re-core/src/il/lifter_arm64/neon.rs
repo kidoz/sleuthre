@@ -257,7 +257,9 @@ pub(super) fn lift_neon_instruction(
         "sshr" => lift_neon_binop(func, VectorOpKind::ShiftRightArith, elem_ty, width, ops),
 
         // --- Compare ---
-        "cmeq" | "cmgt" | "cmge" | "cmhi" | "cmhs" if has_neon_byte_arrangement(ops) => {
+        "cmeq" | "cmgt" | "cmge" | "cmlt" | "cmle" | "cmhi" | "cmhs"
+            if has_neon_byte_arrangement(ops) =>
+        {
             lift_neon_byte_compare(func, mnemonic, width, ops)
         }
         "cmeq" => lift_neon_binop(func, VectorOpKind::CompareEq, elem_ty, width, ops),
@@ -540,6 +542,8 @@ fn lift_neon_byte_compare(
             "cmeq" => VectorOpKind::CompareEqZero,
             "cmgt" => VectorOpKind::CompareGtZero,
             "cmge" => VectorOpKind::CompareGeZero,
+            "cmlt" => VectorOpKind::CompareLtZero,
+            "cmle" => VectorOpKind::CompareLeZero,
             _ => return None,
         };
         return lift_neon_byte_unaryop(func, kind, width, &[*dest, *source]);

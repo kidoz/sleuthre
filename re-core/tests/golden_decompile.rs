@@ -1909,8 +1909,14 @@ fn generated_arm64_comparisons_produce_full_byte_masks_in_both_byte_orders() {
         0x0e208823, // cmgt v3.8b,v1.8b,#0
         0xad010c22, // stp q2,q3,[x1,#32]
         0x6e208802, // cmge v2.16b,v0.16b,#0
-        0x2e208820, // cmge v0.8b,v1.8b,#0
-        0xad020022, // stp q2,q0,[x1,#64]
+        0x2e208823, // cmge v3.8b,v1.8b,#0
+        0xad020c22, // stp q2,q3,[x1,#64]
+        0x4e20a802, // cmlt v2.16b,v0.16b,#0
+        0x0e20a823, // cmlt v3.8b,v1.8b,#0
+        0xad030c22, // stp q2,q3,[x1,#96]
+        0x6e209802, // cmle v2.16b,v0.16b,#0
+        0x2e209820, // cmle v0.8b,v1.8b,#0
+        0xad040022, // stp q2,q0,[x1,#128]
         0xd65f03c0, // ret
     ];
     let mut source = arm64_vector_pair(&registers, ["compare_le", "compare_be"]);
@@ -1918,7 +1924,7 @@ fn generated_arm64_comparisons_produce_full_byte_masks_in_both_byte_orders() {
     source.push_str(
         r#"
 int main(void) {
-    uint8_t input[32], le[256], be[256];
+    uint8_t input[32], le[320], be[320];
     // Both halves see every pair. The narrow instructions reverse the input order.
     for (unsigned base = 0; base < 65536; base += 8) {
         for (unsigned i = 0; i < 16; ++i) {
@@ -1933,9 +1939,9 @@ int main(void) {
             int a = input[i], b = input[16+i];
             int sa = a < 128 ? a : a - 256;
             int sb = b < 128 ? b : b - 256;
-            int wide[] = { a == b, sa > sb, sa >= sb, a > b, a >= b, a == 0, sa > 0, sa >= 0 };
-            int narrow[] = { b == a, sb > sa, sb >= sa, b > a, b >= a, b == 0, sb > 0, sb >= 0 };
-            for (unsigned op = 0; op < 8; ++op) {
+            int wide[] = { a == b, sa > sb, sa >= sb, a > b, a >= b, a == 0, sa > 0, sa >= 0, sa < 0, sa <= 0 };
+            int narrow[] = { b == a, sb > sa, sb >= sa, b > a, b >= a, b == 0, sb > 0, sb >= 0, sb < 0, sb <= 0 };
+            for (unsigned op = 0; op < 10; ++op) {
                 unsigned k = 32*op + i;
                 if (le[k] != 255*wide[op] || be[k] != 255*wide[op]) return 1;
                 if (le[k+16] != (i < 8 ? 255*narrow[op] : 0)) return 2;

@@ -107,6 +107,8 @@ impl PcRelativeAddresses {
             "cmeq" if word & 0xbfe0_fc00 == 0x2e20_8c00 => {}
             "cmgt" | "cmhi" if word & 0x9fe0_fc00 == 0x0e20_3400 => {}
             "cmge" | "cmhs" if word & 0x9fe0_fc00 == 0x0e20_3c00 => {}
+            "cmlt" if word & 0xbfff_fc00 == 0x0e20_a800 => {}
+            "cmle" if word & 0xbfff_fc00 == 0x2e20_9800 => {}
             "cmeq" if word & 0xbfff_fc00 == 0x0e20_9800 => {}
             "cmgt" | "cmge" if word & 0x9fff_fc00 == 0x0e20_8800 => {}
             // 64-bit ADD/SUB immediate without flags. Bit 30 selects

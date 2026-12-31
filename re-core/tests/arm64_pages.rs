@@ -1133,6 +1133,8 @@ fn byte_operations_on_v9_preserve_the_page_in_x9() {
             0x4e209829, // cmeq v9.16b,v1.16b,#0
             0x0e208829, // cmgt v9.8b,v1.8b,#0
             0x6e208829, // cmge v9.16b,v1.16b,#0
+            0x0e20a829, // cmlt v9.8b,v1.8b,#0
+            0x6e209829, // cmle v9.16b,v1.16b,#0
         ] {
             let mut p = image(0x1000, &[PAGE, word, LOAD, RET], 0x3000, 0x200, order);
             scan(&mut p);

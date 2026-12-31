@@ -1919,6 +1919,10 @@ fn q_byte_helper(kind: &VectorOpKind, arity: usize) -> Option<(&'static str, &'s
         (VectorOpKind::CompareGtZero, 1) => {
             Some(("gt_zero_s8", "a[i] != 0 && a[i] < 0x80u ? 0xff : 0"))
         }
+        (VectorOpKind::CompareLtZero, 1) => Some(("lt_zero_s8", "a[i] >= 0x80u ? 0xff : 0")),
+        (VectorOpKind::CompareLeZero, 1) => {
+            Some(("le_zero_s8", "a[i] == 0 || a[i] >= 0x80u ? 0xff : 0"))
+        }
         (VectorOpKind::CompareGeZero, 1) => Some(("ge_zero_s8", "a[i] < 0x80u ? 0xff : 0")),
         (VectorOpKind::Not, 1) => Some(("not", "~a[i]")),
         (VectorOpKind::And, 2) => Some(("and", "a[i] & b[i]")),

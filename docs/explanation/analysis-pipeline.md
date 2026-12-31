@@ -239,6 +239,8 @@ whole bytes.
 | [`CMEQ`](https://www.scs.stanford.edu/~zyedidia/arm64/cmeq_advsimd_reg.html) | Equal | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmeq_advsimd_zero.html) |
 | [`CMGT`](https://www.scs.stanford.edu/~zyedidia/arm64/cmgt_advsimd_reg.html) | Signed greater than | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmgt_advsimd_zero.html) |
 | [`CMGE`](https://www.scs.stanford.edu/~zyedidia/arm64/cmge_advsimd_reg.html) | Signed greater than or equal | Register or [zero](https://www.scs.stanford.edu/~zyedidia/arm64/cmge_advsimd_zero.html) |
+| `CMLT` | Signed less than | Zero |
+| `CMLE` | Signed less than or equal | Zero |
 | [`CMHI`](https://www.scs.stanford.edu/~zyedidia/arm64/cmhi_advsimd.html) | Unsigned greater than | Register |
 | [`CMHS`](https://www.scs.stanford.edu/~zyedidia/arm64/cmhs_advsimd.html) | Unsigned greater than or equal | Register |
 
