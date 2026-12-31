@@ -405,8 +405,7 @@ impl Project {
                 .xrefs
                 .replace_sources(range.clone(), if undo { before } else { after }),
         }
-        self.decompilation_cache.clear();
-        self.cache_deps = Default::default();
+        self.clear_decompilations();
         edit.description.clone()
     }
 

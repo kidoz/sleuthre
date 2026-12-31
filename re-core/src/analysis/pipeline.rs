@@ -861,8 +861,7 @@ fn reanalyze_inner(
     pinned: &[crate::analysis::functions::Function],
 ) -> Result<Vec<AnalysisFinding>> {
     // Even a cancelled run can complete some passes before it returns.
-    project.decompilation_cache.clear();
-    project.cache_deps = Default::default();
+    project.clear_decompilations();
     let disasm = project.disassembler().ok();
 
     if config.discover_functions {

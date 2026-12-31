@@ -481,8 +481,7 @@ impl Project {
     /// Apply trusted analysis metadata and invalidate decompilations that may
     /// contain old names or types.
     pub fn apply_debug_info(&mut self, di: &crate::debuginfo::DebugInfo) {
-        self.decompilation_cache.clear();
-        self.cache_deps = Default::default();
+        self.clear_decompilations();
         for ty in &di.types {
             self.types.add_type(ty.clone());
         }
@@ -587,8 +586,7 @@ impl Project {
                     }
                 }
                 for addr in to_invalidate {
-                    self.decompilation_cache.remove(&addr);
-                    self.cache_deps.forget(addr);
+                    self.invalidate_decompilation(addr);
                 }
 
                 if undo {
@@ -611,7 +609,7 @@ impl Project {
                         self.comments.remove(address);
                     }
                 }
-                self.decompilation_cache.remove(address);
+                self.invalidate_decompilation(*address);
                 if undo {
                     format!("Undo comment at {:08X}", address)
                 } else {
@@ -635,8 +633,7 @@ impl Project {
                     }
                     (None, None) => {}
                 }
-                self.decompilation_cache.remove(function);
-                self.cache_deps.forget(*function);
+                self.invalidate_decompilation(*function);
                 format!("Updated type of {variable} at {function:#x}")
             }
             UndoCommand::SetBookmark {
@@ -792,8 +789,7 @@ impl Project {
                 }
                 to_invalidate.insert(*function);
                 for addr in to_invalidate {
-                    self.decompilation_cache.remove(&addr);
-                    self.cache_deps.forget(addr);
+                    self.invalidate_decompilation(addr);
                 }
                 if undo {
                     format!(
@@ -821,8 +817,7 @@ impl Project {
                 {
                     c.status = *status;
                 }
-                self.decompilation_cache.remove(function);
-                self.cache_deps.forget(*function);
+                self.invalidate_decompilation(*function);
                 let verb = match status {
                     EvidenceStatus::Proposed => "Reset",
                     EvidenceStatus::Accepted => "Accepted",
@@ -847,8 +842,7 @@ impl Project {
     /// affected addresses as bare constants.
     pub fn sync_overlay_globals(&mut self) {
         self.derive_overlay_globals(false);
-        self.decompilation_cache.clear();
-        self.cache_deps = CacheDependencyGraph::default();
+        self.clear_decompilations();
     }
 
     /// The projection itself, without cache invalidation — used on load, where

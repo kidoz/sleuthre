@@ -373,12 +373,10 @@ impl Project {
         };
         let dependents = self.cache_deps.dependents_of_type(name);
         if dependents.is_empty() {
-            self.decompilation_cache.clear();
-            self.cache_deps = Default::default();
+            self.clear_decompilations();
         }
         for address in dependents {
-            self.decompilation_cache.remove(&address);
-            self.cache_deps.forget(address);
+            self.invalidate_decompilation(address);
         }
         format!("{prefix}{kind} {name}")
     }

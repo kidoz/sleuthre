@@ -168,7 +168,7 @@ impl Project {
         } else {
             self.decisions.insert(edit.entry, d.clone());
         }
-        self.decompilation_cache.remove(&edit.entry);
+        self.invalidate_decompilation(edit.entry);
         edit.description.clone()
     }
 }

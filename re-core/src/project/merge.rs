@@ -314,8 +314,7 @@ impl MergeReview {
             if layout_changed {
                 project.sync_overlay_globals();
             } else {
-                project.decompilation_cache.clear();
-                project.cache_deps = Default::default();
+                project.clear_decompilations();
             }
             project.mark_edited();
         }

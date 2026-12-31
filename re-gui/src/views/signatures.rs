@@ -165,7 +165,7 @@ impl SleuthreApp {
         let renamed = SignatureDatabase::apply_matches(&matches, &mut project.functions);
         if renamed > 0 {
             project.mark_edited();
-            project.decompilation_cache.clear();
+            project.clear_decompilations();
         }
         if matches.is_empty() {
             self.add_toast(ToastKind::Info, "No new signatures matched.".into());

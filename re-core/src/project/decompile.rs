@@ -7,6 +7,16 @@ use std::collections::HashMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
 impl Project {
+    pub fn clear_decompilations(&mut self) {
+        self.decompilation_cache.clear();
+        self.cache_deps = Default::default();
+    }
+
+    pub(super) fn invalidate_decompilation(&mut self, address: u64) {
+        self.decompilation_cache.remove(&address);
+        self.cache_deps.forget(address);
+    }
+
     /// Use the recorded function extent when available. For an unknown extent,
     /// stop at the next known start, the segment end, or the preview budget.
     pub fn function_instructions(
