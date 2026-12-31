@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use re_core::analysis::recompile_diff::find_c_compiler;
 use re_core::arch::Architecture;
 use re_core::disasm::{Disassembler, Instruction};
 use re_core::il::structuring::decompile;
@@ -424,22 +425,6 @@ fn golden_output_is_compilable_c() {
         "decompiled C failed to compile:\n--- source ---\n{source}\n--- stderr ---\n{}",
         String::from_utf8_lossy(&output.stderr),
     );
-}
-
-/// Locate a C compiler for the generated-C gate, mirroring the lookup used by
-/// the in-crate compiler tests.
-fn find_c_compiler() -> Option<PathBuf> {
-    for candidate in ["cc", "gcc", "clang"] {
-        if let Ok(output) = std::process::Command::new("which").arg(candidate).output()
-            && output.status.success()
-        {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    None
 }
 
 /// Only reviewed, project-owned fixture code is compiled and executed. A regression

@@ -2335,7 +2335,7 @@ mod tests {
         // compiles with a real C toolchain (syntax-only). Local runs without a
         // compiler skip; CI sets `SLEUTHRE_REQUIRE_CC` so the gate cannot
         // silently go dark there.
-        let Some(cc) = find_c_compiler() else {
+        let Some(cc) = crate::analysis::recompile_diff::find_c_compiler() else {
             assert!(
                 std::env::var_os("SLEUTHRE_REQUIRE_CC").is_none(),
                 "SLEUTHRE_REQUIRE_CC is set but no C compiler (cc/gcc/clang) is on PATH"
@@ -2430,19 +2430,5 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-    }
-
-    fn find_c_compiler() -> Option<std::path::PathBuf> {
-        for candidate in ["cc", "gcc", "clang"] {
-            if let Ok(output) = std::process::Command::new("which").arg(candidate).output()
-                && output.status.success()
-            {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(std::path::PathBuf::from(path));
-                }
-            }
-        }
-        None
     }
 }

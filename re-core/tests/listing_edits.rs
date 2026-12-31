@@ -19,10 +19,12 @@ fn pe() -> Project {
     .unwrap()
     .project
 }
-fn reopen(p: &mut Project) -> Project {
+fn reopen(mut p: Project) -> Project {
     let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
     p.save_new(&path).unwrap();
-    let result = Project::load(&path).unwrap();
+    // Windows requires closing both SQLite handles before unlinking the fixture.
+    drop(p);
+    let result = Project::read_snapshot(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     result
 }
@@ -53,7 +55,7 @@ fn classification_controls_listing_xrefs_decompilation_and_history() {
     p.undo().unwrap();
     assert_eq!(p.decompile_at(&ds, ENTRY).unwrap().text, original.text);
     p.redo().unwrap();
-    let mut p = reopen(&mut p);
+    let mut p = reopen(p);
     reanalyze(&mut p);
     assert!(!p.xrefs.from_address_xrefs.contains_key(&CALL));
     assert_eq!(p.memory_map.get_data(CALL, 6).unwrap(), bytes);
@@ -70,7 +72,7 @@ fn classification_controls_listing_xrefs_decompilation_and_history() {
         .unwrap();
     reanalyze(&mut p);
     assert!(p.functions.get_function(ENTRY).is_none());
-    let mut p = reopen(&mut p);
+    let mut p = reopen(p);
     p.set_listing_kind(ENTRY, ENTRY + 4, Kind::Auto).unwrap();
     assert!(p.functions.get_function(ENTRY).is_some());
 }
@@ -101,7 +103,7 @@ fn boundary_edits_are_atomic_persistent_and_reversible() {
     p.undo().unwrap();
     assert!(p.functions.get_function(CALL).is_some());
     p.redo().unwrap();
-    let mut p = reopen(&mut p);
+    let mut p = reopen(p);
     reanalyze(&mut p);
     assert!(p.functions.get_function(CALL).is_none());
     assert_eq!(
@@ -136,7 +138,7 @@ fn call_override_is_local_and_survives_reopen() {
     p.undo().unwrap();
     assert_eq!(p.decompile_at(&ds, ENTRY).unwrap().text, original.text);
     p.redo().unwrap();
-    let mut p = reopen(&mut p);
+    let mut p = reopen(p);
     reanalyze(&mut p);
     assert_eq!(p.call_prototype(CALL), Some(&proto));
     assert_eq!(p.decompile_at(&ds, ENTRY).unwrap().text, changed.text);
@@ -220,7 +222,7 @@ fn cancelled_discovery_does_not_remove_pinned_boundaries() {
         p.functions.get_function(CALL).unwrap().end_address,
         Some(ENTRY + 22)
     );
-    let mut p = reopen(&mut p);
+    let mut p = reopen(p);
     reanalyze(&mut p);
     assert_eq!(
         p.functions.get_function(CALL).unwrap().end_address,

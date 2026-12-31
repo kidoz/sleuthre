@@ -301,15 +301,28 @@ fn disassemble_object(
     Ok(instructions)
 }
 
-fn find_c_compiler() -> Option<PathBuf> {
-    for candidate in ["cc", "gcc", "clang"] {
-        if let Ok(out) = Command::new("which").arg(candidate).output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
+/// Locate the same GCC-compatible driver for recompile comparisons and C tests.
+/// Resolve the executable once so compilation does not depend on a shell utility.
+pub fn find_c_compiler() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for name in ["cc", "gcc", "clang"] {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+            let candidate = dir.join(&file);
+            let Ok(metadata) = candidate.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
         }
     }
     None

@@ -1,3 +1,4 @@
-triage.json text eol=lf
+*.json text eol=lf
+*.raw binary
 triage.pe binary
 triage.md text eol=lf
