@@ -25,9 +25,18 @@ in-memory and reproducible from the repository alone.
 cargo test -p re-core --test golden_decompile
 ```
 
-With a C compiler available, the suite also compiles and runs the generated `loop_sum`
-fixture against four expected results, including 32-bit wraparound. Set `SLEUTHRE_REQUIRE_CC=1`
-to require this check. Only this project-owned fixture enters the execution test.
+With a C compiler available, the suite compiles and runs generated C from
+project-owned fixtures, including `loop_sum` and AArch64 vector operations.
+The tests search absolute directories on `PATH` for `cc`, `gcc`, then `clang`,
+using the `.exe` suffix on Windows. The driver needs C11 and GCC-compatible flags.
+
+Linux and Windows CI set `SLEUTHRE_REQUIRE_CC=1` to require these checks.
+To reproduce the gate in PowerShell, run
+
+```powershell
+$env:SLEUTHRE_REQUIRE_CC = "1"
+cargo test --locked -p re-core --test golden_decompile
+```
 
 ## Updating
 
