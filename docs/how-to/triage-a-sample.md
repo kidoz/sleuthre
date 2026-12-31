@@ -29,7 +29,9 @@ is available from the command line.
 re-cli replay project.slre path/to/original
 ```
 
-Replay checks the saved version and preset settings, verifies the whole-file SHA-256 before
+CLI replay opens a read-only snapshot. If the schema needs migration, open and save the
+project in the desktop app first. Replay checks the saved version and preset settings,
+verifies the whole-file SHA-256 before
 analysis, then runs the recorded preset in a separate project. Raw images reuse the saved
 regions, byte order and entry point. Replay leaves comments, byte edits and the original report
 intact. A match covers the triage report only. It says nothing about changes to functions,

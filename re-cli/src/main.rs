@@ -230,7 +230,7 @@ fn main() -> Result<()> {
         }
         Commands::Replay { project, binary } => {
             use re_core::project::{Project, ReplayOutcome};
-            let replay = Project::load(&project)?.prepare_replay()?;
+            let replay = Project::read_snapshot(&project)?.prepare_replay()?;
             match replay.run(&binary)? {
                 ReplayOutcome::Matched => {
                     println!("Verified. Replay matched the saved triage report.");

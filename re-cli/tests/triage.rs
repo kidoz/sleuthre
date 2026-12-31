@@ -177,6 +177,23 @@ fn pe_preview_recovers_the_win64_argument_and_excludes_unreachable_bytes() {
 }
 
 #[test]
+fn replay_refuses_an_unversioned_database_without_migration() {
+    let path = std::env::temp_dir().join(format!("cli-old-{}.slre", std::process::id()));
+    drop(re_core::db::Database::open(&path).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_re-cli"))
+        .arg("replay")
+        .arg(&path)
+        .arg("unused")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("before reading a snapshot"));
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn replay_verifies_a_saved_snapshot_and_rejects_another_file() {
     use re_core::analysis::pipeline::{AnalysisMode, analyze_binary_with_triage};
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../re-core/tests/fixtures");
@@ -196,8 +213,10 @@ fn replay_verifies_a_saved_snapshot_and_rejects_another_file() {
             .output()
             .unwrap()
     };
+    let before = std::fs::read(&path).unwrap();
     let ok = run(&pe);
     let wrong = run(&dir.join("two-regions.raw"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     std::fs::remove_file(path).unwrap();
     assert!(ok.status.success());
     assert!(String::from_utf8_lossy(&ok.stdout).contains("matched"));

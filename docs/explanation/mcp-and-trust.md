@@ -76,6 +76,13 @@ The Rhai console can read arbitrary files (`open_binary`, `open_archive`, `archi
 `parse_symbol_file`, `import_symbols`) and the plugin runner can push renames and comments. Both
 are intended for analyst-authored code. Only run scripts you trust.
 
+## Snapshot reads and native dependencies
+
+CLI replay, CLI project decompilation and MCP project reads use read-only SQLite
+snapshots. Only the desktop project loader migrates compatible older schemas.
+A project stores the original file identity for replay. A reopened project requires
+an explicitly selected input for debug extraction or replay.
+
 ## Operational guidance
 
 - Open untrusted samples in the GUI or CLI, not in a privileged environment.
