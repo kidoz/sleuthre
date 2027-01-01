@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reuse SQLite statements when saving comments, bookmarks, and tags.
+- Read project annotations, navigation, and review history through accessors in `re-core`. Direct edits now share the project's undo and cache handling.
+- Apply JSONL imports as a single batch. A changed import starts a new undo history. Import counts reflect changed records after combining duplicate keys.
+
+### Fixed
+
+- Report missing rename targets in the console and scripts, and preserve punctuation in inline Rhai expressions.
+- Leave edits, history, and cached pseudocode intact when an import fails. Avoid duplicate tags when addresses use different number formats.
+
 ## [0.8.2] - 2027-01-01
 
 ### Added

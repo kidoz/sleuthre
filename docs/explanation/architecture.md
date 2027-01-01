@@ -68,6 +68,13 @@ checks live in `project/persistence.rs`.
 The command implementation lives in `project/edits.rs`. Review decisions go
 through `review_action`, and `review_history()` exposes the recorded decisions.
 
+Direct JSONL imports update only supplied keys. Merge reviews can also delete
+records. Both validate the complete batch before changing the project, including
+the combined layout when types or overlays change. A changed batch starts a new
+undo history, clears cached pseudocode and advances the edit generation once.
+Failed or unchanged imports preserve history and caches. Import counts report
+changed records after normalizing addresses and combining duplicate keys.
+
 Use `follow_reference(origin, destination)` for a jump and `navigate_to_visit`
 to revisit a zero-based index. The read-only `nav_history()` includes forward
 entries. The current `nav_position()` is one-based, or zero before the first visit.

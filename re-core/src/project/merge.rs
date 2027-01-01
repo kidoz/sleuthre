@@ -1,4 +1,4 @@
-use super::{Project, StructOverlay};
+use super::{ImportStats, Project, StructOverlay};
 use crate::types::CompoundType;
 use crate::{Error, Result};
 use serde_json::Value;
@@ -38,9 +38,9 @@ pub struct MergeResult {
 /// [`Project::import_jsonl`].
 pub fn merge_jsonl_3way(base: &str, left: &str, right: &str) -> Result<MergeResult> {
     let merged = combine(
-        &load(base, false)?,
-        &load(left, false)?,
-        &load(right, false)?,
+        &load(base, RecordMode::Diff)?,
+        &load(left, RecordMode::Diff)?,
+        &load(right, RecordMode::Diff)?,
     );
     let mut lines = BTreeMap::new();
     for ((kind, id), record) in merged.records {
@@ -67,7 +67,14 @@ pub fn merge_jsonl_3way(base: &str, left: &str, right: &str) -> Result<MergeResu
     })
 }
 
-fn load(content: &str, review: bool) -> Result<Records> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordMode {
+    Diff,
+    Review,
+    Import,
+}
+
+fn load(content: &str, mode: RecordMode) -> Result<Records> {
     let mut map = BTreeMap::new();
     for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -87,7 +94,15 @@ fn load(content: &str, review: bool) -> Result<Records> {
             // user edits.
             continue;
         }
-        if review {
+        if mode == RecordMode::Import
+            && !matches!(
+                kind.as_str(),
+                "comment" | "rename" | "bookmark" | "tag" | "overlay" | "type"
+            )
+        {
+            continue;
+        }
+        if mode != RecordMode::Diff {
             validate_record(&mut record).map_err(|e| {
                 crate::Error::Database(format!("merge JSONL line {}: {e}", line_no + 1))
             })?;
@@ -126,7 +141,9 @@ fn load(content: &str, review: bool) -> Result<Records> {
             continue;
         }
         let key = (kind, id);
-        if review && let Some(previous) = map.get(&key) {
+        if mode == RecordMode::Review
+            && let Some(previous) = map.get(&key)
+        {
             if previous != &record {
                 return Err(Error::Database(format!(
                     "Conflicting {} records at {}",
@@ -216,7 +233,7 @@ pub struct MergeReview {
 impl MergeReview {
     pub fn prepare(base: &str, current_export: String, incoming: &str) -> Result<Self> {
         let read = |role, text: &str| {
-            load(text, true).map_err(|e| Error::Database(format!("{role}: {e}")))
+            load(text, RecordMode::Review).map_err(|e| Error::Database(format!("{role}: {e}")))
         };
         let local = read("Current branch", &current_export)?;
         let merged = combine(
@@ -303,23 +320,80 @@ impl MergeReview {
             check_layout(&resolved, project.arch)?;
         }
         let changed = edits.len();
-        for (edit, present) in edits {
-            edit.apply(project, present);
-        }
-        if changed > 0 {
-            // Pre-merge commands contain before-images that no longer describe
-            // this branch. Only a successful, non-empty merge starts new history.
-            project.undo_stack.clear();
-            project.redo_stack.clear();
-            if layout_changed {
-                project.sync_overlay_globals();
-            } else {
-                project.clear_decompilations();
-            }
-            project.mark_edited();
-        }
+        apply_batch(project, edits, layout_changed);
         Ok(changed)
     }
+}
+
+/// Direct imports only update the supplied keys. Read the rest of the layout
+/// for validation only when the import changes a type or overlay.
+pub(super) fn import_records(project: &mut Project, content: &str) -> Result<ImportStats> {
+    let incoming = load(content, RecordMode::Import)?;
+    let mut edits = Vec::new();
+    let mut layout_changed = false;
+    for record in incoming.values() {
+        let edit = Edit::decode(record)?;
+        let changed = match &edit {
+            Edit::Comment(addr, text) => project.comments.get(addr) != Some(text),
+            Edit::Bookmark(addr, note) => project.bookmarks.get(addr) != Some(note),
+            Edit::Rename(addr, name) => project
+                .functions
+                .get_function(*addr)
+                .is_some_and(|f| f.name != *name),
+            Edit::Tag(addr, tag) => !project.has_tag(*addr, tag),
+            Edit::Overlay(overlay) => !project.struct_overlays.contains(overlay),
+            Edit::Type(ty) => project
+                .types
+                .get_type(ty.name())
+                .is_none_or(|old| serde_json::json!(old) != record["definition"]),
+        };
+        if changed {
+            layout_changed |= matches!(edit, Edit::Overlay(_) | Edit::Type(_));
+            edits.push((edit, true));
+        }
+    }
+    if layout_changed {
+        let mut layout = String::new();
+        project.write_layout_jsonl(&mut layout);
+        let local = load(&layout, RecordMode::Review)?;
+        let mut resolved: BTreeMap<_, _> = local.iter().collect();
+        resolved.extend(incoming.iter());
+        check_layout(&resolved, project.arch)?;
+    }
+    Ok(apply_batch(project, edits, layout_changed))
+}
+
+fn apply_batch(
+    project: &mut Project,
+    edits: Vec<(Edit, bool)>,
+    layout_changed: bool,
+) -> ImportStats {
+    let changed = !edits.is_empty();
+
+    let mut stats = ImportStats::default();
+    for (edit, present) in edits {
+        match &edit {
+            Edit::Comment(..) => stats.comments += 1,
+            Edit::Rename(..) => stats.renames += 1,
+            Edit::Bookmark(..) => stats.bookmarks += 1,
+            Edit::Tag(..) => stats.tags += 1,
+            Edit::Overlay(..) => stats.overlays += 1,
+            Edit::Type(..) => stats.types += 1,
+        }
+        edit.apply(project, present);
+    }
+    if changed {
+        // Earlier undo commands can contain stale values after a bulk edit.
+        project.undo_stack.clear();
+        project.redo_stack.clear();
+        if layout_changed {
+            project.sync_overlay_globals();
+        } else {
+            project.clear_decompilations();
+        }
+        project.mark_edited();
+    }
+    stats
 }
 
 fn address(s: &str) -> Option<u64> {
@@ -570,6 +644,28 @@ mod tests {
         assert!(project.comments.is_empty());
         assert!(project.bookmarks.is_empty());
         assert_eq!(project.tags[&16], vec!["new"]);
+    }
+
+    #[test]
+    fn import_checks_new_overlays_against_existing_types_before_editing() {
+        let mut p = Project::new("sample".into(), "sample.bin".into());
+        p.types.add_type(CompoundType::Struct {
+            name: "Packet".into(),
+            size: 4,
+            fields: vec![],
+        });
+        let incoming = r#"{"kind":"bookmark","address":"0x20","note":"inspect"}
+{"kind":"overlay","address":"0x20","type_name":"Packet","count":2,"label":"packets"}"#;
+        let invalid = incoming.replace("0x20", "0xfffffffffffffffe");
+        assert!(p.import_jsonl(&invalid).is_err());
+        assert!(p.bookmarks().is_empty());
+        assert!(p.struct_overlays.is_empty());
+        let stats = p.import_jsonl(incoming).unwrap();
+        assert_eq!((stats.bookmarks, stats.overlays), (1, 1));
+        assert_eq!(p.types.global_variables[&32].name, "packets");
+        let stats = p.import_jsonl(incoming).unwrap();
+        assert_eq!((stats.bookmarks, stats.overlays), (0, 0));
+        assert_eq!(p.struct_overlays.len(), 1);
     }
 
     #[test]
