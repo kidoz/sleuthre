@@ -1,4 +1,5 @@
 pub(crate) mod layouts;
+mod save;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ pub(crate) struct Workspace {
     /// Original active tab while temporarily displaying one view. Never persisted.
     pub focus_origin: Option<Tab>,
     pub pending: Option<Transition>,
+    save: save::SaveState,
     pub saved_generation: u64,
     pub recovery_generation: Option<u64>,
     pub named: bool,
@@ -197,9 +199,12 @@ impl SleuthreApp {
             .is_some_and(|p| p.edit_generation() != self.workspace.saved_generation)
     }
 
-    pub(crate) fn save_project(&mut self, save_as: bool) -> bool {
+    pub(crate) fn save_project(&mut self, save_as: bool) {
+        if self.is_loading() {
+            return;
+        }
         let Some(project) = &self.project else {
-            return false;
+            return;
         };
         let existing = project
             .database_path()
@@ -211,41 +216,8 @@ impl SleuthreApp {
                 .add_filter("Sleuthre Project", &["slre"])
                 .save_file()
         });
-        path.is_some_and(|path| self.save_to(&path))
-    }
-
-    pub(crate) fn save_to(&mut self, path: &Path) -> bool {
-        self.remember_view_address();
-        let Some(project) = &mut self.project else {
-            return false;
-        };
-        let recovery = project
-            .database_path()
-            .filter(|_| !self.workspace.named)
-            .map(Path::to_owned);
-        match project.save(path) {
-            Ok(()) => {
-                self.workspace.saved_generation = project.edit_generation();
-                self.workspace.named = true;
-                self.workspace.recovery_generation = None;
-                self.workspace
-                    .recovery
-                    .retain(|p| Some(p) != recovery.as_ref());
-                self.workspace.remember(path, false);
-                self.store_workspace();
-                self.output.push_str(&format!("Saved {}\n", path.display()));
-                self.add_toast(ToastKind::Success, "Project saved".into());
-                true
-            }
-            Err(error) => {
-                let message = format!(
-                    "Could not save {}: {error}. Try Save Project As with a new filename.",
-                    path.display()
-                );
-                self.output.push_str(&format!("{message}\n"));
-                self.add_toast(ToastKind::Error, message);
-                false
-            }
+        if let Some(path) = path {
+            self.queue_save(save::Destination::Named(path));
         }
     }
 
@@ -260,23 +232,7 @@ impl SleuthreApp {
         {
             return;
         }
-        self.remember_view_address();
-        let Some(project) = &mut self.project else {
-            return;
-        };
-        match project.autosave() {
-            Ok(path) => {
-                if self.workspace.named {
-                    self.workspace.saved_generation = project.edit_generation();
-                } else {
-                    self.workspace.recovery_generation = Some(project.edit_generation());
-                    self.workspace.remember(&path, true);
-                    self.store_workspace();
-                }
-                self.add_toast(ToastKind::Info, format!("Auto-saved to {}", path.display()));
-            }
-            Err(e) => self.add_toast(ToastKind::Error, format!("Auto-save failed: {e}")),
-        }
+        self.queue_save(save::Destination::Auto);
     }
 
     pub(crate) fn request_transition(&mut self, action: Transition) {
@@ -287,7 +243,7 @@ impl SleuthreApp {
 
     pub(crate) fn handle_transition(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.workspace.closing {
-            if !self.has_edits() && self.reanalysis_receiver.is_none() {
+            if !self.has_edits() && self.reanalysis_receiver.is_none() && !self.is_saving() {
                 if self.workspace.preferences_due.is_some() {
                     self.store_workspace();
                 }
@@ -296,6 +252,9 @@ impl SleuthreApp {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request_transition(Transition::Quit);
+        }
+        if self.is_saving() {
+            return;
         }
         let Some(action) = &self.workspace.pending else {
             return;
@@ -336,7 +295,12 @@ impl SleuthreApp {
                 return;
             }
             let (save, discard) = result.inner;
-            if !(discard || save && self.save_project(false)) {
+            if save {
+                self.save_project(false);
+                // Only a successful completion clears the dirty generation.
+                return;
+            }
+            if !discard {
                 return;
             }
         }
@@ -437,6 +401,74 @@ mod tests {
     }
 
     #[test]
+    fn locked_save_keeps_painting_and_defers_quit_until_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("named.slre");
+        let ctx = egui::Context::default();
+        let mut app = edited(dir.path());
+        assert!(app.save_to(&path));
+        app.project
+            .as_mut()
+            .unwrap()
+            .set_comment(1, Some("waiting"));
+        let lock = re_core::db::Database::open(&path).unwrap();
+        lock.begin_transaction().unwrap();
+        app.autosave_project();
+        app.start_queued_save(&ctx);
+        app.request_transition(Transition::Quit);
+        for _ in 0..3 {
+            let frame = draw(&mut app, &ctx, vec![]);
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "Saving project…"
+            )));
+            assert!(app.is_saving());
+            assert!(!app.workspace.closing);
+            assert!(app.workspace.pending.is_some());
+        }
+        lock.rollback_transaction().unwrap();
+        assert!(app.finish_test_save());
+        draw(&mut app, &ctx, vec![]);
+        assert!(app.workspace.closing);
+        assert_eq!(
+            Project::read_snapshot(&path).unwrap().comments()[&1],
+            "waiting"
+        );
+    }
+
+    #[test]
+    fn failed_background_save_keeps_dirty_project_and_switch_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("named.slre");
+        let mut app = edited(dir.path());
+        assert!(app.save_to(&path));
+        let mut other = Project::load(&path).unwrap();
+        other.set_comment(1, Some("external"));
+        other.save(&path).unwrap();
+        app.project.as_mut().unwrap().set_comment(1, Some("local"));
+        app.request_transition(Transition::Load(path.clone()));
+        app.save_project(false);
+        assert!(app.is_saving());
+        assert!(!app.finish_test_save());
+        draw(&mut app, &egui::Context::default(), vec![]);
+        assert!(app.workspace.pending.is_some());
+        assert!(app.has_edits());
+        assert_eq!(app.project.as_ref().unwrap().comments()[&1], "local");
+        assert_eq!(
+            Project::read_snapshot(&path).unwrap().comments()[&1],
+            "external"
+        );
+        let new_path = dir.path().join("copy.slre");
+        assert!(app.save_to(&new_path));
+        assert_eq!(
+            Project::read_snapshot(&new_path).unwrap().comments()[&1],
+            "local"
+        );
+        draw(&mut app, &egui::Context::default(), vec![]);
+        assert!(app.workspace.pending.is_none());
+        assert_eq!(app.project.as_ref().unwrap().comments()[&1], "external");
+    }
+
+    #[test]
     fn idle_autosave_does_not_invalidate_another_session() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("named.slre");
@@ -459,6 +491,7 @@ mod tests {
                 note: "mine".into(),
             });
         app.autosave_project();
+        assert!(!app.finish_test_save());
         assert!(app.has_edits());
         assert_eq!(Project::load(&path).unwrap().bookmarks()[&32], "other");
     }
@@ -471,6 +504,7 @@ mod tests {
         app.workspace.compact = true;
         app.workspace.inspector = true;
         app.autosave_project();
+        assert!(app.finish_test_save());
         assert!(app.has_edits());
         let recovery = app.workspace.recovery[0].clone();
         drop(app);
@@ -517,6 +551,7 @@ mod tests {
             &ctx,
             vec![key(egui::Key::S, egui::Modifiers::COMMAND)],
         );
+        assert!(app.finish_test_save());
         assert!(!app.has_edits());
         assert_eq!(Project::load(&target).unwrap().bookmarks()[&20], "new");
         app.project.as_mut().unwrap().undo();

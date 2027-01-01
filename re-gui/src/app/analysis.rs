@@ -300,7 +300,7 @@ impl SleuthreApp {
     }
 
     pub(crate) fn is_loading(&self) -> bool {
-        self.load_receiver.is_some() || self.reanalysis_receiver.is_some()
+        self.load_receiver.is_some() || self.reanalysis_receiver.is_some() || self.is_saving()
     }
 
     pub(crate) fn install_analysis(&mut self, loaded: LoadedAnalysis) {

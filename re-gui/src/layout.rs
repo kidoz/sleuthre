@@ -218,6 +218,10 @@ impl eframe::App for SleuthreApp {
             self.theme_changed = false;
         }
 
+        if self.saving_frame(ui) {
+            return;
+        }
+
         // Poll background loader
         self.poll_load();
         self.poll_triage_export();
@@ -527,6 +531,7 @@ impl eframe::App for SleuthreApp {
         self.apply_inbound_collab_events();
         self.poll_debugger_op();
         self.handle_transition(&ctx);
+        self.start_queued_save(&ctx);
         // Worker channels can receive peer suggestions or a debugger reply while the UI is idle.
         if self.debugger_pending.is_some()
             || self.collab_broadcaster.is_some()
@@ -737,7 +742,7 @@ impl SleuthreApp {
                 }
                 let has_project = self.project.is_some();
                 if ui
-                    .add_enabled(has_project, egui::Button::new("Save"))
+                    .add_enabled(has_project && !self.is_loading(), egui::Button::new("Save"))
                     .clicked()
                 {
                     self.save_project(false);
@@ -882,7 +887,7 @@ impl SleuthreApp {
                 ] {
                     if ui
                         .add_enabled(
-                            self.project.is_some(),
+                            self.project.is_some() && !self.is_loading(),
                             egui::Button::new(title).shortcut_text(ctx.format_shortcut(&shortcut)),
                         )
                         .clicked()

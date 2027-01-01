@@ -22,10 +22,17 @@ fn worker_load_renders_and_reopens_a_saved_project() {
     assert!(!draw(&mut app, &ctx, 1200.0, vec![]).shapes.is_empty());
     let dir = tempfile::tempdir().unwrap();
     let saved = dir.path().join("worker.slre");
-    let project = app.project.as_mut().unwrap();
-    let count = project.functions.functions.len();
+    let count = app.project.as_ref().unwrap().functions.functions.len();
     assert!(count > 0);
-    project.save_new(&saved).unwrap();
+    assert!(app.save_to(&saved));
+    let address = app.current_address;
+    app.project
+        .as_mut()
+        .unwrap()
+        .set_comment(address, Some("worker edit"));
+    app.save_project(false);
+    assert!(app.finish_test_save());
+    assert!(!app.has_edits());
     drop(app);
     let mut reopened = SleuthreApp::default();
     reopened.set_project(Project::load(&saved).unwrap());
@@ -34,6 +41,10 @@ fn worker_load_renders_and_reopens_a_saved_project() {
         count
     );
     assert!(reopened.triage.is_some());
+    assert_eq!(
+        reopened.project.as_ref().unwrap().comments()[&address],
+        "worker edit"
+    );
     assert!(!draw(&mut reopened, &ctx, 1200.0, vec![]).shapes.is_empty());
 }
 
