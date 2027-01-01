@@ -434,6 +434,28 @@ mod tests {
     }
 
     #[test]
+    fn autosave_defers_for_an_open_editor_without_losing_its_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = edited(dir.path());
+        app.schedule_autosave(&ctx, 0., false);
+        app.comment_address = Some(16);
+        app.comment_input = "draft".into();
+        for time in [300., 310., 329.] {
+            app.schedule_autosave(&ctx, time, false);
+            assert!(!app.is_saving());
+        }
+        app.schedule_autosave(&ctx, 330., false);
+        assert!(app.finish_test_save());
+        assert_eq!(app.comment_address, Some(16));
+        assert_eq!(app.comment_input, "draft");
+        assert_ne!(
+            app.project.as_ref().unwrap().comments().get(&16),
+            Some(&app.comment_input)
+        );
+    }
+
+    #[test]
     fn locked_save_keeps_painting_and_defers_quit_until_commit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("named.slre");

@@ -56,7 +56,9 @@ impl SleuthreApp {
         if self.project.is_none() || self.workspace.closing {
             return;
         }
-        if active {
+        // A pause while composing a comment or filling out a dialog need not
+        // interrupt the editor. The same recovery deadline still applies.
+        if active || self.any_modal_active() || ctx.egui_wants_keyboard_input() {
             self.workspace.idle_after = now + QUIET;
         }
         let due = *self.workspace.autosave_due.get_or_insert(now + INTERVAL);
