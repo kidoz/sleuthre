@@ -96,11 +96,16 @@ memory and processes requests one line at a time.
 ## Checking edit performance
 
 Run `cargo bench --frozen -p re-core --bench analysis -- project/ --sample-size 20 --warm-up-time 1 --measurement-time 3`
-to measure patch and undo together and repeated saves separately. The fixture
-has 4,096 functions in a 64 KiB segment. It uses automatic listing boundaries
-and a temporary SQLite file. Explicit listing overrides still require rebuilding
-the classified ranges. Saves still write a complete snapshot in one transaction
-and reuse SQL statements across rows.
+to measure patch and undo together, repeated saves, and read-only snapshot loads.
+The fixture has 4,096 functions in a 64 KiB segment. The annotated cases add
+a comment, bookmark and tag to each function before timing. Saves still write a
+complete snapshot in one transaction and reuse prepared statements for annotation
+rows. Explicit listing overrides still require rebuilding the classified ranges.
+
+For local comparisons append `--save-baseline before` on the first run and
+`--baseline before` on the second. Use the same hardware, toolchain and fixture
+for both runs. Compare annotated saves against the plain save control and
+record the confidence intervals alongside the point estimates.
 
 For a headless GUI smoke test on a local executable, run `cargo build --frozen --release -p re-cli`
 followed by `SLEUTHRE_TEST_BINARY="$PWD/target/release/re-cli" cargo test --frozen -p re-gui worker_load_renders`.

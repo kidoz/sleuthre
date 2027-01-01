@@ -405,13 +405,10 @@ impl Database {
     }
 
     pub fn set_comment(&self, address: u64, text: &str) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO comments (address, text) VALUES (?1, ?2)",
-                params![as_i64(address), text],
-            )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
+        self.write_row(
+            "INSERT OR REPLACE INTO comments (address, text) VALUES (?1, ?2)",
+            params![as_i64(address), text],
+        )
     }
 
     pub fn load_comments(&self) -> Result<std::collections::HashMap<u64, String>> {
@@ -845,13 +842,10 @@ impl Database {
     // --- Bookmark persistence ---
 
     pub fn save_bookmark(&self, address: u64, note: &str) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO bookmarks (address, note) VALUES (?1, ?2)",
-                params![as_i64(address), note],
-            )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
+        self.write_row(
+            "INSERT OR REPLACE INTO bookmarks (address, note) VALUES (?1, ?2)",
+            params![as_i64(address), note],
+        )
     }
 
     pub fn delete_bookmark(&self, address: u64) -> Result<()> {
@@ -884,13 +878,10 @@ impl Database {
     // --- Tag persistence ---
 
     pub fn save_tag(&self, address: u64, tag: &str) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO tags (address, tag) VALUES (?1, ?2)",
-                params![as_i64(address), tag],
-            )
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        Ok(())
+        self.write_row(
+            "INSERT OR REPLACE INTO tags (address, tag) VALUES (?1, ?2)",
+            params![as_i64(address), tag],
+        )
     }
 
     pub fn load_tags(&self) -> Result<std::collections::BTreeMap<u64, Vec<String>>> {
@@ -1502,6 +1493,43 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].description, "CRC32 table");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn repeated_annotation_writes_survive_rollback_and_retry() {
+        let (db, path) = temp_db();
+        let write = |value: &str| {
+            for address in [0, u64::MAX] {
+                db.set_comment(address, value)?;
+                db.save_bookmark(address, value)?;
+                db.save_tag(address, value)?;
+            }
+            Ok(())
+        };
+        let revision = db.write_revision(None, || write("first")).unwrap();
+        let failed = db.write_revision(Some(&revision), || {
+            db.clear_all()?;
+            write("discard")?;
+            Err(Error::Database("cancel snapshot".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(db.load_comments().unwrap()[&0], "first");
+        assert_eq!(db.load_bookmarks().unwrap()[&u64::MAX], "first");
+        assert_eq!(db.load_tags().unwrap()[&0], ["first"]);
+        db.write_revision(Some(&revision), || {
+            db.clear_all()?;
+            write("revised λ")
+        })
+        .unwrap();
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        for address in [0, u64::MAX] {
+            assert_eq!(reopened.load_comments().unwrap()[&address], "revised λ");
+            assert_eq!(reopened.load_bookmarks().unwrap()[&address], "revised λ");
+            assert_eq!(reopened.load_tags().unwrap()[&address], ["revised λ"]);
+        }
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn bench_histogram(c: &mut Criterion) {
 
 fn bench_project_edits(c: &mut Criterion) {
     use re_core::analysis::functions::Function;
-    use re_core::project::Project;
+    use re_core::project::{Project, UndoCommand};
 
     let mut project = Project::with_arch("bench".into(), "fixture".into(), Architecture::X86_64);
     project.memory_map = fixture_memory();
@@ -128,6 +128,27 @@ fn bench_project_edits(c: &mut Criterion) {
     project.save_new(&path).unwrap();
     c.bench_function("project/save_4096", |b| {
         b.iter(|| project.save(&path).unwrap());
+    });
+    // Keep edit creation outside the timed region. Compare a dense project
+    // with the same functions, segment and SQLite connection as the control.
+    for address in (0x40_0000..0x41_0000).step_by(16) {
+        project.set_comment(address, Some("Check the return value"));
+        project.execute(UndoCommand::SetBookmark {
+            address,
+            before: None,
+            after: Some("Investigate".into()),
+        });
+        project.execute(UndoCommand::AddTag {
+            address,
+            tag: "review".into(),
+        });
+    }
+    project.save(&path).unwrap();
+    c.bench_function("project/save_annotated_4096", |b| {
+        b.iter(|| project.save(&path).unwrap());
+    });
+    c.bench_function("project/read_annotated_4096", |b| {
+        b.iter(|| Project::read_snapshot(&path).unwrap());
     });
     drop(project);
     std::fs::remove_file(path).unwrap();
