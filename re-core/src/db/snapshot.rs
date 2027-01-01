@@ -140,6 +140,11 @@ impl Snapshot<'_> {
             |_, _| Ok(true),
             |x| self.db.save_xref(x),
         )?;
+        if self.create {
+            // SQLite can sort the completed table once per index. The primary
+            // key still enforces uniqueness throughout the initial write.
+            self.db.ensure_xref_indexes()?;
+        }
         self.sync(
             "strings",
             "address, value, length, section_name, encoding",
@@ -372,6 +377,54 @@ mod tests {
     use crate::analysis::xrefs::{Xref, XrefType};
     use crate::loader::{Symbol, SymbolKind};
     use crate::types::SourceLineInfo;
+
+    #[test]
+    fn initial_xref_indexes_commit_and_roll_back_with_the_rows() {
+        let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+        std::fs::File::create_new(&path).unwrap();
+        let db = Database::open_new_snapshot(&path).unwrap();
+        let mut project = Project::new("test".into(), "fixture".into());
+        project.xrefs.add_xref(Xref {
+            from_address: 16,
+            to_address: 32,
+            xref_type: XrefType::Call,
+        });
+        let indexes = || {
+            db.conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='xrefs'
+                     AND name IN ('idx_xrefs_from', 'idx_xrefs_to')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let write = || {
+            Snapshot {
+                db: &db,
+                create: true,
+            }
+            .analysis(&project)
+        };
+        assert_eq!(indexes(), 0);
+        let failed = db.write_revision(None, || {
+            write()?;
+            assert_eq!(indexes(), 2);
+            Err(Error::Database("abort initial save".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(indexes(), 0);
+        assert!(db.load_xrefs().unwrap().is_empty());
+        db.write_revision(None, write).unwrap();
+        assert_eq!(indexes(), 2);
+        drop(db);
+        let reopened = Database::read_only(&path).unwrap();
+        let rows = reopened.load_xrefs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].from_address, rows[0].to_address), (16, 32));
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn one_edit_writes_only_its_row_and_failed_changes_can_be_retried() {

@@ -117,7 +117,7 @@ impl Project {
                 options.mode(0o600);
             }
             options.open(db_path)?;
-            Some(Database::open(db_path)?)
+            Some(Database::open_new_snapshot(db_path)?)
         } else {
             None
         };

@@ -77,6 +77,12 @@ pub struct Database {
     db_path: std::path::PathBuf,
 }
 
+enum OpenMode {
+    CreateOrOpen,
+    Existing,
+    NewSnapshot,
+}
+
 impl Database {
     /// On-disk project schema version. Bump on any non-additive schema change
     /// (additive columns are handled idempotently by `ensure_column`). Stored in
@@ -86,11 +92,17 @@ impl Database {
 
     /// Initialize a database or migrate a compatible legacy schema.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::connect(path, true)
+        Self::connect(path, OpenMode::CreateOrOpen)
     }
 
     pub(crate) fn open_existing(path: &Path) -> Result<Self> {
-        Self::connect(path, false)
+        Self::connect(path, OpenMode::Existing)
+    }
+
+    /// The caller has exclusively created the file. The first snapshot builds
+    /// the secondary xref indexes in its revision transaction.
+    pub(crate) fn open_new_snapshot(path: &Path) -> Result<Self> {
+        Self::connect(path, OpenMode::NewSnapshot)
     }
 
     pub(crate) fn read_only(path: &Path) -> Result<Self> {
@@ -108,10 +120,10 @@ impl Database {
         })
     }
 
-    fn connect(path: &Path, create: bool) -> Result<Self> {
+    fn connect(path: &Path, mode: OpenMode) -> Result<Self> {
         use rusqlite::OpenFlags;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if create {
+        if matches!(mode, OpenMode::CreateOrOpen) {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
         // Resolve directory aliases such as macOS /var before SQLite applies
@@ -155,10 +167,14 @@ impl Database {
                 )));
             }
         }
-        if !create && !has_table("segments")? && !has_table("functions")? {
+        if matches!(mode, OpenMode::Existing) && !has_table("segments")? && !has_table("functions")?
+        {
             return Err(Error::Database("Missing project tables".into()));
         }
         db.init_schema()?;
+        if !matches!(mode, OpenMode::NewSnapshot) {
+            db.ensure_xref_indexes()?;
+        }
         db.commit_transaction()?;
         Ok(db)
     }
@@ -226,8 +242,6 @@ impl Database {
                 xref_type TEXT,
                 PRIMARY KEY (from_address, to_address, xref_type)
             );
-            CREATE INDEX IF NOT EXISTS idx_xrefs_from ON xrefs(from_address);
-            CREATE INDEX IF NOT EXISTS idx_xrefs_to ON xrefs(to_address);
             CREATE TABLE IF NOT EXISTS strings (
                 address INTEGER PRIMARY KEY,
                 value TEXT,
@@ -338,6 +352,15 @@ impl Database {
         self.ensure_column("functions", "calling_convention", "TEXT")?;
         self.ensure_column("functions", "stack_frame_size", "INTEGER")?;
         Ok(())
+    }
+
+    fn ensure_xref_indexes(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_xrefs_from ON xrefs(from_address);
+                 CREATE INDEX IF NOT EXISTS idx_xrefs_to ON xrefs(to_address);",
+            )
+            .map_err(|e| Error::Database(e.to_string()))
     }
 
     /// Add `column` (`<name> <sql-type>`) to `table` if it isn't already there.
