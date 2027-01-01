@@ -388,7 +388,7 @@ fn analyze_loaded_with_bytes(
     project.memory_map = loaded.memory_map;
     project.imports = loaded.imports;
     project.exports = loaded.exports;
-    project.symbols.clone_from(&loaded.symbols);
+    project.symbols = loaded.symbols;
     project.libraries = loaded.libraries;
     project.endianness = loaded.endianness;
     project.binary_format = loaded.format;
@@ -420,7 +420,7 @@ fn analyze_loaded_with_bytes(
             loaded.entry_point,
             loaded.arch,
         );
-        project.functions.apply_symbols(&loaded.symbols);
+        project.functions.apply_symbols(&project.symbols);
     }
 
     // --- PE exception table ---
@@ -594,7 +594,7 @@ fn analyze_loaded_with_bytes(
     let func_count = project.functions.functions.len();
     let import_count = project.imports.len();
     let export_count = project.exports.len();
-    let sym_count = loaded.symbols.len();
+    let sym_count = project.symbols.len();
     let lib_count = project.libraries.len();
 
     let mut summary = format!(

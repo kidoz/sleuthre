@@ -47,8 +47,8 @@ impl StringsManager {
                 continue;
             }
             self.scan_ascii(&segment.data, segment.start, &segment.name);
-            self.scan_utf16le(segment);
-            self.scan_utf16be(segment);
+            self.scan_utf16::<false>(segment);
+            self.scan_utf16::<true>(segment);
         }
         if !self.scan_executable {
             self.scan_macho_cstrings(memory);
@@ -190,104 +190,30 @@ impl StringsManager {
         }
     }
 
-    fn scan_utf16le(&mut self, segment: &crate::memory::MemorySegment) {
-        let data = &segment.data;
-        if data.len() < 2 {
-            return;
-        }
-
-        let mut chars = Vec::new();
-        let mut start_addr = 0u64;
-
-        let mut i = 0;
-        while i + 1 < data.len() {
-            let code_unit = u16::from_le_bytes([data[i], data[i + 1]]);
-
-            if (0x20..=0x7E).contains(&code_unit)
-                || code_unit == 0x09
-                || code_unit == 0x0A
-                || code_unit == 0x0D
-            {
-                if chars.is_empty() {
-                    start_addr = segment.start + i as u64;
-                }
-                chars.push(code_unit);
-            } else {
-                if chars.len() >= self.min_length {
-                    let value = String::from_utf16_lossy(&chars);
-                    self.strings.push(DiscoveredString {
-                        address: start_addr,
-                        value,
-                        length: chars.len(),
-                        section_name: segment.name.clone(),
-                        encoding: StringEncoding::Utf16Le,
-                    });
-                }
-                chars.clear();
+    fn scan_utf16<const BIG_ENDIAN: bool>(&mut self, segment: &crate::memory::MemorySegment) {
+        // Only ASCII code units qualify. Keep the run borrowed until it passes
+        // the length filter, then copy just the low bytes into the result.
+        let low = usize::from(BIG_ENDIAN);
+        let encoding = if BIG_ENDIAN {
+            StringEncoding::Utf16Be
+        } else {
+            StringEncoding::Utf16Le
+        };
+        let (units, _) = segment.data.as_chunks::<2>();
+        let mut start = 0;
+        for run in units.split(|pair| pair[1 - low] != 0 || !Self::is_printable_ascii(pair[low])) {
+            if !run.is_empty() && run.len() >= self.min_length {
+                let bytes = run.iter().map(|pair| pair[low]).collect();
+                let value = String::from_utf8(bytes).expect("filtered printable ASCII");
+                self.strings.push(DiscoveredString {
+                    address: segment.start + (2 * start) as u64,
+                    value,
+                    length: run.len(),
+                    section_name: segment.name.clone(),
+                    encoding,
+                });
             }
-            i += 2;
-        }
-
-        // Flush at end
-        if chars.len() >= self.min_length {
-            let value = String::from_utf16_lossy(&chars);
-            self.strings.push(DiscoveredString {
-                address: start_addr,
-                value,
-                length: chars.len(),
-                section_name: segment.name.clone(),
-                encoding: StringEncoding::Utf16Le,
-            });
-        }
-    }
-
-    fn scan_utf16be(&mut self, segment: &crate::memory::MemorySegment) {
-        let data = &segment.data;
-        if data.len() < 2 {
-            return;
-        }
-
-        let mut chars = Vec::new();
-        let mut start_addr = 0u64;
-
-        let mut i = 0;
-        while i + 1 < data.len() {
-            let code_unit = u16::from_be_bytes([data[i], data[i + 1]]);
-
-            if (0x20..=0x7E).contains(&code_unit)
-                || code_unit == 0x09
-                || code_unit == 0x0A
-                || code_unit == 0x0D
-            {
-                if chars.is_empty() {
-                    start_addr = segment.start + i as u64;
-                }
-                chars.push(code_unit);
-            } else {
-                if chars.len() >= self.min_length {
-                    let value = String::from_utf16_lossy(&chars);
-                    self.strings.push(DiscoveredString {
-                        address: start_addr,
-                        value,
-                        length: chars.len(),
-                        section_name: segment.name.clone(),
-                        encoding: StringEncoding::Utf16Be,
-                    });
-                }
-                chars.clear();
-            }
-            i += 2;
-        }
-
-        if chars.len() >= self.min_length {
-            let value = String::from_utf16_lossy(&chars);
-            self.strings.push(DiscoveredString {
-                address: start_addr,
-                value,
-                length: chars.len(),
-                section_name: segment.name.clone(),
-                encoding: StringEncoding::Utf16Be,
-            });
+            start += run.len() + 1;
         }
     }
 }
@@ -376,6 +302,44 @@ mod tests {
             .collect();
         assert_eq!(ascii.len(), 1);
         assert_eq!(ascii[0].value, "Hi\tthere\n");
+    }
+
+    #[test]
+    fn utf16_filters_short_runs_and_ignores_an_odd_trailing_byte() {
+        for big_endian in [false, true] {
+            let mut data = Vec::new();
+            for unit in [65u16, 0x141, 65, 9, 10, 13, 0, 0, 66, 67, 68, 69] {
+                data.extend(if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                });
+            }
+            data.push(88);
+            let mut manager = StringsManager::default();
+            let segment = make_segment(".data", data);
+            if big_endian {
+                manager.scan_utf16::<true>(&segment);
+            } else {
+                manager.scan_utf16::<false>(&segment);
+            }
+            let encoding = if big_endian {
+                StringEncoding::Utf16Be
+            } else {
+                StringEncoding::Utf16Le
+            };
+            assert_eq!(manager.strings.len(), 2);
+            for (s, (addr, text)) in manager
+                .strings
+                .iter()
+                .zip([(0x1004, "A\t\n\r"), (0x1010, "BCDE")])
+            {
+                assert_eq!(s.address, addr);
+                assert_eq!(s.encoding, encoding);
+                assert_eq!(s.value, text);
+                assert_eq!(s.length, 4);
+            }
+        }
     }
 
     #[test]
