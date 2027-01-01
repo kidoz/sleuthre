@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.8.2-rc.1] - 2027-01-01
+
+### Added
+
+- Lift and render AArch64 NEON register moves, byte fills, bitwise operations, bit selection, byte arithmetic, multiply-accumulate and subtract, min/max, and comparisons in pseudocode.
+- Resolve AArch64 byte-vector page references and infer vector results across separate conditional returns.
+
+### Changed
+
+- Prepare entropy and debugger views on the file-loading worker, skip autosaves when there are no new edits, and reuse prepared database statements when saving snapshots.
+- Use the same symbol importer for scripts and dialogs. Imports require regular UTF-8 files of at most 16 MiB and 250,000 lines. A failed import clears the previous preview.
+- Read project snapshots without migrating the database during CLI replay. CLI and MCP decompilation now apply the same function entry checks.
+- Require Linux and Windows workspace checks before packaging a release.
+
+### Fixed
+
+- Refresh cross-references near memory patches and invalidate affected pseudocode after project edits.
+- Preserve user annotations that coincide with structure overlays when reopening a project.
+- Use the target architecture for type layout and read debug information from the selected original binary during re-analysis.
+- Distinguish signed AArch64 byte comparisons below zero from comparisons at or below zero.
+
 ## [0.8.1] - 2026-12-24
 
 ### Added
