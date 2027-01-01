@@ -18,7 +18,7 @@ fn worker_load_renders_and_reopens_a_saved_project() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(app.project.is_some(), "{}", app.output);
-    assert!(!app.entropy_map.as_ref().unwrap().samples.is_empty());
+    assert!(app.entropy_map.as_ref().unwrap().count > 0);
     assert!(!draw(&mut app, &ctx, 1200.0, vec![]).shapes.is_empty());
     let dir = tempfile::tempdir().unwrap();
     let saved = dir.path().join("worker.slre");
@@ -49,7 +49,7 @@ fn fixture() -> SleuthreApp {
     .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(LoadProgress::Done(Ok(Box::new(
-        crate::app::LoadedAnalysis::new(result, None),
+        crate::app::LoadedAnalysis::new(result, None, &AnalysisCancellation::new()).unwrap(),
     ))))
     .unwrap();
     let mut app = SleuthreApp::default();

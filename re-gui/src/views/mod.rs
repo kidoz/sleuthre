@@ -9,7 +9,7 @@ pub(crate) mod decompiler;
 mod diff;
 mod disassembly;
 pub(crate) mod edit_history;
-mod entropy;
+pub(crate) mod entropy;
 mod exports;
 pub(crate) mod functions;
 mod graph;

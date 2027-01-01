@@ -1872,12 +1872,11 @@ impl SleuthreApp {
                     }
                     NavBandLayer::Entropy => {
                         if let Some(ref emap) = self.entropy_map {
-                            for sample in &emap.samples {
-                                let start_ratio = (sample.address - min_addr) as f32 / total_size;
-                                let size_ratio = (sample.size as f32 / total_size).max(0.001);
-                                let x = rect.min.x + (rect.width() * start_ratio);
-                                let w = (rect.width() * size_ratio).max(1.0);
-                                let norm = (sample.entropy as f32 / 8.0).clamp(0.0, 1.0);
+                            let columns = emap.navigation_columns(rect.width());
+                            let w = rect.width() / columns.len() as f32;
+                            for (i, peak) in columns.enumerate() {
+                                let Some(norm) = peak else { continue };
+                                let x = rect.min.x + w * i as f32;
                                 let color = entropy_nav_color(norm);
                                 let e_rect = egui::Rect::from_min_size(
                                     egui::pos2(x, rect.min.y),

@@ -4,13 +4,14 @@ use super::{
     egui, project_start_address,
 };
 
-use re_core::analysis::{entropy, pipeline::AnalysisResult};
+use crate::views::entropy::EntropyPlot;
+use re_core::analysis::pipeline::AnalysisResult;
 use re_core::debuginfo::unwind::StackUnwinder;
 
 pub(crate) struct LoadedAnalysis {
     analysis: AnalysisResult,
     report: TriageReport,
-    entropy: entropy::EntropyMap,
+    entropy: EntropyPlot,
     unwinder: Option<StackUnwinder>,
 }
 
@@ -18,14 +19,15 @@ impl LoadedAnalysis {
     pub(crate) fn new(
         (analysis, report): (AnalysisResult, TriageReport),
         unwinder: Option<StackUnwinder>,
-    ) -> Self {
-        let entropy = entropy::compute_entropy_map(&analysis.project.memory_map, 256, 256);
-        Self {
+        cancellation: &AnalysisCancellation,
+    ) -> re_core::Result<Self> {
+        let entropy = EntropyPlot::build(&analysis.project.memory_map, cancellation)?;
+        Ok(Self {
             analysis,
             report,
             entropy,
             unwinder,
-        }
+        })
     }
 }
 
@@ -85,7 +87,7 @@ impl SleuthreApp {
                         Ok(loaded)
                     },
                 )?;
-                let loaded = LoadedAnalysis::new(result, unwinder);
+                let loaded = LoadedAnalysis::new(result, unwinder, &worker_cancellation)?;
                 if worker_cancellation.is_cancelled() {
                     return Err(re_core::Error::Analysis("Analysis cancelled".into()));
                 }

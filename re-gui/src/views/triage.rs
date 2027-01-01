@@ -287,7 +287,7 @@ mod tests {
             analyze_binary_with_triage(&fixture, AnalysisMode::QuickTriage, None, |_| {}).unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(LoadProgress::Done(Ok(Box::new(
-            crate::app::LoadedAnalysis::new(result, None),
+            crate::app::LoadedAnalysis::new(result, None, &AnalysisCancellation::new()).unwrap(),
         ))))
         .unwrap();
         let mut app = SleuthreApp::default();

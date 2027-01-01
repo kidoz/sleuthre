@@ -160,7 +160,7 @@ pub(crate) struct SleuthreApp {
     pub(crate) analysis_mode: AnalysisMode,
 
     // Entropy
-    pub(crate) entropy_map: Option<re_core::analysis::entropy::EntropyMap>,
+    pub(crate) entropy_map: Option<crate::views::entropy::EntropyPlot>,
 
     // Re-analysis
     pub(crate) reanalyze_active: bool,
@@ -812,7 +812,6 @@ impl SleuthreApp {
                     .push_str(&format!("Project loaded from '{}'.\n", path.display()));
                 self.disasm = project.disassembler().ok();
                 self.current_address = project_start_address(&project).unwrap_or_default();
-                self.entropy_map = None;
                 self.set_project(project);
                 self.remember_loaded_project(path);
             }
@@ -824,6 +823,7 @@ impl SleuthreApp {
     }
 
     fn set_project(&mut self, mut project: Project) {
+        self.entropy_map = None;
         self.leave_focus();
         self.inference_signatures =
             project.struct_candidates.is_empty() && !project.signature_evidence.is_empty();
