@@ -182,6 +182,7 @@ Resources return `application/json` text. Missing or unopened projects return er
 | Parse failure | `-32700` |
 | Unknown method, tool, or resource | `-32601` |
 | Invalid or missing parameter | `-32602` |
+| Tool or resource data could not be serialized as JSON text | `-32603` |
 | No project loaded | `-32000` |
 | Binary or project could not be opened | `-32001` |
 | Internal analysis or disassembly failure | `-32002` |
