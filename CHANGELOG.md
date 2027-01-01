@@ -2,12 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.4-rc.1] - 2027-01-01
+
 ### Added
 
 - MCP clients can discover paginated resources through `resources/templates/list` and reuse hexadecimal addresses returned by tools. Integer addresses remain supported.
 
 ### Changed
 
+- Allow an open dialog or focused editor to defer autosave for up to 30 seconds. Draft text stays in the editor until the user applies it.
+- Compare stored cross-reference types without allocating a string per row on incremental saves.
 - Build the two SQLite cross-reference lookup indexes after inserting the rows on a project's first save. Both indexes commit with the snapshot. Existing projects keep their indexes and file format.
 
 ### Fixed
