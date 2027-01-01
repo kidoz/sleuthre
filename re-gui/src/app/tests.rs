@@ -1656,7 +1656,7 @@ fn annotations_preview_each_kind_and_open_only_the_selected_destination() {
     p.comments.insert(start, "Read greeting".into());
     p.tags.insert(start, vec!["startup".into()]);
     p.bookmarks.insert(data, "Greeting".into());
-    let history = p.nav_history.clone();
+    let history = p.nav_history().to_vec();
     draw(&mut app, &ctx, 650.0, vec![location_shortcut(egui::Key::A)]);
     assert!(app.annotations.active);
     let frame = draw(&mut app, &ctx, 650.0, vec![press(egui::Key::ArrowDown)]);
@@ -1672,7 +1672,7 @@ fn annotations_preview_each_kind_and_open_only_the_selected_destination() {
     let frame = draw(&mut app, &ctx, 650.0, vec![press(egui::Key::ArrowDown)]);
     assert!(graph_text(&frame, "Open in Hex View").is_some());
     assert_eq!(app.cursor(), start);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
     draw(&mut app, &ctx, 650.0, vec![press(egui::Key::Enter)]);
     assert!(!app.annotations.active);
     assert_eq!(app.active_tab, Tab::HexView);
@@ -1829,7 +1829,7 @@ fn locations_history_revisits_the_selected_occurrence_and_keeps_forward_entries(
     for address in [0x14000100b, 0x140002000, 0x14000100b, 0x140001020] {
         app.jump_to(address);
     }
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     draw(
         &mut app,
         &ctx,
@@ -1846,12 +1846,12 @@ fn locations_history_revisits_the_selected_occurrence_and_keeps_forward_entries(
     assert!(graph_text(&frame, "2 of 5 visits").is_some());
     draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::ArrowDown)]);
     assert_eq!(app.cursor(), 0x140001020);
-    assert_eq!(app.project.as_ref().unwrap().nav_position, 5);
+    assert_eq!(app.project.as_ref().unwrap().nav_position(), 5);
     draw(&mut app, &ctx, 1100.0, vec![press(egui::Key::Enter)]);
     assert!(!app.locations.active);
     assert_eq!(app.cursor(), 0x14000100b);
-    assert_eq!(app.project.as_ref().unwrap().nav_position, 2);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_position(), 2);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
     click(&mut app, &ctx, "→");
     assert_eq!(app.cursor(), 0x140002000);
     click(&mut app, &ctx, "←");
@@ -1944,7 +1944,7 @@ fn locations_history_can_bookmark_a_preview_without_navigating() {
     assert_eq!(app.cursor(), 0x140002000);
     let p = app.project.as_mut().unwrap();
     assert!(!p.bookmarks.contains_key(&origin));
-    assert_eq!(p.nav_history, [origin, 0x140002000]);
+    assert_eq!(p.nav_history(), [origin, 0x140002000]);
     p.undo().unwrap();
     assert_eq!(p.bookmarks[&origin], "Saved visit");
 }
@@ -2448,7 +2448,7 @@ fn arrange_tab_swap_keeps_whole_groups_and_focus_without_closing_tabs() {
     app.focus_or_open_tab(Tab::Exports);
     app.focus_or_open_tab(Tab::EditHistory);
     let cursor = app.cursor();
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     let groups = |app: &SleuthreApp| {
         app.dock_state
             .iter_leaves()
@@ -2472,7 +2472,7 @@ fn arrange_tab_swap_keeps_whole_groups_and_focus_without_closing_tabs() {
     assert_eq!(app.workspace.closed_views.len(), 1);
     assert_eq!(app.workspace.closed_views[0].tab, Tab::HexView);
     assert_eq!(app.cursor(), cursor);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
 }
 
 #[test]
@@ -2647,7 +2647,7 @@ fn arrange_tab_split_pinned_background_tab_and_restore_layout() {
     close_view(&mut app, &ctx, Tab::HexView);
     app.focus_or_open_tab(Tab::EditHistory);
     let cursor = app.cursor();
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     tab_click(&mut app, &ctx, Tab::Strings, egui::PointerButton::Secondary);
     click(&mut app, &ctx, "Split Right");
     draw(&mut app, &ctx, 800.0, vec![]);
@@ -2666,7 +2666,7 @@ fn arrange_tab_split_pinned_background_tab_and_restore_layout() {
     assert_eq!(app.workspace.closed_views.len(), 1);
     assert_eq!(app.workspace.closed_views[0].tab, Tab::HexView);
     assert_eq!(app.cursor(), cursor);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
     app.store_workspace();
     let mut restored = fixture();
     restored.restore_workspace(file);
@@ -2801,7 +2801,7 @@ fn close_tabs_other_uses_clicked_tab_preserves_pins_and_reopens_in_order() {
     let ctx = egui::Context::default();
     let mut app = switcher_fixture(&ctx);
     let cursor = app.cursor();
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     let order = |app: &SleuthreApp| {
         app.dock_state
             .iter_all_tabs()
@@ -2822,7 +2822,7 @@ fn close_tabs_other_uses_clicked_tab_preserves_pins_and_reopens_in_order() {
     assert_eq!(order(&app), original);
     assert!(app.workspace.layouts.is_pinned(Tab::HexView));
     assert_eq!(app.cursor(), cursor);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
 }
 
 #[test]
@@ -3058,11 +3058,11 @@ fn reopen_view_preserves_tab_order_hex_selection_and_list_navigation() {
     close_view(&mut app, &ctx, Tab::HexView);
     close_view(&mut app, &ctx, Tab::Strings);
     app.jump_to(addr + 11);
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     reopen_key(&mut app, &ctx);
     assert_eq!(app.active_tab, Tab::Strings);
     assert_eq!(app.cursor(), addr + 11);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
     reopen_key(&mut app, &ctx);
     assert_eq!(app.active_tab, Tab::HexView);
     assert_eq!(app.cursor(), addr);
@@ -3179,7 +3179,7 @@ fn view_switcher_quick_taps_toggle_recent_views_and_skip_closed_tabs() {
     let ctx = egui::Context::default();
     let mut app = switcher_fixture(&ctx);
     let cursor = app.cursor();
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     let order: Vec<_> = app.dock_state.iter_all_tabs().map(|(_, t)| *t).collect();
     for expected in [Tab::HexView, Tab::EditHistory] {
         draw(
@@ -3209,7 +3209,7 @@ fn view_switcher_quick_taps_toggle_recent_views_and_skip_closed_tabs() {
     assert_eq!(app.active_tab, Tab::Strings);
     assert!(app.dock_state.find_tab(&Tab::HexView).is_none());
     assert_eq!(app.cursor(), cursor);
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
 }
 
 #[test]
@@ -3577,7 +3577,7 @@ fn layout_history_menu_and_palette_keep_edits_and_navigation_intact() {
     let cursor = app.cursor();
     let project = app.project.as_ref().unwrap();
     let generation = project.edit_generation();
-    let history = project.nav_history.clone();
+    let history = project.nav_history().to_vec();
     let edits = project.applied_edits().len();
     click(&mut app, &ctx, "Layout  ·  Default  ▾");
     click(&mut app, &ctx, "Undo Layout Change");
@@ -3593,7 +3593,7 @@ fn layout_history_menu_and_palette_keep_edits_and_navigation_intact() {
     assert_eq!(app.active_tab, Tab::Disassembly);
     assert_eq!(app.cursor(), cursor);
     let project = app.project.as_ref().unwrap();
-    assert_eq!(project.nav_history, history);
+    assert_eq!(project.nav_history(), history);
     assert_eq!(project.edit_generation(), generation);
     assert_eq!(project.applied_edits().len(), edits);
     app.workspace.layouts.toggle_pin(Tab::Strings);
@@ -4405,13 +4405,13 @@ fn graph_row_selects_exact_instruction_then_follows_reference() {
             _ => None,
         })
         .expect("call inside first block");
-    let history = app.project.as_ref().unwrap().nav_history.clone();
+    let history = app.project.as_ref().unwrap().nav_history().to_vec();
     click_at(&mut app, &ctx, width, call);
     let frame = draw(&mut app, &ctx, width, vec![]);
     assert_eq!(app.cursor(), 0x14000100b);
     assert_eq!(app.current_address, 0x140001000);
     assert_eq!(app.cfg_target, Some(0x140001000));
-    assert_eq!(app.project.as_ref().unwrap().nav_history, history);
+    assert_eq!(app.project.as_ref().unwrap().nav_history(), history);
     assert!(
         frame
             .shapes

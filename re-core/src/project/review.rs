@@ -35,6 +35,11 @@ impl Project {
             .map_err(|e| Error::Database(format!("Invalid pending actions: {e}")))
     }
 
+    /// Decisions in resolution order, including their original proposals.
+    pub fn review_history(&self) -> &[ReviewedAction] {
+        &self.review_history
+    }
+
     pub fn pending_actions(&self) -> &[PendingAction] {
         &self.pending_actions
     }

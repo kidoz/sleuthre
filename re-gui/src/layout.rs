@@ -758,7 +758,7 @@ impl SleuthreApp {
                 }
                 if ui
                     .add_enabled(
-                        self.project.as_ref().is_some_and(|p| p.nav_position > 1),
+                        self.project.as_ref().is_some_and(|p| p.nav_position() > 1),
                         egui::Button::new("←"),
                     )
                     .on_hover_text("Back · Alt+Left")
@@ -773,7 +773,7 @@ impl SleuthreApp {
                     .add_enabled(
                         self.project
                             .as_ref()
-                            .is_some_and(|p| p.nav_position < p.nav_history.len()),
+                            .is_some_and(|p| p.nav_position() < p.nav_history().len()),
                         egui::Button::new("→"),
                     )
                     .on_hover_text("Forward · Alt+Right")

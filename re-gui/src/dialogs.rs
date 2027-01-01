@@ -523,9 +523,9 @@ impl SleuthreApp {
                             })
                         });
                     }
-                    if !project.review_history.is_empty() {
+                    if !project.review_history().is_empty() {
                         ui.heading("Review history");
-                        for record in project.review_history.iter().rev() {
+                        for record in project.review_history().iter().rev() {
                             ui.group(|ui| {
                                 ui.strong(match record.decision {
                                     ReviewDecision::Accepted => "Accepted",
@@ -560,7 +560,7 @@ impl SleuthreApp {
             Ok(change) => {
                 self.output.push_str(&format!("{change}\n"));
                 if decision == ReviewDecision::Accepted {
-                    if project.review_history.last().is_some_and(|record| {
+                    if project.review_history().last().is_some_and(|record| {
                         matches!(record.proposal.origin, ProposalOrigin::Peer(_))
                     }) {
                         self.last_published_undo_idx = project.applied_edits().len();

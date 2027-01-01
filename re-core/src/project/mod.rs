@@ -170,7 +170,7 @@ pub struct Project {
     pub constants: ConstantScanner,
     pub comments: HashMap<u64, String>,
     pending_actions: Vec<PendingAction>,
-    pub review_history: Vec<ReviewedAction>,
+    review_history: Vec<ReviewedAction>,
     db: Option<Database>,
     saved_revision: Option<String>,
     edit_generation: u64,
@@ -184,8 +184,8 @@ pub struct Project {
     decompilation_cache: HashMap<u64, crate::il::hlil::DecompiledCode>,
     /// Dependency graph for surgical decompile-cache invalidation.
     cache_deps: CacheDependencyGraph,
-    pub nav_history: Vec<u64>,
-    pub nav_position: usize,
+    nav_history: Vec<u64>,
+    nav_position: usize,
     undo_stack: Vec<UndoCommand>,
     redo_stack: Vec<UndoCommand>,
     pub type_libs: TypeLibraryManager,
@@ -706,6 +706,26 @@ impl Project {
             }
         }
         set.into_iter().collect()
+    }
+
+    /// Visits in chronological order, including forward history.
+    pub fn nav_history(&self) -> &[u64] {
+        &self.nav_history
+    }
+
+    /// One-based position of the current visit, or zero for an empty history.
+    pub fn nav_position(&self) -> usize {
+        self.nav_position
+    }
+
+    /// Record a reference jump, retaining its origin for back navigation.
+    pub fn follow_reference(&mut self, origin: u64, destination: u64) {
+        if self.nav_history[..self.nav_position].last() != Some(&origin) {
+            self.navigate_to(origin);
+        }
+        if destination != origin {
+            self.navigate_to(destination);
+        }
     }
 
     pub fn navigate_to(&mut self, address: u64) {
@@ -1474,6 +1494,22 @@ mod tests {
             stack_frame_size: 0,
         });
         p
+    }
+
+    #[test]
+    fn reference_jumps_preserve_history_until_a_new_destination_is_chosen() {
+        let mut p = test_project();
+        let generation = p.edit_generation();
+        p.follow_reference(10, 20);
+        p.follow_reference(20, 30);
+        assert_eq!(p.navigate_back(), Some(20));
+        p.follow_reference(20, 20);
+        assert_eq!(p.nav_history(), &[10, 20, 30]);
+        assert_eq!(p.nav_position(), 2);
+        p.follow_reference(25, 40);
+        assert_eq!(p.nav_history(), &[10, 20, 25, 40]);
+        assert_eq!(p.navigate_back(), Some(25));
+        assert_eq!(p.edit_generation(), generation);
     }
 
     #[test]
