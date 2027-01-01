@@ -116,8 +116,9 @@ generation and recent files only on success. A recovery save still requires
 Save As. On failure the project returns with its edits and undo history intact.
 
 Autosave uses egui's monotonic clock. After five minutes it waits for two
-seconds without input, with a maximum input delay of 30 seconds. A manual
-save or pending project transition takes priority. A successful save starts a
+seconds without input. Open dialogs and focused editors also count as active.
+The maximum delay for input or focus is 30 seconds. A manual save or
+pending project transition takes priority. A successful save starts a
 new interval. The worker still has exclusive access while it writes, so
 large initial saves can pause editing longer than subsequent saves.
 
@@ -144,7 +145,10 @@ arrive. It builds the two secondary indexes on source and destination addresses
 after the inserts, inside the same revision transaction. A rollback removes
 the new indexes along with the rows. Opening an existing project for editing
 still creates any missing indexes during schema initialization. Subsequent
-saves maintain the indexes incrementally.
+saves maintain the indexes incrementally. The database adapter in
+`db/xrefs.rs` borrows the stored type name and compares compact enum values
+without copying a string per edge. An unknown legacy name still loads as
+a call, but remains distinct during comparison so a resave normalizes it.
 
 Mapped bytes use SQLite incremental BLOB I/O. Saves compare existing segments in
 64 KiB blocks and write only blocks that differ. A save still reads the full
@@ -165,6 +169,22 @@ reopens the file and checks the edited comments and table counts. The manual
 runs the database regression tests and the `dense`, `snapshots` and `xrefs` cases on
 Linux, Windows and macOS. Compare revisions on the same OS, filesystem and
 toolchain. Hosted runner timings are observations and have no pass threshold.
+
+The workflow compares against a baseline ref (default `v0.8.3`) using the
+same benchmark source in both checkouts. It alternates which executable runs
+first over five pairs. For each operation it reports the median of the per-run
+medians and the percentage change. Positive changes indicate slower saves.
+
+For a local comparison, pass two separate workspaces with identical
+`re-core/benches/large_inputs.rs` files, or two prebuilt benchmark paths.
+
+```sh
+python3 .github/scripts/compare_saves.py ../baseline . --pairs 5
+```
+
+By default the comparison reports timings and fails on missing samples,
+invalid measurements or a failed reopen. On controlled hardware,
+`--max-regression PERCENT` also fails when an operation exceeds that limit.
 
 To isolate the cross-reference cost, run
 `cargo bench --frozen -p re-core --bench large_inputs -- xrefs`. The fixture
