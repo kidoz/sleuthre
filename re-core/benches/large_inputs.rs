@@ -79,14 +79,64 @@ fn snapshots() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn dense() {
+    use re_core::analysis::functions::Function;
+    use re_core::project::UndoCommand;
+
+    let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+    let mut project = Project::new("bench".into(), "fixture".into());
+    project.memory_map = fixture(vec![0x90; 65536]);
+    for address in (BASE..BASE + 65536).step_by(16) {
+        project.functions.add_function(Function {
+            name: format!("fn_{address:x}"),
+            start_address: address,
+            end_address: Some(address + 16),
+            calling_convention: Default::default(),
+            stack_frame_size: 0,
+        });
+        project.set_comment(address, Some("Check the return value"));
+        project.execute(UndoCommand::AddBookmark {
+            address,
+            note: "Investigate".into(),
+        });
+        project.execute(UndoCommand::AddTag {
+            address,
+            tag: "review".into(),
+        });
+    }
+    project.save_new(&path).unwrap();
+    for index in 0..10 {
+        project.set_comment(BASE + index * 16, Some("Reviewed"));
+        let start = Instant::now();
+        project.save(&path).unwrap();
+        println!("dense_save {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+    }
+    drop(project);
+    let read = Project::read_snapshot(&path).unwrap();
+    assert_eq!(read.functions.functions.len(), 4096);
+    assert_eq!(read.comments().len(), 4096);
+    assert_eq!(
+        read.comments()
+            .values()
+            .filter(|v| *v == "Reviewed")
+            .count(),
+        10
+    );
+    assert_eq!(read.bookmarks().len(), 4096);
+    assert_eq!(read.tags().len(), 4096);
+    drop(read);
+    std::fs::remove_file(path).unwrap();
+}
+
 fn main() {
     for case in std::env::args().skip(1) {
         match case.as_str() {
             "strings" => strings(),
             "entropy" => entropy(),
             "snapshots" => snapshots(),
+            "dense" => dense(),
             "--bench" | "--test" => (),
-            _ => panic!("Expected strings, entropy or snapshots"),
+            _ => panic!("Expected strings, entropy, snapshots or dense"),
         }
     }
 }
