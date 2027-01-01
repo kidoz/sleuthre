@@ -1,0 +1,92 @@
+//! Run each case in a fresh process to measure peak resident memory separately.
+use re_core::analysis::{entropy::compute_entropy_map, strings::StringsManager};
+use re_core::memory::{MemoryMap, MemorySegment, Permissions};
+use re_core::project::Project;
+use std::time::Instant;
+
+const SIZE: usize = 32 * 1024 * 1024;
+const BASE: u64 = 0x400000;
+
+fn fixture(data: Vec<u8>) -> MemoryMap {
+    let mut memory = MemoryMap::default();
+    memory
+        .add_segment(MemorySegment {
+            name: ".data".into(),
+            start: BASE,
+            size: data.len() as u64,
+            data,
+            permissions: Permissions::READ,
+        })
+        .unwrap();
+    memory
+}
+
+fn strings() {
+    let memory = fixture([b'A', 0].repeat(SIZE / 2));
+    let mut strings = StringsManager::default();
+    let start = Instant::now();
+    strings.scan_memory(&memory);
+    let elapsed = start.elapsed();
+    assert_eq!(strings.strings.len(), 1);
+    let string = &strings.strings[0];
+    assert_eq!(string.address, BASE);
+    assert_eq!(string.value.len(), SIZE / 2);
+    assert!(string.value.bytes().all(|b| b == b'A'));
+    println!("strings {:.3} ms", elapsed.as_secs_f64() * 1000.);
+}
+
+fn entropy() {
+    let memory = fixture((0..SIZE).map(|i| i as u8).collect());
+    let start = Instant::now();
+    let map = compute_entropy_map(&memory, 256, 256);
+    let elapsed = start.elapsed();
+    assert_eq!(map.samples.len(), SIZE / 256);
+    assert!(map.samples.iter().all(|s| s.entropy == 8.));
+    println!("entropy {:.3} ms", elapsed.as_secs_f64() * 1000.);
+}
+
+fn snapshots() {
+    let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+    let mut project = Project::new("bench".into(), "fixture".into());
+    project.memory_map = fixture(vec![0x55; SIZE]);
+    project.save_new(&path).unwrap();
+    for index in 0..5 {
+        project.set_comment(BASE + index, Some("review"));
+        let start = Instant::now();
+        project.save(&path).unwrap();
+        println!(
+            "comment_save {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    for index in 0..5 {
+        project
+            .memory_map
+            .write_data(BASE + 65535 + index, &[0x77])
+            .unwrap();
+        let start = Instant::now();
+        project.save(&path).unwrap();
+        println!("patch_save {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+    }
+    drop(project);
+    let read = Project::read_snapshot(&path).unwrap();
+    assert_eq!(read.comments().len(), 5);
+    assert_eq!(
+        read.memory_map.get_data(BASE + 65534, 7).unwrap(),
+        [0x55, 0x77, 0x77, 0x77, 0x77, 0x77, 0x55]
+    );
+    drop(read);
+    std::fs::remove_file(path).unwrap();
+}
+
+fn main() {
+    for case in std::env::args().skip(1) {
+        match case.as_str() {
+            "strings" => strings(),
+            "entropy" => entropy(),
+            "snapshots" => snapshots(),
+            "--bench" | "--test" => (),
+            _ => panic!("Expected strings, entropy or snapshots"),
+        }
+    }
+}

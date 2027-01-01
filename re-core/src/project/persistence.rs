@@ -131,7 +131,7 @@ impl Project {
             self.saved_revision.as_deref()
         };
         let revision = db.write_revision(expected, || {
-            db.clear_all()?;
+            db.clear_analysis()?;
             db.set_metadata(
                 "pending_actions",
                 &serde_json::to_string(&self.pending_actions)
@@ -147,9 +147,7 @@ impl Project {
                 db.set_metadata("view_address", &address.to_string())?;
             }
 
-            for seg in &self.memory_map.segments {
-                db.save_segment(seg)?;
-            }
+            db.sync_segments(&self.memory_map.segments)?;
             for func in self.functions.functions.values() {
                 db.save_function(func)?;
             }

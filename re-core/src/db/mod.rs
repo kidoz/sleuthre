@@ -1,3 +1,5 @@
+mod segments;
+
 use crate::Result;
 use crate::analysis::constants::DiscoveredConstant;
 use crate::analysis::functions::Function;
@@ -5,7 +7,7 @@ use crate::analysis::strings::{DiscoveredString, StringEncoding};
 use crate::analysis::xrefs::{Xref, XrefType};
 use crate::error::Error;
 use crate::loader::{Export, Import, Symbol, SymbolKind};
-use crate::memory::{MemorySegment, Permissions};
+use crate::memory::MemorySegment;
 use crate::types::{
     CompoundType, FunctionSignature, SourceLineInfo, TypeAnnotation, TypeRef, VariableInfo,
 };
@@ -358,7 +360,8 @@ impl Database {
         self.load_segments_with_budget(crate::loader::MAX_TOTAL_SEGMENT_SIZE)
     }
 
-    fn load_segments_with_budget(&self, mut remaining: u64) -> Result<Vec<MemorySegment>> {
+    fn load_segments_with_budget(&self, budget: u64) -> Result<Vec<MemorySegment>> {
+        let mut remaining = budget;
         // Check the lengths in SQLite before copying any BLOB into Rust.
         // Project::load holds a read transaction across both queries.
         let mut lengths = self
@@ -380,28 +383,8 @@ impl Database {
             })?;
         }
 
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, start, size, data, permissions FROM segments ORDER BY start")
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let bits: u8 = row.get(4)?;
-                Ok(MemorySegment {
-                    name: row.get(0)?,
-                    start: col_u64(row, 1)?,
-                    size: col_u64(row, 2)?,
-                    data: row.get(3)?,
-                    permissions: Permissions::from_bits_truncate(bits),
-                })
-            })
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-
-        let mut segments = Vec::new();
-        for row in rows {
-            segments.push(row.map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?);
-        }
-        Ok(segments)
+        self.read_segment_blobs(budget)
+            .map_err(|e| Error::Database(e.to_string()))
     }
 
     pub fn set_comment(&self, address: u64, text: &str) -> Result<()> {
@@ -598,9 +581,15 @@ impl Database {
     /// prevent stale rows from accumulating.
     pub fn clear_all(&self) -> Result<()> {
         self.conn
+            .execute("DELETE FROM segments", [])
+            .map_err(|e| Error::Database(e.to_string()))?;
+        self.clear_analysis()
+    }
+
+    pub(crate) fn clear_analysis(&self) -> Result<()> {
+        self.conn
             .execute_batch(
-                "DELETE FROM segments;
-                 DELETE FROM functions;
+                "DELETE FROM functions;
                  DELETE FROM comments;
                  DELETE FROM xrefs;
                  DELETE FROM strings;
@@ -1410,7 +1399,7 @@ mod tests {
                 name: "sample".into(),
                 size: 4,
                 data: vec![0; 4],
-                permissions: Permissions::READ,
+                permissions: crate::memory::Permissions::READ,
             })
             .unwrap();
         }

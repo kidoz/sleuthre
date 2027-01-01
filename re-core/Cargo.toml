@@ -16,7 +16,7 @@ log = { workspace = true }
 goblin = { workspace = true }
 bitflags = { workspace = true }
 capstone = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["blob"] }
 petgraph = { workspace = true }
 uuid = { workspace = true }
 gimli = { workspace = true }
@@ -36,4 +36,8 @@ gimli = { workspace = true, features = ["read", "write"] }
 
 [[bench]]
 name = "analysis"
+harness = false
+
+[[bench]]
+name = "large_inputs"
 harness = false
