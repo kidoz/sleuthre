@@ -13,12 +13,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: Record revision and toolchain
         run: |
           git rev-parse HEAD
@@ -27,3 +30,56 @@ jobs:
         run: cargo test --locked -p re-core --lib db::snapshot
       - name: Measure and reopen edited projects
         run: cargo bench --locked -p re-core --bench large_inputs -- dense snapshots
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev pkg-config
+      - name: Verify upgrade and interrupted save recovery
+        run: cargo test --locked -p re-core --test snapshot_compatibility
+      - name: Exercise desktop save and reopen
+        run: cargo test --locked -p re-gui -- workspace::tests worker_load_renders
+      - name: Build native candidate
+        run: cargo build --locked --release --workspace
+      - name: Round-trip the Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/re-gui.exe,target/release/re-mcp.exe,target/release/re-cli.exe -DestinationPath target/candidate.zip
+          Expand-Archive target/candidate.zip -DestinationPath target/candidate
+      - name: Round-trip the Unix release archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p target/candidate
+          if [ "$RUNNER_OS" = macOS ]; then
+            tar czf target/candidate.tar.gz -C target/release re-gui
+          else
+            tar czf target/candidate.tar.gz -C target/release re-gui re-cli re-mcp
+          fi
+          tar xzf target/candidate.tar.gz -C target/candidate
+          test -x target/candidate/re-gui
+          cmp target/release/re-gui target/candidate/re-gui
+      - name: Check CLI, MCP and project compatibility
+        shell: bash
+        run: |
+          bins=target/candidate
+          if [ "$RUNNER_OS" = macOS ]; then bins=target/release; fi
+          version=$(cargo metadata --locked --format-version 1 --no-deps | python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "re-core"))')
+          python .github/scripts/check_candidate.py "$bins" "$version"
+      - name: Verify the packaged Windows desktop opens
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process target/candidate/re-gui.exe -NoNewWindow -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop exited during startup" }
+            } while ($app.MainWindowTitle -notlike 'Sleuthre*' -and (Get-Date) -lt $deadline)
+            if ($app.MainWindowTitle -notlike 'Sleuthre*' -or !$app.Responding) { throw "No responsive desktop window" }
+          } finally {
+            if (!$app.HasExited) { $null = $app.CloseMainWindow() }
+          }
+          if (!$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw "Desktop failed to close cleanly" }

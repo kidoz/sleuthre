@@ -115,6 +115,12 @@ progress and defers editing, project switches and exit. It updates the saved
 generation and recent files only on success. A recovery save still requires
 Save As. On failure the project returns with its edits and undo history intact.
 
+Autosave uses egui's monotonic clock. After five minutes it waits for two
+seconds without input, with a maximum input delay of 30 seconds. A manual
+save or pending project transition takes priority. A successful save starts a
+new interval. The worker still has exclusive access while it writes, so
+large initial saves can pause editing longer than subsequent saves.
+
 MCP and CLI run analysis synchronously in their own process. The MCP server keeps one project in
 memory and processes requests one line at a time.
 
@@ -152,6 +158,16 @@ reopens the file and checks the edited comments and table counts. The manual
 runs the database regression tests and the `dense` and `snapshots` cases on
 Linux, Windows and macOS. Compare revisions on the same OS, filesystem and
 toolchain. Hosted runner timings are observations and have no pass threshold.
+
+The same workflow checks a project written by 0.8.2 and recovers a SQLite
+transaction interrupted in a child process. It also builds and extracts the
+release archives, compares CLI and MCP output after a project round trip and
+checks that the Windows GUI opens and closes cleanly. The macOS archive only
+contains the GUI, so the CLI and MCP checks use its build directory.
+Run the local check from the repository root with
+`python3 .github/scripts/check_candidate.py target/release VERSION`, replacing
+`VERSION` with the workspace version. Native Windows verification uses the
+Windows runner's default MSVC toolchain.
 
 ## Checking large inputs
 
