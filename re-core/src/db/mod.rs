@@ -1,4 +1,5 @@
 mod segments;
+mod snapshot;
 
 use crate::Result;
 use crate::analysis::constants::DiscoveredConstant;
@@ -28,6 +29,47 @@ fn as_i64(v: u64) -> i64 {
 #[inline]
 fn col_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
     Ok(row.get::<_, i64>(idx)? as u64)
+}
+
+fn xref_name(value: XrefType) -> &'static str {
+    match value {
+        XrefType::Call => "Call",
+        XrefType::Jump => "Jump",
+        XrefType::DataRead => "DataRead",
+        XrefType::DataWrite => "DataWrite",
+        XrefType::StringRef => "StringRef",
+    }
+}
+
+fn encoding_name(value: StringEncoding) -> &'static str {
+    match value {
+        StringEncoding::Ascii => "Ascii",
+        StringEncoding::Utf16Le => "Utf16Le",
+        StringEncoding::Utf16Be => "Utf16Be",
+    }
+}
+
+fn symbol_kind(value: SymbolKind) -> &'static str {
+    match value {
+        SymbolKind::Function => "Function",
+        SymbolKind::Object => "Object",
+        SymbolKind::Other => "Other",
+    }
+}
+
+fn profile_fields(profile: &crate::project::DebugProfile) -> Result<(&'static str, String)> {
+    use crate::project::DebugTransport;
+    let transport = match profile.transport {
+        DebugTransport::GdbRemote => "GdbRemote",
+        DebugTransport::LocalLaunch => "LocalLaunch",
+    };
+    // Honour the "don't persist arguments" flag — args may carry secrets.
+    let args_json = if profile.save_args {
+        serde_json::to_string(&profile.args).map_err(|e| Error::Database(e.to_string()))?
+    } else {
+        "[]".to_string()
+    };
+    Ok((transport, args_json))
 }
 
 pub struct Database {
@@ -128,21 +170,23 @@ impl Database {
         write: impl FnOnce() -> Result<()>,
     ) -> Result<String> {
         let revision = uuid::Uuid::new_v4().to_string();
-        self.begin_transaction()?;
-        let result = (|| {
-            if self.get_metadata("revision")?.as_deref() != expected {
-                return Err(Error::Database(
-                    "Project changed on disk; reopen it or save a separate copy".into(),
-                ));
-            }
-            write()?;
-            self.set_metadata("revision", &revision)?;
-            self.commit_transaction()
-        })();
-        if let Err(e) = result {
-            let _ = self.rollback_transaction();
-            return Err(e);
+        // A background worker may unwind and return this connection to the UI.
+        // The guard rolls back on ordinary errors and on unwind.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| Error::Database(e.to_string()))?;
+        if self.get_metadata("revision")?.as_deref() != expected {
+            return Err(Error::Database(
+                "Project changed on disk; reopen it or save a separate copy".into(),
+            ));
         }
+        write()?;
+        self.set_metadata("revision", &revision)?;
+        transaction
+            .commit()
+            .map_err(|e| Error::Database(e.to_string()))?;
         Ok(revision)
     }
 
@@ -328,11 +372,17 @@ impl Database {
     pub fn set_metadata(&self, key: &str, value: &str) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                 WHERE metadata.value IS NOT excluded.value",
                 params![key, value],
             )
             .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub(crate) fn clear_view_address(&self) -> Result<()> {
+        self.write_row("DELETE FROM metadata WHERE key='view_address'", [])
     }
 
     /// Read a `metadata` value, or `None` if the key is absent.
@@ -487,13 +537,7 @@ impl Database {
     }
 
     pub fn save_xref(&self, xref: &Xref) -> Result<()> {
-        let type_str = match xref.xref_type {
-            XrefType::Call => "Call",
-            XrefType::Jump => "Jump",
-            XrefType::DataRead => "DataRead",
-            XrefType::DataWrite => "DataWrite",
-            XrefType::StringRef => "StringRef",
-        };
+        let type_str = xref_name(xref.xref_type);
         self.write_row(
                 "INSERT OR REPLACE INTO xrefs (from_address, to_address, xref_type) VALUES (?1, ?2, ?3)",
                 params![as_i64(xref.from_address), as_i64(xref.to_address), type_str],
@@ -532,11 +576,7 @@ impl Database {
     }
 
     pub fn save_string(&self, s: &DiscoveredString) -> Result<()> {
-        let enc = match s.encoding {
-            StringEncoding::Ascii => "Ascii",
-            StringEncoding::Utf16Le => "Utf16Le",
-            StringEncoding::Utf16Be => "Utf16Be",
-        };
+        let enc = encoding_name(s.encoding);
         self.write_row(
                 "INSERT OR REPLACE INTO strings (address, value, length, section_name, encoding) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![as_i64(s.address), s.value, s.length as i64, s.section_name, enc],
@@ -586,7 +626,7 @@ impl Database {
         self.clear_analysis()
     }
 
-    pub(crate) fn clear_analysis(&self) -> Result<()> {
+    fn clear_analysis(&self) -> Result<()> {
         self.conn
             .execute_batch(
                 "DELETE FROM functions;
@@ -740,11 +780,7 @@ impl Database {
     }
 
     pub fn save_symbol(&self, sym: &Symbol) -> Result<()> {
-        let kind_str = match sym.kind {
-            SymbolKind::Function => "Function",
-            SymbolKind::Object => "Object",
-            SymbolKind::Other => "Other",
-        };
+        let kind_str = symbol_kind(sym.kind);
         self.write_row(
             "INSERT OR REPLACE INTO symbols (name, address, size, kind) VALUES (?1, ?2, ?3, ?4)",
             params![sym.name, as_i64(sym.address), as_i64(sym.size), kind_str],
@@ -973,17 +1009,7 @@ impl Database {
     // --- Debugger profile persistence ---
 
     pub fn save_debug_profile(&self, profile: &crate::project::DebugProfile) -> Result<()> {
-        use crate::project::DebugTransport;
-        let transport = match profile.transport {
-            DebugTransport::GdbRemote => "GdbRemote",
-            DebugTransport::LocalLaunch => "LocalLaunch",
-        };
-        // Honour the "don't persist arguments" flag — args may carry secrets.
-        let args_json = if profile.save_args {
-            serde_json::to_string(&profile.args).map_err(|e| Error::Database(e.to_string()))?
-        } else {
-            "[]".to_string()
-        };
+        let (transport, args_json) = profile_fields(profile)?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO debug_profiles \

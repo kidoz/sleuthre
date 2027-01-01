@@ -131,7 +131,6 @@ impl Project {
             self.saved_revision.as_deref()
         };
         let revision = db.write_revision(expected, || {
-            db.clear_analysis()?;
             db.set_metadata(
                 "pending_actions",
                 &serde_json::to_string(&self.pending_actions)
@@ -145,127 +144,35 @@ impl Project {
             db.set_metadata("decompiler_version", DECOMPILER_CACHE_VERSION)?;
             if let Some(address) = self.view_address {
                 db.set_metadata("view_address", &address.to_string())?;
+            } else {
+                db.clear_view_address()?;
             }
 
             db.sync_segments(&self.memory_map.segments)?;
-            for func in self.functions.functions.values() {
-                db.save_function(func)?;
-            }
-            for (&addr, text) in &self.comments {
-                db.set_comment(addr, text)?;
-            }
-
-            // Persist xrefs
-            for xrefs in self.xrefs.to_address_xrefs.values() {
-                for xref in xrefs {
-                    db.save_xref(xref)?;
-                }
-            }
-
-            // Persist strings
-            for s in &self.strings.strings {
-                db.save_string(s)?;
-            }
-
-            // Persist constants
-            for c in &self.constants.constants {
-                db.save_constant(c)?;
-            }
-
-            // Persist imports/exports/symbols
-            for import in &self.imports {
-                db.save_import(import)?;
-            }
-            for export in &self.exports {
-                db.save_export(export)?;
-            }
-            for sym in &self.symbols {
-                db.save_symbol(sym)?;
-            }
-
-            // Persist types
-            for ty in self.types.types.values() {
-                db.save_type(ty)?;
-            }
-            // Older snapshots stored overlay-generated annotations alongside
-            // user annotations. New snapshots can reconstruct the former exactly.
+            // Overlay-generated annotations and variables are rebuilt on load.
             db.set_metadata("annotation_storage", "explicit")?;
-            for ann in self.types.annotations.values() {
-                if self.overlay_derived_globals.get(&ann.address) == Some(&true)
+            let annotations = self.types.annotations.values().filter(|ann| {
+                !(self.overlay_derived_globals.get(&ann.address) == Some(&true)
                     && self
                         .types
                         .global_variables
                         .get(&ann.address)
                         .is_some_and(|global| {
                             global.name == ann.name && global.type_ref == ann.type_ref
-                        })
-                {
-                    continue;
-                }
-                db.save_type_annotation(ann)?;
-            }
-
-            // Persist bookmarks
-            for (&addr, note) in &self.bookmarks {
-                db.save_bookmark(addr, note)?;
-            }
-
-            // Persist tags
-            for (&addr, tags) in &self.tags {
-                for tag in tags {
-                    db.save_tag(addr, tag)?;
-                }
-            }
-
-            // Persist function signatures
-            for (&addr, sig) in &self.types.function_signatures {
-                db.save_function_signature(addr, sig)?;
-            }
-
-            // Persist global variables. Entries derived from struct overlays
-            // are skipped — they are re-derived on load, so persisting them
-            // would strand copies when the overlay is later removed.
-            for (&addr, var) in &self.types.global_variables {
-                if self.overlay_derived_globals.contains_key(&addr) {
-                    continue;
-                }
-                db.save_global_variable(addr, var)?;
-            }
-
-            // Persist local variables
-            for (&addr, vars) in &self.types.local_variables {
-                db.save_local_variables(addr, vars)?;
-            }
-
-            // Persist source lines
-            for (&addr, info) in &self.types.source_lines {
-                db.save_source_line(addr, info)?;
-            }
-
-            // Persist decompilation cache
-            for (&addr, code) in &self.decompilation_cache {
-                db.save_decompiled_code(addr, code)?;
-            }
-
-            // Persist struct overlays
-            for overlay in &self.struct_overlays {
-                db.save_struct_overlay(overlay)?;
-            }
-
-            // Persist struct-inference candidates (evidence + review status)
-            for cand in &self.struct_candidates {
-                db.save_struct_candidate(cand)?;
-            }
-
-            // Persist class metadata (vtable address + base class).
-            for (name, info) in &self.types.classes {
-                db.save_class(name, info)?;
-            }
-
-            // Persist debugger launch/attach profiles.
-            for profile in &self.debug_profiles {
-                db.save_debug_profile(profile)?;
-            }
+                        }))
+            });
+            let globals = self
+                .types
+                .global_variables
+                .iter()
+                .filter(|(addr, _)| !self.overlay_derived_globals.contains_key(addr));
+            db.sync_analysis(
+                self,
+                create,
+                annotations,
+                globals,
+                &self.decompilation_cache,
+            )?;
 
             // Persist the binary's architecture and format so a reopened project
             // disassembles/decompiles correctly (otherwise it defaults to x86_64).
