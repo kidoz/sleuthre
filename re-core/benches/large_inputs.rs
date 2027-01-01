@@ -49,7 +49,12 @@ fn snapshots() {
     let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
     let mut project = Project::new("bench".into(), "fixture".into());
     project.memory_map = fixture(vec![0x55; SIZE]);
+    let start = Instant::now();
     project.save_new(&path).unwrap();
+    println!(
+        "image_create {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
     for index in 0..5 {
         project.set_comment(BASE + index, Some("review"));
         let start = Instant::now();
@@ -75,6 +80,46 @@ fn snapshots() {
         read.memory_map.get_data(BASE + 65534, 7).unwrap(),
         [0x55, 0x77, 0x77, 0x77, 0x77, 0x77, 0x55]
     );
+    drop(read);
+    std::fs::remove_file(path).unwrap();
+}
+
+// Exercise the initial write of a large analysis separately from mapped bytes.
+fn xrefs() {
+    use re_core::analysis::xrefs::{Xref, XrefType};
+
+    const COUNT: u64 = 300_000;
+    let target = |index: u64| BASE + 16 * (index % 8192);
+    let path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
+    let mut project = Project::new("bench".into(), "fixture".into());
+    for index in 0..COUNT {
+        project.xrefs.add_xref(Xref {
+            from_address: BASE + index * 4,
+            to_address: target(index),
+            xref_type: XrefType::Call,
+        });
+    }
+    let start = Instant::now();
+    project.save_new(&path).unwrap();
+    println!(
+        "xref_create {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    project.set_comment(BASE, Some("review"));
+    let start = Instant::now();
+    project.save(&path).unwrap();
+    println!("xref_save {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+    drop(project);
+    let read = Project::read_snapshot(&path).unwrap();
+    assert_eq!(read.comments()[&BASE], "review");
+    let edges = &read.xrefs.from_address_xrefs;
+    assert_eq!(edges.len() as u64, COUNT);
+    for index in 0..COUNT {
+        let rows = &edges[&(BASE + index * 4)];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_address, target(index));
+        assert_eq!(rows[0].xref_type, XrefType::Call);
+    }
     drop(read);
     std::fs::remove_file(path).unwrap();
 }
@@ -135,8 +180,9 @@ fn main() {
             "entropy" => entropy(),
             "snapshots" => snapshots(),
             "dense" => dense(),
+            "xrefs" => xrefs(),
             "--bench" | "--test" => (),
-            _ => panic!("Expected strings, entropy, snapshots or dense"),
+            _ => panic!("Expected strings, entropy, snapshots, dense or xrefs"),
         }
     }
 }
