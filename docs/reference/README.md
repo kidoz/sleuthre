@@ -4,7 +4,7 @@ Reference pages are information-oriented. They describe what exists, what it acc
 returns. They are meant to be searched rather than read end to end.
 
 - [CLI commands](cli.md) — every `re-cli` subcommand, option, and raw-mapping rule.
-- [MCP server](mcp-server.md) — launch, protocol methods, all 26 tools, resources, and limits.
+- [MCP server](mcp-server.md) — launch, protocol methods, tool schemas, resources, and limits.
 - [GUI windows, menus, and shortcuts](gui.md) — every panel, menu, and keyboard binding.
 - [Plugin and console scripting](plugin-api.md) — the two Rhai environments and the functions each
   one exposes.

@@ -13,9 +13,10 @@ exchange line-delimited messages on its standard streams.
 ## Workspace
 
 The server fixes its workspace at startup. By default it uses the launch directory. Set
-`SLEUTHRE_WORKSPACE` to an existing directory to select another root. Binary and PDB paths
-resolve relative to this root. Absolute paths must resolve inside it. Each input must be a
-regular file of at most 1 GiB. Opening a different image keeps the same root.
+`SLEUTHRE_WORKSPACE` to an existing directory to select another root. Binary, project and PDB
+paths resolve relative to this root. Absolute paths must resolve inside it. Inputs must be
+regular files. Binary and PDB inputs are limited to 1 GiB each. Opening a different image
+keeps the same root.
 
 For example, from the repository root, run the following command and use `triage.pe` as the path.
 
@@ -32,12 +33,16 @@ metadata directly. Automatic sibling PDB discovery during PE analysis is unchang
 |---|---|
 | `initialize` | Returns protocol version `2024-11-05`, tool and resource capabilities, and server name `sleuthre-core` |
 | `notifications/initialized` | Ignored |
-| `tools/list` | Returns the 26 tools below with JSON schemas |
+| `ping` | Returns an empty result object, even before a project is loaded |
+| `tools/list` | Returns the 27 tools below with JSON schemas |
 | `tools/call` | Invokes a tool by name |
 | `resources/list` | Returns the seven project resources |
+| `resources/templates/list` | Returns a URI template for each resource with optional `offset` and `limit` |
 | `resources/read` | Reads one resource by URI |
 
-Unknown methods return JSON-RPC error `-32601`. Malformed JSON returns `-32700`.
+Use `"jsonrpc":"2.0"`, a string method and a string or integer ID for each request.
+The server ignores notifications (messages without an ID), including ID-less tool calls.
+When present, `params` and `tools/call` arguments must be objects.
 
 A minimal exchange with the fixture workspace follows.
 
@@ -45,19 +50,26 @@ A minimal exchange with the fixture workspace follows.
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_binary","arguments":{"path":"triage.pe"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_disasm","arguments":{"address":"0x140001000","count":3}}}
 ```
 
 ## Tools
 
-Address and count parameters are JSON numbers. Except where noted, a tool returns a JSON result in
-a text content block; tools that produce text return that text directly.
+Pass `address` and the `function` argument of `rewrite_il` as unsigned 64-bit integers or
+hex strings with a `0x` or `0X` prefix and 1–16 hex digits. You can reuse addresses from
+bookmarks and cross-references directly. Prefer strings when your client rounds large integers.
+Counts, offsets and raw mapping fields still use JSON integers.
+
+Tools return text content blocks. Most contain JSON. Listings, pseudocode and status messages
+are plain text.
 
 ### Loading and saving
 
 | Tool | Parameters | Behavior |
 |---|---|---|
 | `open_binary` | `path` (required), `raw` (optional) | Loads ELF, PE, Mach-O, or a raw image and runs normal analysis. Replaces any previously open project. |
-| `save_project` | `path` (required) | Saves the project. The path must end in `.slre` and resolve inside the opened binary's directory. |
+| `open_project` | `path` (required) | Reads a saved `.slre` snapshot with analyst corrections. For older schemas, open and save in the desktop app first. |
+| `save_project` | `path` (required) | Saves a `.slre` file under the opened binary or snapshot directory. After `open_project`, choose a new filename to preserve the original snapshot. |
 | `get_triage_report` | `format` (`json` or `markdown`, default `json`) | Returns the original report captured at load time. Reports over 8 MiB are rejected. |
 
 The raw mapping object accepted by `open_binary` is:
@@ -85,8 +97,8 @@ The raw mapping object accepted by `open_binary` is:
 | `get_cfg` | `address` | `{"blocks":[{"start","end","instruction_count"}],"edge_count":N}` for the function starting at the address |
 | `get_decompilation` | `address` | C-like pseudocode text for the function starting at the address |
 | `get_microcode` | `address`, `tier` (`llil` or `mlil`, default `mlil`) | Textual IL for the function starting at the address |
-| `get_ssa_form` | `address` | Array of SSA variables (`name`, `version`) used by the function starting at the address |
-| `get_variable_uses` | `address`, `variable`, `version` (optional) | SSA variables filtered by name and optional version |
+| `get_ssa_form` | `address` | Array of SSA variables with `name`, `version`, instruction `sites` and optional `phi_inputs` |
+| `get_variable_uses` | `address`, `variable`, `version` (optional unsigned 32-bit integer) | SSA variables filtered by name and optional version |
 
 `get_cfg` builds blocks starting at `address` and returns `-32002` if construction fails.
 `get_decompilation`, `get_microcode`, `get_ssa_form`, and `get_variable_uses` look up the function
@@ -104,8 +116,6 @@ by its start address and return `-32004` when no function starts there.
 | `detect_patterns` | none | Lists built-in matches for the current architecture. Use `submit_rename` to propose a name. |
 | `run_analysis_passes` | none | Runs the built-in suspicious-name pass and returns findings |
 | `get_bookmarks` | none | Array of `{address,note}` |
-| `get_function_signature` | `address` | Typed signature when debug info or a type library provides one |
-| `get_source_line` | `address` | Source file and line when line info is loaded |
 
 ### Pagination
 
@@ -168,12 +178,12 @@ Resources return `application/json` text. Missing or unopened projects return er
 
 | Condition | Error code |
 |---|---|
-| Request above 1 MiB including the newline | `-32600` |
+| Invalid request envelope or request above 1 MiB including the newline | `-32600` |
 | Parse failure | `-32700` |
 | Unknown method, tool, or resource | `-32601` |
 | Invalid or missing parameter | `-32602` |
 | No project loaded | `-32000` |
-| Binary could not be opened | `-32001` |
+| Binary or project could not be opened | `-32001` |
 | Internal analysis or disassembly failure | `-32002` |
 | Save or proposal-queue failure | `-32003` |
 | No function at the requested address | `-32004` |
