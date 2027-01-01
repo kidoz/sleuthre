@@ -1,11 +1,11 @@
 mod segments;
 mod snapshot;
+mod xrefs;
 
 use crate::Result;
 use crate::analysis::constants::DiscoveredConstant;
 use crate::analysis::functions::Function;
 use crate::analysis::strings::{DiscoveredString, StringEncoding};
-use crate::analysis::xrefs::{Xref, XrefType};
 use crate::error::Error;
 use crate::loader::{Export, Import, Symbol, SymbolKind};
 use crate::memory::MemorySegment;
@@ -29,16 +29,6 @@ fn as_i64(v: u64) -> i64 {
 #[inline]
 fn col_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
     Ok(row.get::<_, i64>(idx)? as u64)
-}
-
-fn xref_name(value: XrefType) -> &'static str {
-    match value {
-        XrefType::Call => "Call",
-        XrefType::Jump => "Jump",
-        XrefType::DataRead => "DataRead",
-        XrefType::DataWrite => "DataWrite",
-        XrefType::StringRef => "StringRef",
-    }
 }
 
 fn encoding_name(value: StringEncoding) -> &'static str {
@@ -354,15 +344,6 @@ impl Database {
         Ok(())
     }
 
-    fn ensure_xref_indexes(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_xrefs_from ON xrefs(from_address);
-                 CREATE INDEX IF NOT EXISTS idx_xrefs_to ON xrefs(to_address);",
-            )
-            .map_err(|e| Error::Database(e.to_string()))
-    }
-
     /// Add `column` (`<name> <sql-type>`) to `table` if it isn't already there.
     /// `table`/`column`/`decl` are fixed code literals, never user input.
     fn ensure_column(&self, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -557,45 +538,6 @@ impl Database {
             functions.push(row.map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?);
         }
         Ok(functions)
-    }
-
-    pub fn save_xref(&self, xref: &Xref) -> Result<()> {
-        let type_str = xref_name(xref.xref_type);
-        self.write_row(
-                "INSERT OR REPLACE INTO xrefs (from_address, to_address, xref_type) VALUES (?1, ?2, ?3)",
-                params![as_i64(xref.from_address), as_i64(xref.to_address), type_str],
-            )
-    }
-
-    pub fn load_xrefs(&self) -> Result<Vec<Xref>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT from_address, to_address, xref_type FROM xrefs")
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let type_str: String = row.get(2)?;
-                let xref_type = match type_str.as_str() {
-                    "Call" => XrefType::Call,
-                    "Jump" => XrefType::Jump,
-                    "DataRead" => XrefType::DataRead,
-                    "DataWrite" => XrefType::DataWrite,
-                    "StringRef" => XrefType::StringRef,
-                    _ => XrefType::Call,
-                };
-                Ok(Xref {
-                    from_address: col_u64(row, 0)?,
-                    to_address: col_u64(row, 1)?,
-                    xref_type,
-                })
-            })
-            .map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?;
-
-        let mut xrefs = Vec::new();
-        for row in rows {
-            xrefs.push(row.map_err(|e: rusqlite::Error| Error::Database(e.to_string()))?);
-        }
-        Ok(xrefs)
     }
 
     pub fn save_string(&self, s: &DiscoveredString) -> Result<()> {
@@ -1480,23 +1422,6 @@ mod tests {
         assert_eq!(loaded[0].name, "old");
         assert_eq!(loaded[0].calling_convention, CallingConvention::Unknown);
         assert_eq!(loaded[0].stack_frame_size, 0);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn round_trip_xrefs() {
-        let (db, path) = temp_db();
-        let xref = Xref {
-            from_address: 0x401000,
-            to_address: 0x402000,
-            xref_type: XrefType::Call,
-        };
-        db.save_xref(&xref).unwrap();
-        let loaded = db.load_xrefs().unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].from_address, 0x401000);
-        assert_eq!(loaded[0].to_address, 0x402000);
-        assert_eq!(loaded[0].xref_type, XrefType::Call);
         let _ = std::fs::remove_file(path);
     }
 

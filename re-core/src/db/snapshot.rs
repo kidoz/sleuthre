@@ -1,7 +1,9 @@
 //! Compare one table at a time inside the project's revision transaction.
 //! Public analysis collections can change without an undo command, so the
 //! database itself is the baseline. No dirty flags survive rollback or Save As.
-use super::{Database, as_i64, col_u64, encoding_name, profile_fields, symbol_kind, xref_name};
+use super::{
+    Database, as_i64, col_u64, encoding_name, profile_fields, symbol_kind, xrefs::stored_type,
+};
 use crate::il::hlil::DecompiledCode;
 use crate::project::Project;
 use crate::types::{TypeAnnotation, VariableInfo};
@@ -126,17 +128,12 @@ impl Snapshot<'_> {
         self.sync(
             "xrefs",
             "from_address, to_address, xref_type",
-            p.xrefs.to_address_xrefs.values().flatten().map(|x| {
-                (
-                    (
-                        x.from_address,
-                        x.to_address,
-                        Cow::Borrowed(xref_name(x.xref_type)),
-                    ),
-                    x,
-                )
-            }),
-            |r| Ok((address(r)?, col_u64(r, 2)?, Cow::Owned(r.get(3)?))),
+            p.xrefs
+                .to_address_xrefs
+                .values()
+                .flatten()
+                .map(|x| ((x.from_address, x.to_address, Some(x.xref_type)), x)),
+            |r| Ok((address(r)?, col_u64(r, 2)?, stored_type(r, 3)?)),
             |_, _| Ok(true),
             |x| self.db.save_xref(x),
         )?;
