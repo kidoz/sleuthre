@@ -2,7 +2,7 @@
 use super::{MAX_DISASM_COUNT, MAX_PAGE, MAX_SEARCH_RESULTS, RawMapping};
 use serde_json::{Value, json};
 
-pub(super) fn tools(id: Value) -> Value {
+pub(super) fn tools(id: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -313,20 +313,30 @@ pub(super) fn tools(id: Value) -> Value {
     })
 }
 
-pub(super) fn resources(id: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "resources": [
-                { "uri": "sleuthre://project/functions", "name": "Function List", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/strings", "name": "Extracted Strings", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/xrefs", "name": "Cross References", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/comments", "name": "User Comments", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/imports", "name": "Imported Functions", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/exports", "name": "Exported Functions", "mimeType": "application/json" },
-                { "uri": "sleuthre://project/bookmarks", "name": "Bookmarks", "mimeType": "application/json" }
-            ]
-        }
-    })
+const RESOURCES: [(&str, &str); 7] = [
+    ("sleuthre://project/functions", "Function List"),
+    ("sleuthre://project/strings", "Extracted Strings"),
+    ("sleuthre://project/xrefs", "Cross References"),
+    ("sleuthre://project/comments", "User Comments"),
+    ("sleuthre://project/imports", "Imported Functions"),
+    ("sleuthre://project/exports", "Exported Functions"),
+    ("sleuthre://project/bookmarks", "Bookmarks"),
+];
+
+pub(super) fn resources(id: &Value) -> Value {
+    let resources =
+        RESOURCES.map(|(uri, name)| json!({"uri":uri,"name":name,"mimeType":"application/json"}));
+    json!({"jsonrpc":"2.0","id":id,"result":{"resources":resources}})
+}
+
+pub(super) fn resource_templates(id: &Value) -> Value {
+    let templates = RESOURCES.map(|(uri, name)| {
+        json!({
+            "uriTemplate":format!("{uri}{{?offset,limit}}"),
+            "name":name,
+            "description":"Zero-based offset and optional limit from 0 to 1000.",
+            "mimeType":"application/json"
+        })
+    });
+    json!({"jsonrpc":"2.0","id":id,"result":{"resourceTemplates":templates}})
 }

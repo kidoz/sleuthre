@@ -156,13 +156,19 @@ fn invalid_path(id: &Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Expected a regular file inside the MCP workspace"}})
 }
 
-/// Return a JSON-RPC invalid-params error if a required argument is missing.
-fn missing_param_error(id: &Value, name: &str) -> Value {
+fn invalid_params(id: &Value, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": -32602, "message": format!("Missing required parameter: {}", name) }
+        "error": { "code": -32602, "message": message }
     })
+}
+
+fn missing_param_error(id: &Value, name: &str) -> Value {
+    invalid_params(
+        id,
+        &format!("Missing or invalid required parameter: {name}"),
+    )
 }
 
 /// Build a JSON-RPC tool result wrapping a plain text string.
@@ -197,7 +203,7 @@ fn resource_result(id: &Value, uri: &str, data: &impl serde::Serialize) -> Value
         Ok(text) => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "contents": [{ "uri": uri, "text": text }] }
+            "result": { "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }] }
         }),
         Err(e) => json!({
             "jsonrpc": "2.0",
@@ -273,11 +279,33 @@ impl McpServer {
     }
 
     fn handle_request(&mut self, request: Value) -> Value {
-        let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        let invalid_request = || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32600, "message": "Invalid request"}
+            })
+        };
+        let Some(method) = request["method"].as_str() else {
+            return invalid_request();
+        };
+        if request["jsonrpc"] != "2.0" {
+            return invalid_request();
+        }
+        // MCP notifications never invoke request handlers, even for a known tool.
+        let Some(id) = request.get("id") else {
+            return Value::Null;
+        };
+        if !(id.is_string() || id.is_i64() || id.is_u64()) {
+            return invalid_request();
+        }
+        if request.get("params").is_some_and(|p| !p.is_object()) {
+            return invalid_params(id, "params must be an object");
+        }
+        let params = &request["params"];
 
         match method {
+            "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
             "initialize" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -295,20 +323,28 @@ impl McpServer {
             "tools/list" => catalog::tools(id),
 
             "tools/call" => {
-                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                self.call_tool(name, args, id)
+                let Some(name) = params["name"].as_str().filter(|s| !s.is_empty()) else {
+                    return missing_param_error(id, "name");
+                };
+                let args = match params.get("arguments") {
+                    None => json!({}),
+                    Some(args) if args.is_object() => args.clone(),
+                    Some(_) => return invalid_params(id, "arguments must be an object"),
+                };
+                self.call_tool(name, args, id.clone())
             }
 
             // --- Resource Management ---
             "resources/list" => catalog::resources(id),
+            "resources/templates/list" => catalog::resource_templates(id),
 
             "resources/read" => {
-                let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                self.read_resource(uri, id)
+                let Some(uri) = params["uri"].as_str().filter(|s| !s.is_empty()) else {
+                    return missing_param_error(id, "uri");
+                };
+                self.read_resource(uri, id.clone())
             }
 
-            "notifications/initialized" => Value::Null, // Ignore
             _ => {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Method not found: {}", method) } })
             }
@@ -429,6 +465,81 @@ mod tests {
                 server.call_tool("get_strings", args, json!(4))["error"]["code"],
                 -32602
             );
+        }
+    }
+
+    #[test]
+    fn notifications_are_silent_and_cannot_queue_proposals() {
+        let mut server = test_server();
+        server.project = Some(Project::new("sample".into(), "sample".into()));
+        let input = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
+{"jsonrpc":"2.0","method":"tools/call","params":{"name":"add_comment","arguments":{"address":16,"text":"ignored"}}}
+{"jsonrpc":"2.0","id":"alive","method":"ping"}
+"#;
+        let mut output = Vec::new();
+        transport::serve(&input[..], &mut output, |v| server.handle_request(v)).unwrap();
+        assert!(server.project.unwrap().pending_actions().is_empty());
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply, json!({"jsonrpc":"2.0","id":"alive","result":{}}));
+    }
+
+    #[test]
+    fn invalid_requests_and_invalid_params_are_distinct() {
+        let mut server = test_server();
+        for request in [
+            json!([]),
+            json!({"method":"ping","id":1}),
+            json!({"jsonrpc":"1.0","method":"ping","id":1}),
+            json!({"jsonrpc":"2.0","method":false,"id":1}),
+            json!({"jsonrpc":"2.0","method":"ping","id":null}),
+            json!({"jsonrpc":"2.0","method":"ping","id":{}}),
+            json!({"jsonrpc":"2.0","method":"ping","id":1.5}),
+        ] {
+            let reply = server.handle_request(request);
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+            assert_eq!(reply.get("id"), Some(&Value::Null));
+        }
+        for (method, params) in [
+            ("tools/list", json!([])),
+            ("tools/call", json!({})),
+            ("tools/call", json!({"name":"get_strings","arguments":null})),
+            ("resources/read", json!({"uri":42})),
+        ] {
+            let reply = server.handle_request(json!({
+                "jsonrpc":"2.0","method":method,"id":0,"params":params
+            }));
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            assert_eq!(reply["id"], 0);
+        }
+    }
+
+    #[test]
+    fn resource_templates_cover_all_readable_pages() {
+        let mut server = test_server();
+        server.project = Some(Project::new("sample".into(), "sample".into()));
+        let resources = server.handle_request(json!({
+            "jsonrpc":"2.0","id":1,"method":"resources/list"
+        }));
+        let templates = server.handle_request(json!({
+            "jsonrpc":"2.0","id":2,"method":"resources/templates/list"
+        }));
+        let resources = resources["result"]["resources"].as_array().unwrap();
+        let templates = templates["result"]["resourceTemplates"].as_array().unwrap();
+        assert_eq!(resources.len(), 7);
+        assert_eq!(templates.len(), resources.len());
+        for (resource, template) in resources.iter().zip(templates) {
+            let base = resource["uri"].as_str().unwrap();
+            assert_eq!(template["uriTemplate"], format!("{base}{{?offset,limit}}"));
+            let uri = format!("{base}?offset=0&limit=1");
+            let reply = server.handle_request(json!({
+                "jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":uri}
+            }));
+            let content = &reply["result"]["contents"][0];
+            assert_eq!(content["uri"], uri);
+            assert_eq!(content["mimeType"], "application/json");
+            assert_eq!(content["mimeType"], template["mimeType"]);
+            assert_eq!(content["mimeType"], resource["mimeType"]);
         }
     }
 
