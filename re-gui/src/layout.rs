@@ -245,23 +245,8 @@ impl eframe::App for SleuthreApp {
             self.run_script(&src);
         }
 
-        // Auto-save check
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        if self.last_save_time == 0.0 {
-            self.last_save_time = now;
-        }
-
-        if now - self.last_save_time > 300.0
-            && !self.is_loading()
-            && self.workspace.pending.is_none()
-        {
-            self.autosave_project();
-            self.last_save_time = now;
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        // Observe input before widgets and shortcuts consume the events.
+        let (now, active) = ctx.input(|i| (i.time, i.pointer.any_down() || !i.events.is_empty()));
         if let Some(project) = &self.project
             && project.edit_generation() != self.last_edit
         {
@@ -531,6 +516,8 @@ impl eframe::App for SleuthreApp {
         self.apply_inbound_collab_events();
         self.poll_debugger_op();
         self.handle_transition(&ctx);
+        // Manual saves and pending transitions take precedence on this frame.
+        self.schedule_autosave(&ctx, now, active);
         self.start_queued_save(&ctx);
         // Worker channels can receive peer suggestions or a debugger reply while the UI is idle.
         if self.debugger_pending.is_some()

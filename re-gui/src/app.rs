@@ -112,9 +112,6 @@ pub(crate) struct SleuthreApp {
     pub(crate) script_engine: re_core::scripting::ScriptEngine,
     pub(crate) script_input: String,
 
-    // Auto-save
-    pub(crate) last_save_time: f64,
-
     // Output panel
     pub(crate) output_panel_visible: bool,
 
@@ -638,7 +635,6 @@ impl Default for SleuthreApp {
             toasts: Vec::new(),
             script_engine: re_core::scripting::ScriptEngine::new(),
             script_input: String::new(),
-            last_save_time: 0.0,
             output_panel_visible: false,
             function_options: Default::default(),
             cached_function_options: Default::default(),
@@ -850,7 +846,7 @@ impl SleuthreApp {
         self.workspace.saved_generation = project.edit_generation();
         self.workspace.recovery_generation = None;
         self.last_edit = project.edit_generation();
-        self.last_save_time = 0.0;
+        self.workspace.autosave_due = None;
         self.approval_queue_open = !project.pending_actions().is_empty();
         self.restore_function_options(&project);
         self.revealed_function = None;

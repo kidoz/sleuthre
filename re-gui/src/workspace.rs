@@ -27,6 +27,8 @@ pub(crate) struct Workspace {
     pub focus_origin: Option<Tab>,
     pub pending: Option<Transition>,
     save: save::SaveState,
+    pub(crate) autosave_due: Option<f64>,
+    idle_after: f64,
     pub saved_generation: u64,
     pub recovery_generation: Option<u64>,
     pub named: bool,
@@ -401,6 +403,37 @@ mod tests {
     }
 
     #[test]
+    fn autosave_waits_for_quiet_input_but_keeps_a_recovery_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = edited(dir.path());
+        app.schedule_autosave(&ctx, 0., false);
+        app.schedule_autosave(&ctx, 299., true);
+        app.schedule_autosave(&ctx, 300., false);
+        assert!(!app.is_saving());
+        app.schedule_autosave(&ctx, 301., false);
+        assert!(app.is_saving());
+        assert!(app.finish_test_save());
+        assert!(app.has_edits());
+        let recovery = app.workspace.recovery[0].clone();
+        app.project
+            .as_mut()
+            .unwrap()
+            .set_comment(16, Some("edited"));
+        app.schedule_autosave(&ctx, 302., false);
+        for time in 602..632 {
+            app.schedule_autosave(&ctx, time as f64, true);
+            assert!(!app.is_saving());
+        }
+        app.schedule_autosave(&ctx, 632., true);
+        assert!(app.finish_test_save());
+        assert_eq!(
+            Project::read_snapshot(&recovery).unwrap().comments()[&16],
+            "edited"
+        );
+    }
+
+    #[test]
     fn locked_save_keeps_painting_and_defers_quit_until_commit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("named.slre");
@@ -475,9 +508,10 @@ mod tests {
         let mut app = edited(dir.path());
         assert!(app.save_to(&path));
         let mut other = Project::load(&path).unwrap();
-        app.last_save_time = 1.0;
-        draw(&mut app, &egui::Context::default(), vec![]);
-        assert!(app.last_save_time > 1.0);
+        app.workspace.autosave_due = Some(0.);
+        app.schedule_autosave(&egui::Context::default(), 300., false);
+        assert!(!app.is_saving());
+        assert_eq!(app.workspace.autosave_due, Some(600.));
         other.execute(UndoCommand::AddBookmark {
             address: 32,
             note: "other".into(),

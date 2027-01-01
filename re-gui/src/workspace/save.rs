@@ -47,6 +47,29 @@ pub(super) enum SaveState {
 }
 
 impl SleuthreApp {
+    /// Prefer a quiet moment without letting continuous input postpone recovery
+    /// indefinitely. egui provides a monotonic clock shared by the whole frame.
+    pub(crate) fn schedule_autosave(&mut self, ctx: &egui::Context, now: f64, active: bool) {
+        const INTERVAL: f64 = 300.;
+        const QUIET: f64 = 2.;
+        const MAX_DELAY: f64 = 30.;
+        if self.project.is_none() || self.workspace.closing {
+            return;
+        }
+        if active {
+            self.workspace.idle_after = now + QUIET;
+        }
+        let due = *self.workspace.autosave_due.get_or_insert(now + INTERVAL);
+        let next = due.max(self.workspace.idle_after.min(due + MAX_DELAY));
+        if now < next {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(next - now));
+        } else if !self.is_loading() && self.workspace.pending.is_none() {
+            self.workspace.autosave_due = Some(now + INTERVAL);
+            self.autosave_project();
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(INTERVAL));
+        }
+    }
+
     pub(crate) fn is_saving(&self) -> bool {
         !matches!(self.workspace.save, SaveState::Idle)
     }
@@ -151,6 +174,7 @@ impl SleuthreApp {
                 return Some(false);
             }
         };
+        self.workspace.autosave_due = None;
         if automatic {
             if self.workspace.named {
                 self.workspace.saved_generation = generation;
@@ -199,14 +223,23 @@ impl SleuthreApp {
     #[cfg(test)]
     pub(crate) fn finish_test_save(&mut self) -> bool {
         self.start_queued_save(&egui::Context::default());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        // The optional executable smoke test uses a full release build as
+        // input. Give it the same worker deadline as the initial analysis.
+        let timeout = if std::env::var_os("SLEUTHRE_TEST_BINARY").is_some() {
+            120
+        } else {
+            10
+        };
         loop {
             if let Some(ok) = self.poll_save() {
+                eprintln!("Save completed in {:?}", start.elapsed());
                 return ok;
             }
+            assert!(self.is_saving(), "no save queued");
             assert!(
-                self.is_saving() && std::time::Instant::now() < deadline,
-                "save did not complete"
+                start.elapsed() < std::time::Duration::from_secs(timeout),
+                "save timed out"
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
