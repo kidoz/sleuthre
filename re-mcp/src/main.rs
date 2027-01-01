@@ -515,6 +515,64 @@ mod tests {
     }
 
     #[test]
+    fn optional_arguments_only_default_when_absent() {
+        let mut server = test_server();
+        server.project = Some(Project::new("sample".into(), "sample".into()));
+        for (name, args) in [
+            ("get_xrefs", json!({"address":0,"direction":"in"})),
+            ("get_microcode", json!({"address":0,"tier":"invalid"})),
+            ("get_strings", json!({"filter":false})),
+            ("get_imports", json!({"filter":[]})),
+            ("get_exports", json!({"filter":null})),
+            ("add_bookmark", json!({"address":0,"note":false})),
+            (
+                "submit_rename",
+                json!({"address":0,"name":"new","rationale":1}),
+            ),
+            (
+                "get_variable_uses",
+                json!({"address":0,"variable":"x","version":-1}),
+            ),
+            (
+                "get_variable_uses",
+                json!({"address":0,"variable":"x","version":4294967296u64}),
+            ),
+        ] {
+            let reply = server.call_tool(name, args, json!(1));
+            assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+        }
+        assert!(server.project.unwrap().pending_actions().is_empty());
+    }
+
+    #[test]
+    fn hex_addresses_round_trip_from_results_without_precision_loss() {
+        let mut server = test_server();
+        let mut project = Project::new("sample".into(), "sample".into());
+        project.set_bookmark(u64::MAX, Some("last"));
+        server.project = Some(project);
+        let result = server.call_tool("get_bookmarks", json!({}), json!(1));
+        let rows: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let reply = server.call_tool(
+            "add_comment",
+            json!({"address":rows[0]["address"],"text":"last"}),
+            json!(2),
+        );
+        assert!(reply["result"].is_object(), "{reply}");
+        assert!(matches!(
+            server.project.as_ref().unwrap().pending_actions()[0].kind,
+            ActionKind::Comment {
+                address: u64::MAX,
+                ..
+            }
+        ));
+        for bad in ["0x", "0x+1", "0x10000000000000000", "12", "0xff "] {
+            let reply = server.call_tool("get_xrefs", json!({"address":bad}), json!(3));
+            assert_eq!(reply["error"]["code"], -32602, "{bad}");
+        }
+    }
+
+    #[test]
     fn resource_templates_cover_all_readable_pages() {
         let mut server = test_server();
         server.project = Some(Project::new("sample".into(), "sample".into()));
@@ -559,12 +617,22 @@ mod tests {
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let resp = server.handle_request(req);
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert!(!tools.is_empty());
+        assert_eq!(tools.len(), 27);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"open_binary"));
         assert!(names.contains(&"get_triage_report"));
         assert!(names.contains(&"get_disasm"));
         assert!(names.contains(&"get_xrefs"));
+        assert!(names.contains(&"open_project"));
+        for tool in tools {
+            let properties = &tool["inputSchema"]["properties"];
+            for key in ["address", "function"] {
+                if let Some(schema) = properties.get(key) {
+                    assert_eq!(schema["oneOf"][0]["type"], "integer");
+                    assert_eq!(schema["oneOf"][1]["type"], "string");
+                }
+            }
+        }
     }
 
     #[test]

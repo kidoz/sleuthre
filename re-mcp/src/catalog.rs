@@ -2,6 +2,16 @@
 use super::{MAX_DISASM_COUNT, MAX_PAGE, MAX_SEARCH_RESULTS, RawMapping};
 use serde_json::{Value, json};
 
+fn address_schema() -> Value {
+    json!({
+        "description": "Unsigned 64-bit address as an integer or a 0x-prefixed hex string.",
+        "oneOf": [
+            {"type": "integer", "minimum": 0, "maximum": u64::MAX},
+            {"type": "string", "pattern": "^0[xX][0-9a-fA-F]{1,16}$"}
+        ]
+    })
+}
+
 pub(super) fn tools(id: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -38,7 +48,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "count": { "type": "integer", "minimum": 0, "maximum": MAX_DISASM_COUNT }
                         },
                         "required": ["address"]
@@ -50,7 +60,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "name": { "type": "string" },
                             "rationale": { "type": "string" }
                         },
@@ -65,7 +75,7 @@ pub(super) fn tools(id: &Value) -> Value {
                         "properties": {
                             "offset": {"type":"integer","minimum":0},
                             "limit": {"type":"integer","minimum":0,"maximum":MAX_PAGE},
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "direction": { "type": "string", "enum": ["to", "from", "both"] }
                         },
                         "required": ["address"]
@@ -77,7 +87,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "text": { "type": "string" }
                         },
                         "required": ["address", "text"]
@@ -101,7 +111,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }
@@ -123,7 +133,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }
@@ -174,7 +184,7 @@ pub(super) fn tools(id: &Value) -> Value {
                 },
                 {
                     "name": "run_analysis_passes",
-                    "description": "Run all registered analysis passes (plugins) and return findings",
+                    "description": "Run the built-in suspicious-name pass and return findings",
                     "inputSchema": {
                         "type": "object",
                         "properties": {}
@@ -196,7 +206,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "note": { "type": "string" }
                         },
                         "required": ["address"]
@@ -208,7 +218,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }
@@ -230,18 +240,18 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }
                 },
                 {
                     "name": "get_microcode",
-                    "description": "Return the LLIL/MLIL textual microcode for the function containing the given address.",
+                    "description": "Return the LLIL/MLIL textual microcode for the function starting at the given address.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "tier": { "type": "string", "enum": ["llil", "mlil"], "default": "mlil" }
                         },
                         "required": ["address"]
@@ -249,11 +259,11 @@ pub(super) fn tools(id: &Value) -> Value {
                 },
                 {
                     "name": "get_ssa_form",
-                    "description": "Enumerate SSA variables (name and version) used in the function at the given address.",
+                    "description": "Enumerate SSA variables with versions, instruction sites and optional phi inputs at a function entry.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }
@@ -264,7 +274,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "function": { "type": "number" },
+                            "function": address_schema(),
                             "variable": { "type": "string" },
                             "type": { "type": "string" }
                         },
@@ -277,9 +287,9 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" },
+                            "address": address_schema(),
                             "variable": { "type": "string" },
-                            "version": { "type": "number" }
+                            "version": { "type": "integer", "minimum": 0, "maximum": u32::MAX }
                         },
                         "required": ["address", "variable"]
                     }
@@ -290,7 +300,7 @@ pub(super) fn tools(id: &Value) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "address": { "type": "number" }
+                            "address": address_schema()
                         },
                         "required": ["address"]
                     }

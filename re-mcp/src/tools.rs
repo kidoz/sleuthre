@@ -1,8 +1,8 @@
 //! Tool argument dispatch and results for the current project.
 use super::{
     MAX_DISASM_COUNT, MAX_SEARCH_RESULTS, MAX_TEXT_BYTES, McpServer, Page, RawMapping, Rows,
-    bookmarks, confine_save_path, invalid_page, invalid_path, missing_param_error, propose,
-    tool_result, tool_text_result, transport,
+    bookmarks, confine_save_path, invalid_page, invalid_params, invalid_path, missing_param_error,
+    propose, tool_result, tool_text_result, transport,
 };
 use re_core::analysis::cfg::ControlFlowGraph;
 use re_core::analysis::pipeline::{AnalysisMode, analyze_file_with_triage};
@@ -12,6 +12,28 @@ use re_core::loader;
 use re_core::project::{ActionKind, Project};
 use re_core::signatures::SignatureDatabase;
 use serde_json::{Value, json};
+
+/// Accept addresses emitted by tools without passing them through a floating-point number.
+fn parse_address(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let text = value.as_str()?;
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    if !(1..=16).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn optional_string<'a>(args: &'a Value, key: &str, default: &'a str) -> Option<&'a str> {
+    match args.get(key) {
+        None => Some(default),
+        Some(value) => value.as_str(),
+    }
+}
 
 impl McpServer {
     pub(super) fn call_tool(&mut self, name: &str, args: Value, id: Value) -> Value {
@@ -130,7 +152,7 @@ impl McpServer {
                 }
             }
             "get_disasm" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let count = match args.get("count") {
@@ -179,7 +201,7 @@ impl McpServer {
                 }
             }
             "submit_rename" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let Some(name) = args
@@ -189,11 +211,9 @@ impl McpServer {
                 else {
                     return missing_param_error(&id, "name");
                 };
-                let rationale = args
-                    .get("rationale")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("AI Suggestion")
-                    .to_string();
+                let Some(rationale) = optional_string(&args, "rationale", "AI Suggestion") else {
+                    return invalid_params(&id, "rationale must be a string");
+                };
                 if let Some(project) = &mut self.project {
                     let Some(func) = project.functions.get_function(addr) else {
                         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32004,"message":"Unknown function"}});
@@ -203,19 +223,20 @@ impl McpServer {
                         new_name: name,
                         old_name: func.name.clone(),
                     };
-                    propose(project, kind, rationale, &id)
+                    propose(project, kind, rationale.into(), &id)
                 } else {
                     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } })
                 }
             }
             "get_xrefs" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
-                let direction = args
-                    .get("direction")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("both");
+                let Some(direction @ ("to" | "from" | "both")) =
+                    optional_string(&args, "direction", "both")
+                else {
+                    return invalid_params(&id, "direction must be to, from or both");
+                };
                 if let Some(project) = &self.project {
                     let to = project
                         .xrefs
@@ -242,7 +263,7 @@ impl McpServer {
                 }
             }
             "add_comment" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let Some(text) = args
@@ -267,7 +288,9 @@ impl McpServer {
                 }
             }
             "get_strings" => {
-                let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
+                let Some(filter) = optional_string(&args, "filter", "") else {
+                    return invalid_params(&id, "filter must be a string");
+                };
                 let page = Page {
                     limit: Some(page.limit.unwrap_or(100)),
                     ..page
@@ -284,7 +307,7 @@ impl McpServer {
                 }
             }
             "get_cfg" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 if let (Some(project), Some(disasm)) = (&self.project, &self.disasm) {
@@ -348,7 +371,7 @@ impl McpServer {
                 }
             }
             "get_decompilation" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let (Some(project), Some(disasm)) = (&mut self.project, &self.disasm) else {
@@ -407,7 +430,9 @@ impl McpServer {
                 }
             }
             "get_imports" => {
-                let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
+                let Some(filter) = optional_string(&args, "filter", "") else {
+                    return invalid_params(&id, "filter must be a string");
+                };
                 if let Some(project) = &self.project {
                     let rows = project
                         .imports
@@ -419,7 +444,9 @@ impl McpServer {
                 }
             }
             "get_exports" => {
-                let filter = args.get("filter").and_then(|f| f.as_str()).unwrap_or("");
+                let Some(filter) = optional_string(&args, "filter", "") else {
+                    return invalid_params(&id, "filter must be a string");
+                };
                 if let Some(project) = &self.project {
                     let rows = project
                         .exports
@@ -483,20 +510,18 @@ impl McpServer {
                 }
             }
             "add_bookmark" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
-                let note = args
-                    .get("note")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let Some(note) = optional_string(&args, "note", "") else {
+                    return invalid_params(&id, "note must be a string");
+                };
                 if let Some(project) = &mut self.project {
                     propose(
                         project,
                         ActionKind::Bookmark {
                             address: addr,
-                            note: Some(note),
+                            note: Some(note.into()),
                         },
                         "MCP bookmark proposal".into(),
                         &id,
@@ -506,7 +531,7 @@ impl McpServer {
                 }
             }
             "get_function_signature" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 if let Some(project) = &self.project {
@@ -554,7 +579,7 @@ impl McpServer {
                 }
             }
             "get_source_line" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 if let Some(project) = &self.project {
@@ -568,14 +593,12 @@ impl McpServer {
                 }
             }
             "get_microcode" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
-                let tier = args
-                    .get("tier")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("mlil")
-                    .to_ascii_lowercase();
+                let Some(tier @ ("llil" | "mlil")) = optional_string(&args, "tier", "mlil") else {
+                    return invalid_params(&id, "tier must be llil or mlil");
+                };
                 let (Some(project), Some(disasm)) = (&self.project, &self.disasm) else {
                     return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } });
                 };
@@ -603,7 +626,7 @@ impl McpServer {
                 tool_text_result(&id, &text)
             }
             "get_ssa_form" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let (Some(project), Some(disasm)) = (&self.project, &self.disasm) else {
@@ -629,7 +652,7 @@ impl McpServer {
                 tool_result(&id, &ssa_vars)
             }
             "rewrite_il" => {
-                let Some(func_addr) = args.get("function").and_then(|a| a.as_u64()) else {
+                let Some(func_addr) = parse_address(&args["function"]) else {
                     return missing_param_error(&id, "function");
                 };
                 let Some(var_name) = args.get("variable").and_then(|v| v.as_str()) else {
@@ -660,16 +683,24 @@ impl McpServer {
                 )
             }
             "get_variable_uses" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let Some(var_name) = args.get("variable").and_then(|v| v.as_str()) else {
                     return missing_param_error(&id, "variable");
                 };
-                let version = args
-                    .get("version")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
+                let version = match args.get("version") {
+                    None => None,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(n) => Some(n),
+                        None => {
+                            return invalid_params(
+                                &id,
+                                "version must be an unsigned 32-bit integer",
+                            );
+                        }
+                    },
+                };
                 let (Some(project), Some(disasm)) = (&self.project, &self.disasm) else {
                     return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "No project loaded" } });
                 };
@@ -690,29 +721,13 @@ impl McpServer {
                 );
                 let mlil = project.ssa_listing(&llil);
                 let all = collect_ssa_vars(&mlil);
-                let filtered: Vec<_> = all
-                    .into_iter()
-                    .filter(|v| {
-                        let name_match = v
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .map(|n| n == var_name)
-                            .unwrap_or(false);
-                        let ver_match = match version {
-                            Some(want) => v
-                                .get("version")
-                                .and_then(|n| n.as_u64())
-                                .map(|n| n as u32 == want)
-                                .unwrap_or(false),
-                            None => true,
-                        };
-                        name_match && ver_match
-                    })
-                    .collect();
-                tool_result(&id, &filtered)
+                let filtered = all.iter().filter(|v| {
+                    v["name"] == var_name && version.is_none_or(|want| v["version"] == want)
+                });
+                tool_result(&id, &Rows(filtered))
             }
             "diff_against_source" => {
-                let Some(addr) = args.get("address").and_then(|a| a.as_u64()) else {
+                let Some(addr) = parse_address(&args["address"]) else {
                     return missing_param_error(&id, "address");
                 };
                 let (Some(project), Some(disasm)) = (&self.project, &self.disasm) else {
