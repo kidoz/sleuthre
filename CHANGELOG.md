@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Save changed blocks of mapped segments and load segment data directly into its final buffer, keeping the existing project format.
+- Reduce memory use when scanning long UTF-16 strings and loading symbol tables.
+- Speed up 256-byte entropy scans and show peak values across the full width of the entropy view. Hovering and clicking a bar use the peak's address.
 - Reuse SQLite statements when saving comments, bookmarks, and tags.
 - Read project annotations, navigation, and review history through accessors in `re-core`. Direct edits now share the project's undo and cache handling.
 - Apply JSONL imports as a single batch. A changed import starts a new undo history. Import counts reflect changed records after combining duplicate keys.

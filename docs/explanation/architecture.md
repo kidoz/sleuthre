@@ -95,8 +95,15 @@ the catalog, tools, resources and transport.
 ## Threading model
 
 The GUI file worker builds the debugger unwinder from the same bytes used for
-analysis and prepares the entropy map before handing the result to the UI.
-The UI installs these together when it accepts the project. Each thread creates
+analysis and streams 256-byte entropy windows before handing the result to the UI.
+The worker checks for cancellation every 256 samples. It computes the average and
+maximum over all samples and retains at most 4,096 peaks for the chart. The
+navigation band has a separate 4,096-column address index to preserve gaps.
+Each visible bar shows the highest value in its group. Hover and click use
+the same sample address. Core callers can still collect every window with
+`compute_entropy_map`.
+
+The UI installs these results together when it accepts the project. Each thread creates
 its own disassembler because Capstone handles do not implement `Send`. Per-function IL
 lifting and the xref scan use worker threads with per-thread Capstone handles and merge results in
 range order to keep output deterministic.
@@ -109,14 +116,41 @@ memory and processes requests one line at a time.
 Run `cargo bench --frozen -p re-core --bench analysis -- project/ --sample-size 20 --warm-up-time 1 --measurement-time 3`
 to measure patch and undo together, repeated saves, and read-only snapshot loads.
 The fixture has 4,096 functions in a 64 KiB segment. The annotated cases add
-a comment, bookmark and tag to each function before timing. Saves still write a
-complete snapshot in one transaction and reuse prepared statements for annotation
-rows. Explicit listing overrides still require rebuilding the classified ranges.
+a comment, bookmark and tag to each function before timing. Each save still commits
+a complete snapshot in one revision-checked transaction. It rewrites analysis and
+annotation rows using prepared statements for annotations. Explicit listing
+overrides still require rebuilding the classified ranges.
+
+Mapped bytes use SQLite incremental BLOB I/O. Saves compare existing segments in
+64 KiB blocks and write only blocks that differ. A save still reads the full
+mapped image because callers can change bytes outside the undo history. New,
+resized or renamed segments and permission changes replace the whole segment.
+Deleted segments disappear in the same transaction. On load, SQLite reads each
+BLOB into its final buffer after checking declared lengths and the total size.
 
 For local comparisons append `--save-baseline before` on the first run and
 `--baseline before` on the second. Use the same hardware, toolchain and fixture
 for both runs. Compare annotated saves against the plain save control and
 record the confidence intervals alongside the point estimates.
+
+## Checking large inputs
+
+Run each 32 MiB workload separately for process-level peak memory measurements.
+For example, build with `cargo bench --frozen -p re-core --bench large_inputs --no-run`,
+then use the executable path Cargo prints with `/usr/bin/time -l` on macOS or
+`/usr/bin/time -v` on Linux. Pass one of `strings`, `entropy` or `snapshots` as
+the executable's argument. To run all three for timing and correctness, use
+
+```sh
+cargo bench --frozen -p re-core --bench large_inputs -- strings entropy snapshots
+cargo test --frozen -p re-gui large_entropy_chart_bounds_frame_geometry -- --nocapture
+```
+
+The string fixture contains a single long UTF-16LE run. The entropy fixture
+cycles through every byte value. The snapshot case times five comment saves and
+five single-byte saves, then reopens the project to verify the changes. The GUI
+test checks a 960-point panel and reports the time to construct eight headless
+egui frames after warm-up. It excludes GPU rendering and the initial scan.
 
 For a headless GUI smoke test on a local executable, run `cargo build --frozen --release -p re-cli`
 followed by `SLEUTHRE_TEST_BINARY="$PWD/target/release/re-cli" cargo test --frozen -p re-gui worker_load_renders`.
