@@ -15,6 +15,7 @@
 - Use the same symbol importer for scripts and dialogs. Imports require regular UTF-8 files of at most 16 MiB and 250,000 lines. A failed import clears the previous preview.
 - Read project snapshots without migrating the database during CLI replay. CLI and MCP decompilation now apply the same function entry checks.
 - Require Linux and Windows workspace checks before packaging a release.
+- Update workspace dependencies (`uuid` 1.30, `rhai` 1.28, `flate2` 1.2) and inherit crate metadata.
 
 ### Fixed
 
@@ -22,6 +23,7 @@
 - Preserve user annotations that coincide with structure overlays when reopening a project.
 - Use the target architecture for type layout and read debug information from the selected original binary during re-analysis.
 - Distinguish signed AArch64 byte comparisons below zero from comparisons at or below zero.
+- Update `zbus` to 5.19.3 to address RUSTSEC-2026-0752.
 
 ## [0.8.1] - 2026-12-24
 
