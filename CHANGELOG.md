@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- MCP clients can discover paginated resources through `resources/templates/list` and reuse hexadecimal addresses returned by tools. Integer addresses remain supported.
+
+### Changed
+
+- Build the two SQLite cross-reference lookup indexes after inserting the rows on a project's first save. Both indexes commit with the snapshot. Existing projects keep their indexes and file format.
+
+### Fixed
+
+- Ignore MCP notifications without calling tools or queuing proposals. Distinguish invalid JSON-RPC requests from invalid parameters and reject incorrectly typed optional arguments instead of silently using defaults.
+
 ## [0.8.3] - 2027-01-01
 
 ### Changed

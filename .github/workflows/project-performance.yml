@@ -29,7 +29,9 @@ jobs:
       - name: Verify incremental snapshot behavior
         run: cargo test --locked -p re-core --lib db::snapshot
       - name: Measure and reopen edited projects
-        run: cargo bench --locked -p re-core --bench large_inputs -- dense snapshots
+        run: cargo bench --locked -p re-core --bench large_inputs -- dense snapshots xrefs
+      - name: Verify MCP requests, resources and tool arguments
+        run: cargo test --locked -p re-mcp
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |

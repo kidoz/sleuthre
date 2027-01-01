@@ -139,6 +139,13 @@ It still scans the tables and serializes JSON fields on each save. The temporary
 index scales with the largest table. Explicit listing overrides still require
 rebuilding the classified ranges.
 
+On the first save, SQLite enforces the cross-reference primary key as rows
+arrive. It builds the two secondary indexes on source and destination addresses
+after the inserts, inside the same revision transaction. A rollback removes
+the new indexes along with the rows. Opening an existing project for editing
+still creates any missing indexes during schema initialization. Subsequent
+saves maintain the indexes incrementally.
+
 Mapped bytes use SQLite incremental BLOB I/O. Saves compare existing segments in
 64 KiB blocks and write only blocks that differ. A save still reads the full
 mapped image because callers can change bytes outside the undo history. New,
@@ -155,9 +162,30 @@ To time ten successive single-comment edits on the annotated fixture, run
 `cargo bench --locked -p re-core --bench large_inputs -- dense`. The process
 reopens the file and checks the edited comments and table counts. The manual
 [Project performance workflow](../../.github/workflows/project-performance.yml)
-runs the database regression tests and the `dense` and `snapshots` cases on
+runs the database regression tests and the `dense`, `snapshots` and `xrefs` cases on
 Linux, Windows and macOS. Compare revisions on the same OS, filesystem and
 toolchain. Hosted runner timings are observations and have no pass threshold.
+
+To isolate the cross-reference cost, run
+`cargo bench --frozen -p re-core --bench large_inputs -- xrefs`. The fixture
+saves 300,000 calls to 8,192 destinations, changes one comment, saves again
+and verifies every edge on reopen. The timers exclude fixture construction and
+reopening. The `snapshots` case reports the initial 32 MiB image write separately
+from the later comment and byte edits.
+
+Five alternating pairs on macOS ARM64 with Rust 1.101.0 gave the following
+local baseline. Each run used a fresh process and database. Both binaries
+used the same benchmark source, with the original database code from
+`302ee00` as the control. Values show median milliseconds and the full range.
+
+| Operation | Indexes maintained during insertion | Indexes built after insertion |
+|---|---:|---:|
+| Initial cross-reference save | 1,455 (1,411–1,559) | 677 (660–747) |
+| One comment edit | 85.7 (82.0–88.4) | 86.7 (83.1–87.7) |
+
+Use paired runs because storage load can dominate elapsed time. The follow-up
+save still compares all cross-references. The GUI continues to defer edits
+while the worker owns the project.
 
 The same workflow checks a project written by 0.8.2 and recovers a SQLite
 transaction interrupted in a child process. It also builds and extracts the
