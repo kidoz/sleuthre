@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Update only new, changed or removed analysis and annotation rows when saving an existing project.
+- Run desktop saves and autosaves on a worker. Editing pauses while the save is in progress, and pending project switches and exits wait for the result.
 - Save changed blocks of mapped segments and load segment data directly into its final buffer, keeping the existing project format.
 - Reduce memory use when scanning long UTF-16 strings and loading symbol tables.
 - Speed up 256-byte entropy scans and show peak values across the full width of the entropy view. Hovering and clicking a bar use the peak's address.

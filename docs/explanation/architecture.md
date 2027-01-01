@@ -108,6 +108,13 @@ its own disassembler because Capstone handles do not implement `Send`. Per-funct
 lifting and the xref scan use worker threads with per-thread Capstone handles and merge results in
 range order to keep output deterministic.
 
+Save, Save As and autosave transfer the open project to a single worker at
+the end of the frame. The worker owns the SQLite connection, mapped image and
+undo history until it returns the project. During that interval the GUI paints
+progress and defers editing, project switches and exit. It updates the saved
+generation and recent files only on success. A recovery save still requires
+Save As. On failure the project returns with its edits and undo history intact.
+
 MCP and CLI run analysis synchronously in their own process. The MCP server keeps one project in
 memory and processes requests one line at a time.
 
@@ -117,9 +124,14 @@ Run `cargo bench --frozen -p re-core --bench analysis -- project/ --sample-size 
 to measure patch and undo together, repeated saves, and read-only snapshot loads.
 The fixture has 4,096 functions in a 64 KiB segment. The annotated cases add
 a comment, bookmark and tag to each function before timing. Each save still commits
-a complete snapshot in one revision-checked transaction. It rewrites analysis and
-annotation rows using prepared statements for annotations. Explicit listing
-overrides still require rebuilding the classified ranges.
+a complete snapshot in one revision-checked transaction. New projects write all
+rows. For an existing project, `db/snapshot.rs` compares the stored keys and
+values with one analysis or annotation collection at a time. It removes missing
+keys and writes new or changed rows. This catches direct mutations to public
+collections without maintaining a second project copy or relying on edit history.
+It still scans the tables and serializes JSON fields on each save. The temporary
+index scales with the largest table. Explicit listing overrides still require
+rebuilding the classified ranges.
 
 Mapped bytes use SQLite incremental BLOB I/O. Saves compare existing segments in
 64 KiB blocks and write only blocks that differ. A save still reads the full
@@ -132,6 +144,14 @@ For local comparisons append `--save-baseline before` on the first run and
 `--baseline before` on the second. Use the same hardware, toolchain and fixture
 for both runs. Compare annotated saves against the plain save control and
 record the confidence intervals alongside the point estimates.
+
+To time ten successive single-comment edits on the annotated fixture, run
+`cargo bench --locked -p re-core --bench large_inputs -- dense`. The process
+reopens the file and checks the edited comments and table counts. The manual
+[Project performance workflow](../../.github/workflows/project-performance.yml)
+runs the database regression tests and the `dense` and `snapshots` cases on
+Linux, Windows and macOS. Compare revisions on the same OS, filesystem and
+toolchain. Hosted runner timings are observations and have no pass threshold.
 
 ## Checking large inputs
 

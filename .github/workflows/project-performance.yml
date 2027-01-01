@@ -1,0 +1,29 @@
+name: Project performance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record revision and toolchain
+        run: |
+          git rev-parse HEAD
+          rustc -vV
+      - name: Verify incremental snapshot behavior
+        run: cargo test --locked -p re-core --lib db::snapshot
+      - name: Measure and reopen edited projects
+        run: cargo bench --locked -p re-core --bench large_inputs -- dense snapshots
