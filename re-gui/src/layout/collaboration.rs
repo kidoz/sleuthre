@@ -478,7 +478,7 @@ mod review_tests {
         }
         let project = app.project.as_ref().unwrap();
         assert_eq!(project.pending_actions().len(), 2);
-        assert!(project.review_history.is_empty());
+        assert!(project.review_history().is_empty());
         assert_eq!(project.functions.functions[&16].name, "first");
         let ctx = egui::Context::default();
         click_review_button(&mut app, &ctx, "Approve");
@@ -495,7 +495,7 @@ mod review_tests {
         assert!(project.pending_actions().is_empty());
         assert_eq!(project.functions.functions[&16].name, "parse");
         assert_eq!(project.functions.functions[&32].name, "second");
-        let history = &project.review_history;
+        let history = project.review_history();
         assert_eq!(history.len(), 2);
         for (record, (outcome, author, before)) in history.iter().zip([
             (ReviewDecision::Accepted, "Jo", "first"),

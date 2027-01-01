@@ -1018,16 +1018,7 @@ impl SleuthreApp {
         let Some(project) = &mut self.project else {
             return;
         };
-        let current = project
-            .nav_history
-            .get(..project.nav_position)
-            .and_then(|history| history.last());
-        if current != Some(&origin) {
-            project.navigate_to(origin);
-        }
-        if destination != origin {
-            project.navigate_to(destination);
-        }
+        project.follow_reference(origin, destination);
         self.current_address = destination;
         self.reset_navigation_views();
     }

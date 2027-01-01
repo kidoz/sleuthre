@@ -22,6 +22,28 @@ impl Project {
         self.cache_deps.forget(address);
     }
 
+    /// Recorded dependencies include inlined names. Call xrefs also cover
+    /// cached callers whose rendered text has no named dependency.
+    pub(super) fn invalidate_function_and_callers(&mut self, address: u64) {
+        let mut to_invalidate = self.cache_deps.dependents_of_function(address);
+        if let Some(xrefs) = self.xrefs.to_address_xrefs.get(&address) {
+            for xref in xrefs {
+                if xref.xref_type == crate::analysis::xrefs::XrefType::Call
+                    && let Some((&caller_addr, _)) = self
+                        .functions
+                        .functions
+                        .range(..=xref.from_address)
+                        .next_back()
+                {
+                    to_invalidate.insert(caller_addr);
+                }
+            }
+        }
+        for addr in to_invalidate {
+            self.invalidate_decompilation(addr);
+        }
+    }
+
     /// Use the recorded function extent when available. For an unknown extent,
     /// stop at the next known start, the segment end, or the preview budget.
     pub fn function_instructions(

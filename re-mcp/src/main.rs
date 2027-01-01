@@ -679,13 +679,13 @@ mod tests {
             assert!(server.call_tool("save_project", save, json!(2))["error"].is_object());
             let saved = Project::load(&path).unwrap();
             assert!(saved.pending_actions().is_empty());
-            assert_eq!(saved.review_history.len(), 4);
+            assert_eq!(saved.review_history().len(), 4);
             assert_eq!(
-                saved.review_history[2].applied_value.as_deref(),
+                saved.review_history()[2].applied_value.as_deref(),
                 Some("int32_t")
             );
             assert_eq!(
-                saved.review_history[0].proposal.origin,
+                saved.review_history()[0].proposal.origin,
                 re_core::project::ProposalOrigin::Mcp
             );
             assert_eq!(saved.functions.functions[&16].name, "main");

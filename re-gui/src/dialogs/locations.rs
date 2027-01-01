@@ -76,7 +76,7 @@ impl Locations {
                 }
             }
             List::History => {
-                for (i, &address) in project.nav_history.iter().enumerate().rev() {
+                for (i, &address) in project.nav_history().iter().enumerate().rev() {
                     add(Entry {
                         address,
                         visit: Some(i),
@@ -93,7 +93,7 @@ impl Locations {
             self.rows
                 .iter()
                 .position(|row| match row.visit {
-                    Some(i) => i + 1 == project.nav_position,
+                    Some(i) => i + 1 == project.nav_position(),
                     None => row.address == cursor,
                 })
                 .unwrap_or(0)
@@ -143,7 +143,7 @@ impl Locations {
         self.resume = false;
         let total = match self.list {
             List::Bookmarks => project.bookmarks.len(),
-            List::History => project.nav_history.len(),
+            List::History => project.nav_history().len(),
         };
         let noun = if self.list == List::Bookmarks {
             "bookmark"
@@ -187,14 +187,14 @@ impl Locations {
             let entry = self.rows[i];
             let prefix = entry.visit.map(|visit| {
                 let position = visit + 1;
-                let (status, color) = match position.cmp(&project.nav_position) {
+                let (status, color) = match position.cmp(&project.nav_position()) {
                     std::cmp::Ordering::Equal => ("Current".into(), syntax.label),
                     std::cmp::Ordering::Greater => (
-                        format!("Forward {}", position - project.nav_position),
+                        format!("Forward {}", position - project.nav_position()),
                         syntax.text_dim,
                     ),
                     std::cmp::Ordering::Less => (
-                        format!("Back {}", project.nav_position - position),
+                        format!("Back {}", project.nav_position() - position),
                         syntax.text_dim,
                     ),
                 };

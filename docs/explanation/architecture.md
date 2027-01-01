@@ -59,6 +59,15 @@ Patch, undo and redo rescan affected instruction spans in both reference indexes
 Patches clear the decompiler cache and its dependency graph together because
 changes to data can also affect jump tables. The original triage report stays fixed.
 
+Use `Project::rename_function` and `Project::set_comment` for direct edits.
+They capture the previous value for undo. Unchanged values preserve redo history.
+The command implementation lives in `project/edits.rs`. Review decisions go
+through `review_action`, and `review_history()` exposes the recorded decisions.
+
+Use `follow_reference(origin, destination)` for a jump and `navigate_to_visit`
+to revisit a zero-based index. The read-only `nav_history()` includes forward
+entries. The current `nav_position()` is one-based, or zero before the first visit.
+
 The project owns the edit stacks. Use `applied_edits()` and `undone_edits()` for
 read-only access, or `history_entry(index)` to read across both in chronological
 order. Use `cached_decompilation(address)` for a cached result and

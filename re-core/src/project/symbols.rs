@@ -1,45 +1,28 @@
 //! Shared symbol import for the interactive and scripted editors.
-use super::{Project, UndoCommand};
+use super::Project;
 use crate::import::symbols::ImportedSymbol;
 
 impl Project {
     pub fn import_symbols(&mut self, symbols: &[ImportedSymbol]) -> usize {
         let mut applied = 0usize;
         for sym in symbols {
-            let old_name = self
-                .functions
-                .functions
-                .get(&sym.address)
-                .map(|f| f.name.clone());
-            match old_name {
-                Some(old) if old != sym.name => {
-                    self.execute(UndoCommand::Rename {
-                        address: sym.address,
-                        old_name: old,
-                        new_name: sym.name.clone(),
-                    });
+            if self.functions.get_function(sym.address).is_some() {
+                if let Ok(true) = self.rename_function(sym.address, &sym.name) {
                     applied += 1;
                 }
-                None => {
-                    self.mark_edited();
-                    self.clear_decompilations();
-                    self.symbols.push(crate::loader::Symbol {
-                        name: sym.name.clone(),
-                        address: sym.address,
-                        size: 0,
-                        kind: crate::loader::SymbolKind::Function,
-                    });
-                    applied += 1;
-                }
-                _ => {}
-            }
-            if let Some(ref c) = sym.comment {
-                let old_comment = self.comments.get(&sym.address).cloned();
-                self.execute(UndoCommand::Comment {
+            } else {
+                self.mark_edited();
+                self.clear_decompilations();
+                self.symbols.push(crate::loader::Symbol {
+                    name: sym.name.clone(),
                     address: sym.address,
-                    old_comment,
-                    new_comment: Some(c.clone()),
+                    size: 0,
+                    kind: crate::loader::SymbolKind::Function,
                 });
+                applied += 1;
+            }
+            if let Some(comment) = &sym.comment {
+                self.set_comment(sym.address, Some(comment));
             }
         }
         applied

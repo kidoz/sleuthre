@@ -157,7 +157,7 @@ fn legacy_project_preserves_annotation_and_originless_pending_proposal() {
         assert_eq!(proposal.id, id);
         assert_eq!(proposal.origin, re_core::project::ProposalOrigin::Unknown);
         assert_eq!(proposal.confidence, Some(0.9));
-        assert!(project.review_history.is_empty());
+        assert!(project.review_history().is_empty());
         assert_eq!(proposal.rationale, "peer note");
         assert!(matches!(&proposal.kind,
             re_core::project::ActionKind::Comment { address: 0x1001, new_comment } if new_comment == "replacement"));
