@@ -130,36 +130,16 @@ impl Project {
 
     fn proposal_command(&self, kind: &ActionKind) -> Result<UndoCommand> {
         Ok(match kind {
-            ActionKind::Bookmark { address, note } => UndoCommand::SetBookmark {
-                address: *address,
-                before: self.bookmarks.get(address).cloned(),
-                after: note.clone(),
-            },
+            ActionKind::Bookmark { address, note } => {
+                self.bookmark_command(*address, note.as_deref())
+            }
             ActionKind::Tag {
                 address,
                 tag,
                 present,
-            } => {
-                if self
-                    .tags
-                    .get(address)
-                    .is_some_and(|tags| tags.contains(tag))
-                    == *present
-                {
-                    return Err(Error::Analysis("Tag already in requested state".into()));
-                }
-                if *present {
-                    UndoCommand::AddTag {
-                        address: *address,
-                        tag: tag.clone(),
-                    }
-                } else {
-                    UndoCommand::RemoveTag {
-                        address: *address,
-                        tag: tag.clone(),
-                    }
-                }
-            }
+            } => self
+                .tag_command(*address, tag, *present)
+                .ok_or_else(|| Error::Analysis("Tag already in requested state".into()))?,
             ActionKind::AcceptCandidate {
                 function,
                 base,

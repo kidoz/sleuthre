@@ -1058,7 +1058,7 @@ impl SleuthreApp {
         self.comment_input = self
             .project
             .as_ref()
-            .and_then(|project| project.comments.get(&address))
+            .and_then(|project| project.comments().get(&address))
             .cloned()
             .unwrap_or_default();
     }

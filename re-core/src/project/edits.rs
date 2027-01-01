@@ -106,23 +106,6 @@ impl Project {
         Ok(true)
     }
 
-    pub(super) fn comment_command(&self, address: u64, text: Option<&str>) -> UndoCommand {
-        UndoCommand::Comment {
-            address,
-            old_comment: self.comments.get(&address).cloned(),
-            new_comment: text.map(str::to_owned),
-        }
-    }
-
-    /// Set or remove a comment. Unchanged text leaves the undo history intact.
-    pub fn set_comment(&mut self, address: u64, text: Option<&str>) -> bool {
-        if self.comments.get(&address).map(String::as_str) == text {
-            return false;
-        }
-        self.execute(self.comment_command(address, text));
-        true
-    }
-
     /// Execute a command and push it onto the undo stack, clearing redo.
     /// Returns a description for the output log.
     pub fn execute(&mut self, cmd: UndoCommand) -> String {

@@ -1479,7 +1479,7 @@ fn function_ribbon_toggles_without_jumping_and_updates_filtered_rows() {
         app.project
             .as_ref()
             .unwrap()
-            .bookmarks
+            .bookmarks()
             .contains_key(&address)
     );
     click(&mut app, &ctx, "Bookmarked");
@@ -1509,7 +1509,7 @@ fn tag_dialog_keeps_the_row_target_and_rejects_duplicates() {
         draw(&mut app, &ctx, 800.0, vec![]);
         draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
         let project = app.project.as_ref().unwrap();
-        assert_eq!(project.tags[&address], ["review"]);
+        assert_eq!(project.tags()[&address], ["review"]);
         assert_eq!(project.edit_generation() == before, duplicate);
         assert_eq!(app.tag_address.is_some(), duplicate);
         assert_eq!(app.cursor(), address + 4);
@@ -1563,7 +1563,7 @@ fn edit_history_filtered_range_requires_confirmation_and_preserves_cursor() {
     let p = app.project.as_ref().unwrap();
     assert_eq!(p.undone_edits().len(), 3);
     assert!(!p.types.types.contains_key("Résumé"));
-    assert!(!p.comments.contains_key(&address));
+    assert!(!p.comments().contains_key(&address));
     click(&mut app, &ctx, "Redo this edit");
     assert!(
         app.project
@@ -1574,7 +1574,7 @@ fn edit_history_filtered_range_requires_confirmation_and_preserves_cursor() {
             .contains_key("Résumé")
     );
     click(&mut app, &ctx, "Redo next");
-    assert_eq!(app.project.as_ref().unwrap().comments[&address], "review");
+    assert_eq!(app.project.as_ref().unwrap().comments()[&address], "review");
     assert_eq!(app.cursor(), address);
 }
 
@@ -1653,9 +1653,9 @@ fn annotations_preview_each_kind_and_open_only_the_selected_destination() {
     let start = app.cursor();
     let data = 0x140002000;
     let p = app.project.as_mut().unwrap();
-    p.comments.insert(start, "Read greeting".into());
-    p.tags.insert(start, vec!["startup".into()]);
-    p.bookmarks.insert(data, "Greeting".into());
+    p.set_comment(start, Some("Read greeting"));
+    p.set_tag(start, "startup", true);
+    p.set_bookmark(data, Some("Greeting"));
     let history = p.nav_history().to_vec();
     draw(&mut app, &ctx, 650.0, vec![location_shortcut(egui::Key::A)]);
     assert!(app.annotations.active);
@@ -1689,8 +1689,7 @@ fn annotations_inline_comment_edit_refreshes_filter_and_undo_restores_the_match(
     app.project
         .as_mut()
         .unwrap()
-        .comments
-        .insert(address, "Check résumé".into());
+        .set_comment(address, Some("Check résumé"));
     app.annotations.open();
     draw(&mut app, &ctx, 800.0, vec![]);
     draw(
@@ -1710,7 +1709,10 @@ fn annotations_inline_comment_edit_refreshes_filter_and_undo_restores_the_match(
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
     let frame = draw(&mut app, &ctx, 800.0, vec![]);
     assert!(graph_text(&frame, "No matches.").is_some());
-    assert_eq!(app.project.as_ref().unwrap().comments[&address], "Reviewed");
+    assert_eq!(
+        app.project.as_ref().unwrap().comments()[&address],
+        "Reviewed"
+    );
     app.project.as_mut().unwrap().undo().unwrap();
     let frame = draw(&mut app, &ctx, 800.0, vec![]);
     assert!(graph_text(&frame, "1 of 1 annotation").is_some());
@@ -1723,8 +1725,9 @@ fn annotations_tag_edit_rejects_duplicate_and_escape_cancels_only_the_edit() {
     let ctx = egui::Context::default();
     let start = app.cursor();
     let p = app.project.as_mut().unwrap();
-    p.tags.insert(start, vec!["pending".into(), "init".into()]);
-    p.comments.insert(start, "Message".into());
+    p.set_tag(start, "pending", true);
+    p.set_tag(start, "init", true);
+    p.set_comment(start, Some("Message"));
     let before = p.edit_generation();
     app.annotations.open();
     click(&mut app, &ctx, "Tags");
@@ -1751,9 +1754,9 @@ fn annotations_tag_edit_rejects_duplicate_and_escape_cancels_only_the_edit() {
     );
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
     let p = app.project.as_mut().unwrap();
-    assert_eq!(p.tags[&start], ["checked", "init"]);
+    assert_eq!(p.tags()[&start], ["checked", "init"]);
     p.undo().unwrap();
-    assert_eq!(p.tags[&start], ["pending", "init"]);
+    assert_eq!(p.tags()[&start], ["pending", "init"]);
 }
 
 #[test]
@@ -1764,8 +1767,7 @@ fn annotations_stale_editor_cannot_replace_a_newer_comment() {
     app.project
         .as_mut()
         .unwrap()
-        .comments
-        .insert(address, "First".into());
+        .set_comment(address, Some("First"));
     app.annotations.open();
     click(&mut app, &ctx, "Edit comment");
     draw(&mut app, &ctx, 800.0, vec![]);
@@ -1785,7 +1787,7 @@ fn annotations_stale_editor_cannot_replace_a_newer_comment() {
         });
     let frame = draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
     assert!(graph_text(&frame, "The project changed.").is_some());
-    assert_eq!(app.project.as_ref().unwrap().comments[&address], "Newer");
+    assert_eq!(app.project.as_ref().unwrap().comments()[&address], "Newer");
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
     let frame = draw(&mut app, &ctx, 800.0, vec![]);
     assert!(graph_text(&frame, "Edit comment").is_some());
@@ -1801,8 +1803,7 @@ fn annotations_unmapped_bookmark_allows_empty_note_and_undoable_removal() {
     app.project
         .as_mut()
         .unwrap()
-        .bookmarks
-        .insert(u64::MAX, "Old".into());
+        .set_bookmark(u64::MAX, Some("Old"));
     app.annotations.open();
     draw(&mut app, &ctx, 800.0, vec![]);
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
@@ -1811,15 +1812,15 @@ fn annotations_unmapped_bookmark_allows_empty_note_and_undoable_removal() {
     draw(&mut app, &ctx, 800.0, vec![]);
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Backspace)]);
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
-    assert_eq!(app.project.as_ref().unwrap().bookmarks[&u64::MAX], "");
+    assert_eq!(app.project.as_ref().unwrap().bookmarks()[&u64::MAX], "");
     click(&mut app, &ctx, "Edit note");
     click(&mut app, &ctx, "Remove");
     let p = app.project.as_mut().unwrap();
-    assert!(!p.bookmarks.contains_key(&u64::MAX));
+    assert!(!p.bookmarks().contains_key(&u64::MAX));
     p.undo().unwrap();
-    assert_eq!(p.bookmarks[&u64::MAX], "");
+    assert_eq!(p.bookmarks()[&u64::MAX], "");
     p.undo().unwrap();
-    assert_eq!(p.bookmarks[&u64::MAX], "Old");
+    assert_eq!(p.bookmarks()[&u64::MAX], "Old");
 }
 
 #[test]
@@ -1864,11 +1865,9 @@ fn locations_editing_a_bookmark_preserves_the_filter_and_undo_restores_the_note(
     let ctx = egui::Context::default();
     let origin = app.cursor();
     let address = 0x140002000;
-    app.project
-        .as_mut()
-        .unwrap()
-        .bookmarks
-        .extend([(origin, "Start".into()), (address, "Banner title".into())]);
+    let p = app.project.as_mut().unwrap();
+    p.set_bookmark(origin, Some("Start"));
+    p.set_bookmark(address, Some("Banner title"));
     click(&mut app, &ctx, "Browse…");
     let filtered = draw(
         &mut app,
@@ -1891,7 +1890,7 @@ fn locations_editing_a_bookmark_preserves_the_filter_and_undo_restores_the_note(
     let resumed = draw(&mut app, &ctx, 800.0, vec![]);
     assert!(graph_text(&resumed, "1 of 2 bookmarks").is_some());
     assert_eq!(
-        app.project.as_ref().unwrap().bookmarks[&address],
+        app.project.as_ref().unwrap().bookmarks()[&address],
         "Banner updated"
     );
     assert_eq!(app.cursor(), origin);
@@ -1899,7 +1898,7 @@ fn locations_editing_a_bookmark_preserves_the_filter_and_undo_restores_the_note(
     assert!(!app.locations.active);
     let p = app.project.as_mut().unwrap();
     p.undo().unwrap();
-    assert_eq!(p.bookmarks[&address], "Banner title");
+    assert_eq!(p.bookmarks()[&address], "Banner title");
 }
 
 #[test]
@@ -1936,17 +1935,17 @@ fn locations_history_can_bookmark_a_preview_without_navigating() {
     click_at(&mut app, &ctx, 800.0, save);
     assert!(app.bookmark_address.is_none());
     assert_eq!(
-        app.project.as_ref().unwrap().bookmarks[&origin],
+        app.project.as_ref().unwrap().bookmarks()[&origin],
         "Saved visit"
     );
     click(&mut app, &ctx, "Edit note");
     click(&mut app, &ctx, "Remove");
     assert_eq!(app.cursor(), 0x140002000);
     let p = app.project.as_mut().unwrap();
-    assert!(!p.bookmarks.contains_key(&origin));
+    assert!(!p.bookmarks().contains_key(&origin));
     assert_eq!(p.nav_history(), [origin, 0x140002000]);
     p.undo().unwrap();
-    assert_eq!(p.bookmarks[&origin], "Saved visit");
+    assert_eq!(p.bookmarks()[&origin], "Saved visit");
 }
 
 #[test]
@@ -1954,11 +1953,10 @@ fn locations_search_supports_sections_symbols_and_unmapped_notes() {
     let mut app = fixture();
     let ctx = egui::Context::default();
     let start = app.cursor();
-    app.project.as_mut().unwrap().bookmarks.extend([
-        (start, String::new()),
-        (0x140003038, "Output".into()),
-        (u64::MAX, "Unavailable".into()),
-    ]);
+    let p = app.project.as_mut().unwrap();
+    p.set_bookmark(start, Some(""));
+    p.set_bookmark(0x140003038, Some("Output"));
+    p.set_bookmark(u64::MAX, Some("Unavailable"));
     draw(&mut app, &ctx, 650.0, vec![location_shortcut(egui::Key::D)]);
     assert!(app.locations.active);
     assert!(app.bookmark_address.is_none());
@@ -2005,8 +2003,7 @@ fn undoing_a_bookmark_note_edit_restores_the_original_note() {
     app.project
         .as_mut()
         .unwrap()
-        .bookmarks
-        .insert(address, "original".into());
+        .set_bookmark(address, Some("original"));
     app.bookmark_address = Some(address);
     app.bookmark_input = "revised".into();
     app.edit_focus = true;
@@ -2014,9 +2011,9 @@ fn undoing_a_bookmark_note_edit_restores_the_original_note() {
     draw(&mut app, &ctx, 800.0, vec![]);
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
     let project = app.project.as_mut().unwrap();
-    assert_eq!(project.bookmarks[&address], "revised");
+    assert_eq!(project.bookmarks()[&address], "revised");
     project.undo().unwrap();
-    assert_eq!(project.bookmarks[&address], "original");
+    assert_eq!(project.bookmarks()[&address], "original");
 }
 
 #[test]
@@ -2091,7 +2088,7 @@ fn listing_comment_is_editable_cancelable_and_undoable() {
     );
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Enter)]);
     assert_eq!(app.comment_address, None);
-    assert_eq!(app.project.as_ref().unwrap().comments[&addr], "note λ");
+    assert_eq!(app.project.as_ref().unwrap().comments()[&addr], "note λ");
     click(&mut app, &ctx, ";");
     assert_eq!(app.comment_address, Some(addr));
     draw(
@@ -2103,11 +2100,11 @@ fn listing_comment_is_editable_cancelable_and_undoable() {
     draw(&mut app, &ctx, 800.0, vec![press(egui::Key::Escape)]);
     assert_eq!(app.comment_address, None);
     let project = app.project.as_mut().unwrap();
-    assert_eq!(project.comments[&addr], "note λ");
+    assert_eq!(project.comments()[&addr], "note λ");
     project.undo().unwrap();
-    assert!(!project.comments.contains_key(&addr));
+    assert!(!project.comments().contains_key(&addr));
     project.redo().unwrap();
-    assert_eq!(project.comments[&addr], "note λ");
+    assert_eq!(project.comments()[&addr], "note λ");
     assert_eq!(app.cursor(), addr);
 }
 
@@ -3478,7 +3475,7 @@ fn focus_mode_double_click_and_restore_button_keep_navigation_and_edits() {
     assert_eq!(app.dock_state.iter_all_tabs().count(), 1);
     assert_eq!(app.cursor(), 0x140002000);
     let p = app.project.as_mut().unwrap();
-    assert_eq!(p.comments[&0x140002000], "keep");
+    assert_eq!(p.comments()[&0x140002000], "keep");
     assert_eq!(p.navigate_back(), Some(origin));
     assert!(p.can_undo());
 }
@@ -4886,8 +4883,8 @@ fn switching_project_discards_old_plugin_results_and_closes_collaboration() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let project = app.project.as_ref().unwrap();
-    assert_eq!(project.comments[&2], "current");
-    assert!(!project.comments.contains_key(&1));
+    assert_eq!(project.comments()[&2], "current");
+    assert!(!project.comments().contains_key(&1));
 }
 
 #[test]

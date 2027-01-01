@@ -27,7 +27,7 @@ impl Entry {
         Location {
             address: self.address,
             text: project
-                .bookmarks
+                .bookmarks()
                 .get(&self.address)
                 .map(String::as_str)
                 .unwrap_or_default(),
@@ -68,7 +68,7 @@ impl Locations {
         };
         match self.list {
             List::Bookmarks => {
-                for &address in project.bookmarks.keys() {
+                for &address in project.bookmarks().keys() {
                     add(Entry {
                         address,
                         visit: None,
@@ -142,7 +142,7 @@ impl Locations {
         self.opening = false;
         self.resume = false;
         let total = match self.list {
-            List::Bookmarks => project.bookmarks.len(),
+            List::Bookmarks => project.bookmarks().len(),
             List::History => project.nav_history().len(),
         };
         let noun = if self.list == List::Bookmarks {
@@ -247,7 +247,7 @@ impl SleuthreApp {
                         ui.weak("Select a location to see its note and nearby code or data.");
                         return;
                     };
-                    if let Some(note) = project.bookmarks.get(&entry.address) {
+                    if let Some(note) = project.bookmarks().get(&entry.address) {
                         let note = if note.is_empty() {
                             "Bookmarked".into()
                         } else {
@@ -283,7 +283,7 @@ impl SleuthreApp {
                     jump = target;
                 }
                 if let Some(entry) = entry {
-                    let saved = project.bookmarks.contains_key(&entry.address);
+                    let saved = project.bookmarks().contains_key(&entry.address);
                     let label = if saved { "Edit note" } else { "Bookmark…" };
                     if ui
                         .add_enabled(saved || target.is_some(), egui::Button::new(label))
@@ -293,7 +293,7 @@ impl SleuthreApp {
                     }
                 }
                 if let Some(addr) = current
-                    && !project.bookmarks.contains_key(&addr)
+                    && !project.bookmarks().contains_key(&addr)
                     && entry.is_none_or(|e| e.address != addr)
                     && ui
                         .button("Bookmark current")

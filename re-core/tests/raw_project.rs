@@ -128,7 +128,7 @@ fn project_written_by_v0_7_1_opens_and_resaves() {
         assert!(project.triage_report.is_none());
         assert!(project.prepare_replay().is_err());
         assert_eq!(project.memory_map.get_data(0x1000, 4), Some(&b"ABCD"[..]));
-        assert_eq!(project.comments[&0x1001], "legacy annotation");
+        assert_eq!(project.comments()[&0x1001], "legacy annotation");
         if pass == 0 {
             project.save(&path).unwrap();
         }
@@ -151,7 +151,7 @@ fn legacy_project_preserves_annotation_and_originless_pending_proposal() {
         .unwrap();
     for pass in 0..2 {
         let mut project = Project::load(&path).unwrap();
-        assert_eq!(project.comments[&0x1001], "legacy annotation");
+        assert_eq!(project.comments()[&0x1001], "legacy annotation");
         assert_eq!(project.pending_actions().len(), 1);
         let proposal = &project.pending_actions()[0];
         assert_eq!(proposal.id, id);
@@ -293,7 +293,7 @@ fn replay_checks_original_input_settings_and_findings_without_mutation() {
         analyze_binary_with_triage(&pe, AnalysisMode::Deep, None, |_| {}).unwrap();
     let mut project = result.project;
     project.triage_report = Some(Arc::new(report));
-    project.comments.insert(0x140001000, "keep".into());
+    project.set_comment(0x140001000, Some("keep"));
     let path = project_path();
     project.save_new(&path).unwrap();
     drop(project);
@@ -328,7 +328,7 @@ fn replay_checks_original_input_settings_and_findings_without_mutation() {
         project.prepare_replay().unwrap().run(&pe).unwrap(),
         ReplayOutcome::Changed(vec!["findings"])
     );
-    assert_eq!(project.comments[&0x140001000], "keep");
+    assert_eq!(project.comments()[&0x140001000], "keep");
     project
         .analysis_recipe
         .as_mut()

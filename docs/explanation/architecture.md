@@ -59,8 +59,12 @@ Patch, undo and redo rescan affected instruction spans in both reference indexes
 Patches clear the decompiler cache and its dependency graph together because
 changes to data can also affect jump tables. The original triage report stays fixed.
 
-Use `Project::rename_function` and `Project::set_comment` for direct edits.
+Use `Project::rename_function`, `set_comment`, `set_bookmark` and `set_tag` for direct edits.
 They capture the previous value for undo. Unchanged values preserve redo history.
+Use `comments()`, `bookmarks()` and `tags()` for read-only access. An empty note
+keeps a bookmark, while `set_bookmark(address, None)` removes it. The annotation
+methods live in `project/annotations.rs`. Snapshot loading, saving and revision
+checks live in `project/persistence.rs`.
 The command implementation lives in `project/edits.rs`. Review decisions go
 through `review_action`, and `review_history()` exposes the recorded decisions.
 

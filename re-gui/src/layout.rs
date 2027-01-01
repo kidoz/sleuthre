@@ -1695,8 +1695,8 @@ impl SleuthreApp {
                             self.xref_address = Some(address);
                         }
                         for (label, text) in [
-                            ("Comment", project.comments.get(&address)),
-                            ("Bookmark", project.bookmarks.get(&address)),
+                            ("Comment", project.comments().get(&address)),
+                            ("Bookmark", project.bookmarks().get(&address)),
                         ] {
                             ui.add_space(12.0);
                             ui.strong(label);
@@ -2047,7 +2047,7 @@ impl SleuthreApp {
         let count = project.functions.functions.len();
         if self.cached_func_list_dirty || self.cached_func_count != count {
             self.cached_function_tags = project.all_tags();
-            self.cached_bookmarks = project.bookmarks.keys().copied().collect();
+            self.cached_bookmarks = project.bookmarks().keys().copied().collect();
             if let Some(tag) = &self.function_options.tag
                 && self.cached_function_tags.binary_search(tag).is_err()
             {
@@ -2158,7 +2158,7 @@ impl SleuthreApp {
                                 jump = Some(addr);
                             }
                             name_resp.context_menu(|ui| {
-                                let label = if project.bookmarks.contains_key(&addr) {
+                                let label = if project.bookmarks().contains_key(&addr) {
                                     "Edit bookmark…"
                                 } else {
                                     "Bookmark with note…"
@@ -2174,7 +2174,7 @@ impl SleuthreApp {
                                     ui.close();
                                 }
                                 // Show existing tags with remove option
-                                if let Some(tags) = project.tags.get(&addr)
+                                if let Some(tags) = project.tags().get(&addr)
                                     && !tags.is_empty()
                                 {
                                     ui.separator();
@@ -2192,19 +2192,13 @@ impl SleuthreApp {
                 }
 
                 if let Some(project) = &mut self.project {
-                    use re_core::project::UndoCommand;
                     if let Some(address) = toggle_bookmark {
-                        let before = project.bookmarks.get(&address).cloned();
-                        let after = before.is_none().then(String::new);
-                        project.execute(UndoCommand::SetBookmark {
-                            address,
-                            before,
-                            after,
-                        });
+                        let after = (!project.bookmarks().contains_key(&address)).then_some("");
+                        project.set_bookmark(address, after);
                         ui.ctx().request_repaint();
                     }
                     if let Some((address, tag)) = remove_tag {
-                        project.execute(UndoCommand::RemoveTag { address, tag });
+                        project.set_tag(address, &tag, false);
                     }
                 }
                 self.show_bookmarks(ui, row_height, &mut jump, &mut edit_bookmark);
@@ -2254,7 +2248,7 @@ impl SleuthreApp {
                     .id_salt("bookmark_scroll")
                     .show_rows(ui, row_height, self.cached_bookmarks.len(), |ui, range| {
                         for &addr in &self.cached_bookmarks[range] {
-                            let Some(note) = project.bookmarks.get(&addr) else {
+                            let Some(note) = project.bookmarks().get(&addr) else {
                                 continue;
                             };
                             let name = self
@@ -2629,7 +2623,7 @@ fn function_row(
         .map_or(0, Vec::len)
         .to_string();
     let tags = project
-        .tags
+        .tags()
         .get(&addr)
         .map(|t| t.join(", "))
         .unwrap_or_default();
@@ -2643,7 +2637,7 @@ fn function_row(
         egui::Sense::hover(),
     );
     let icon = egui::Rect::from_min_size(slot.min, egui::vec2(BOOKMARK_WIDTH, row_height));
-    let marked = project.bookmarks.contains_key(&addr);
+    let marked = project.bookmarks().contains_key(&addr);
     let hint = if marked {
         "Remove function bookmark and note (Undo restores both)"
     } else {

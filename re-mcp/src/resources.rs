@@ -57,7 +57,7 @@ impl McpServer {
                         &self,
                         serializer: S,
                     ) -> std::result::Result<S::Ok, S::Error> {
-                        serializer.collect_map(self.1.rows(self.0.comments.iter()).0)
+                        serializer.collect_map(self.1.rows(self.0.comments().iter()).0)
                     }
                 }
                 resource_result(&id, uri, &Comments(project, page))

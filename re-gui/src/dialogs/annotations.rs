@@ -43,9 +43,9 @@ impl Entry {
     fn location(self, project: &Project) -> Location<'_> {
         let address = self.address;
         let text = match self.kind {
-            Kind::Comment => project.comments.get(&address),
-            Kind::Tag(i) => project.tags.get(&address).and_then(|tags| tags.get(i)),
-            Kind::Bookmark => project.bookmarks.get(&address),
+            Kind::Comment => project.comments().get(&address),
+            Kind::Tag(i) => project.tags().get(&address).and_then(|tags| tags.get(i)),
+            Kind::Bookmark => project.bookmarks().get(&address),
         };
         Location {
             address,
@@ -112,12 +112,7 @@ impl Editor {
                 value = value.trim();
                 if value.is_empty() {
                     error = Some("Enter a tag name.");
-                } else if value != before
-                    && project
-                        .tags
-                        .get(&entry.address)
-                        .is_some_and(|tags| tags.iter().any(|tag| tag == value))
-                {
+                } else if value != before && project.has_tag(entry.address, value) {
                     error = Some("This function already has that tag.");
                 }
             }
@@ -203,19 +198,19 @@ impl Annotations {
             }
         };
         if matches!(self.scope, Scope::All | Scope::Comments) {
-            for &address in project.comments.keys() {
+            for &address in project.comments().keys() {
                 add(address, Kind::Comment);
             }
         }
         if matches!(self.scope, Scope::All | Scope::Tags) {
-            for (&address, tags) in &project.tags {
+            for (&address, tags) in project.tags() {
                 for i in 0..tags.len() {
                     add(address, Kind::Tag(i));
                 }
             }
         }
         if matches!(self.scope, Scope::All | Scope::Bookmarks) {
-            for &address in project.bookmarks.keys() {
+            for &address in project.bookmarks().keys() {
                 add(address, Kind::Bookmark);
             }
         }

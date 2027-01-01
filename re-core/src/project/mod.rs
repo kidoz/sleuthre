@@ -1,3 +1,4 @@
+mod annotations;
 mod decompile;
 mod edits;
 pub use edits::UndoCommand;
@@ -167,7 +168,7 @@ pub struct Project {
     pub xrefs: XrefManager,
     pub strings: StringsManager,
     pub constants: ConstantScanner,
-    pub comments: HashMap<u64, String>,
+    comments: HashMap<u64, String>,
     pending_actions: Vec<PendingAction>,
     review_history: Vec<ReviewedAction>,
     db: Option<Database>,
@@ -178,8 +179,8 @@ pub struct Project {
     pub symbols: Vec<Symbol>,
     pub libraries: Vec<String>,
     pub types: TypeManager,
-    pub bookmarks: BTreeMap<u64, String>,
-    pub tags: BTreeMap<u64, Vec<String>>,
+    bookmarks: BTreeMap<u64, String>,
+    tags: BTreeMap<u64, Vec<String>>,
     decompilation_cache: HashMap<u64, crate::il::hlil::DecompiledCode>,
     /// Dependency graph for surgical decompile-cache invalidation.
     cache_deps: CacheDependencyGraph,
@@ -694,17 +695,6 @@ impl Project {
         abi.arg_regs
             .iter()
             .position(|r| crate::il::mlil::canonical_register(r) == canon)
-    }
-
-    /// Get all unique tags used across the project.
-    pub fn all_tags(&self) -> Vec<String> {
-        let mut set = std::collections::BTreeSet::new();
-        for tags in self.tags.values() {
-            for t in tags {
-                set.insert(t.clone());
-            }
-        }
-        set.into_iter().collect()
     }
 
     /// Visits in chronological order, including forward history.

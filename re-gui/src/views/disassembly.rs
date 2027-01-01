@@ -267,7 +267,7 @@ impl SleuthreApp {
                     ui,
                     &mut slot,
                     width,
-                    project.comments.get(&addr).map(String::as_str),
+                    project.comments().get(&addr).map(String::as_str),
                     selected || row_area.contains_pointer(),
                     &self.syntax,
                 ) && self.comment_address.is_none()
@@ -302,7 +302,7 @@ impl SleuthreApp {
                 let response = response.on_hover_ui(|ui| {
                     ui.monospace(format!("{addr:08X}  {full_bytes}"));
                     ui.monospace(format!("{} {}", insn.mnemonic, insn.op_str));
-                    if let Some(comment) = project.comments.get(&addr) {
+                    if let Some(comment) = project.comments().get(&addr) {
                         ui.label(comment);
                     }
                     if let Some(to) = target {

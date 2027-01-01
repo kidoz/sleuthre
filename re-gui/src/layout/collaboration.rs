@@ -409,7 +409,7 @@ mod review_tests {
     fn tag_rename_produces_two_reviewable_peer_changes() {
         let mut app = SleuthreApp::default();
         let mut p = Project::new("sample".into(), "sample.bin".into());
-        p.tags.insert(16, vec!["todo".into()]);
+        p.set_tag(16, "todo", true);
         app.project = Some(p);
         let rename = re_core::project::UndoCommand::RenameTag {
             address: 16,
@@ -420,19 +420,19 @@ mod review_tests {
             app.receive_collab_event(&event);
         }
         let p = app.project.as_mut().unwrap();
-        assert_eq!(p.tags[&16], ["todo"]);
+        assert_eq!(p.tags()[&16], ["todo"]);
         assert_eq!(p.pending_actions().len(), 2);
         p.approve_action(p.pending_actions()[0].id).unwrap();
-        assert_eq!(p.tags[&16], ["todo", "done"]);
+        assert_eq!(p.tags()[&16], ["todo", "done"]);
         p.approve_action(p.pending_actions()[0].id).unwrap();
-        assert_eq!(p.tags[&16], ["done"]);
+        assert_eq!(p.tags()[&16], ["done"]);
     }
 
     #[test]
     fn peer_bookmarks_and_tags_are_reviewed_and_undo_uses_local_state() {
         let mut app = SleuthreApp::default();
         let mut p = Project::new("sample".into(), "sample.bin".into());
-        p.bookmarks.insert(16, "original".into());
+        p.set_bookmark(16, Some("original"));
         app.project = Some(p);
         for kind in ["add_bookmark", "add_tag"] {
             app.receive_collab_event(&CollabEvent {
@@ -443,13 +443,13 @@ mod review_tests {
             });
         }
         let p = app.project.as_mut().unwrap();
-        assert_eq!(p.bookmarks[&16], "original");
-        assert!(p.tags.is_empty());
+        assert_eq!(p.bookmarks()[&16], "original");
+        assert!(p.tags().is_empty());
         assert_eq!(p.pending_actions().len(), 2);
         p.approve_action(p.pending_actions()[0].id).unwrap();
-        assert_eq!(p.bookmarks[&16], "new");
+        assert_eq!(p.bookmarks()[&16], "new");
         p.undo().unwrap();
-        assert_eq!(p.bookmarks[&16], "original");
+        assert_eq!(p.bookmarks()[&16], "original");
     }
 
     #[test]

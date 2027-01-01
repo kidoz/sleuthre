@@ -29,7 +29,7 @@ impl SleuthreApp {
         self.bookmark_input = self
             .project
             .as_ref()
-            .and_then(|project| project.bookmarks.get(&address))
+            .and_then(|project| project.bookmarks().get(&address))
             .cloned()
             .unwrap_or_default();
     }

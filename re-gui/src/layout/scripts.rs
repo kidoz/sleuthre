@@ -80,7 +80,7 @@ impl SleuthreApp {
             .map(|s| (s.address, s.value.clone()))
             .collect();
         let comments: Vec<(u64, String)> = project
-            .comments
+            .comments()
             .iter()
             .map(|(&a, t)| (a, t.clone()))
             .collect();
@@ -393,10 +393,10 @@ mod tests {
             false,
         );
         let project = app.project.as_mut().unwrap();
-        assert_eq!(project.comments[&0x1000], "plugin");
+        assert_eq!(project.comments()[&0x1000], "plugin");
         project.undo().unwrap();
-        assert_eq!(project.comments[&0x1000], "call(a,  b)");
+        assert_eq!(project.comments()[&0x1000], "call(a,  b)");
         project.undo().unwrap();
-        assert!(project.comments.is_empty());
+        assert!(project.comments().is_empty());
     }
 }

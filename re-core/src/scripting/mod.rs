@@ -325,7 +325,7 @@ impl ScriptEngine {
         scope.push("strings", string_list);
 
         let comment_list: Vec<Dynamic> = project
-            .comments
+            .comments()
             .iter()
             .map(|(&addr, text)| {
                 let mut map = rhai::Map::new();

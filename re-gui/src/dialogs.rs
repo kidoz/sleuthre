@@ -8,7 +8,7 @@ pub(crate) mod raw_image;
 pub(crate) mod search;
 
 use eframe::egui;
-use re_core::project::{ActionKind, PendingAction, ProposalOrigin, ReviewDecision, UndoCommand};
+use re_core::project::{ActionKind, PendingAction, ProposalOrigin, ReviewDecision};
 
 use crate::app::SleuthreApp;
 
@@ -614,7 +614,7 @@ impl SleuthreApp {
             let saved = self
                 .project
                 .as_ref()
-                .is_some_and(|p| p.bookmarks.contains_key(&address));
+                .is_some_and(|p| p.bookmarks().contains_key(&address));
             ui.set_width((ctx.content_rect().width() - 52.0).clamp(240.0, 360.0));
             ui.heading(if saved {
                 "Edit bookmark"
@@ -636,22 +636,11 @@ impl SleuthreApp {
             ui.horizontal(|ui| {
                 if let Some(p) = &mut self.project {
                     if ui.button("Save").clicked() || enter {
-                        if p.bookmarks.get(&address) != Some(&self.bookmark_input) {
-                            p.execute(UndoCommand::SetBookmark {
-                                address,
-                                before: p.bookmarks.get(&address).cloned(),
-                                after: Some(self.bookmark_input.clone()),
-                            });
-                        }
+                        p.set_bookmark(address, Some(&self.bookmark_input));
                         ui.close();
                     }
-                    if let Some(note) = p.bookmarks.get(&address)
-                        && ui.button("Remove").clicked()
-                    {
-                        p.execute(UndoCommand::RemoveBookmark {
-                            address,
-                            note: note.clone(),
-                        });
+                    if saved && ui.button("Remove").clicked() {
+                        p.set_bookmark(address, None);
                         ui.close();
                     }
                 }
@@ -674,7 +663,7 @@ impl SleuthreApp {
                 ui.close();
                 return;
             };
-            let tags = project.tags.get(&addr);
+            let tags = project.tags().get(&addr);
             if let Some(tags) = tags
                 && !tags.is_empty()
             {
@@ -697,7 +686,7 @@ impl SleuthreApp {
             });
             let enter = edit_text(ui, &mut self.tag_input, &mut self.edit_focus);
             let tag = self.tag_input.trim();
-            let duplicate = tags.is_some_and(|tags| tags.iter().any(|t| t == tag));
+            let duplicate = project.has_tag(addr, tag);
             if duplicate {
                 ui.weak("This function already has that tag.");
             }
@@ -705,10 +694,7 @@ impl SleuthreApp {
                 let enabled = !tag.is_empty() && !duplicate;
                 if ui.add_enabled(enabled, egui::Button::new("Add")).clicked() || (enabled && enter)
                 {
-                    project.execute(UndoCommand::AddTag {
-                        address: addr,
-                        tag: tag.to_owned(),
-                    });
+                    project.set_tag(addr, tag, true);
                     ui.close();
                 }
                 if ui.button("Cancel").clicked() {

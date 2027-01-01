@@ -318,7 +318,7 @@ impl McpServer {
 
 fn bookmarks(project: &Project) -> impl Iterator<Item = Value> + Clone + '_ {
     project
-        .bookmarks
+        .bookmarks()
         .iter()
         .map(|(addr, note)| json!({"address": format!("{addr:#x}"),"note":note}))
 }
@@ -402,14 +402,14 @@ mod tests {
     fn bookmark_proposals_and_pages_preserve_tool_and_resource_shapes() {
         let mut server = test_server();
         let mut p = Project::new("sample".into(), "sample".into());
-        p.bookmarks.insert(16, "first".into());
-        p.bookmarks.insert(32, "second".into());
+        p.set_bookmark(16, Some("first"));
+        p.set_bookmark(32, Some("second"));
         server.project = Some(p);
         let reply = server.call_tool("add_bookmark", json!({"address":16,"note":"new"}), json!(1));
         assert!(reply["result"].is_object());
         let p = server.project.as_ref().unwrap();
         assert_eq!(p.pending_actions().len(), 1);
-        assert_eq!(p.bookmarks[&16], "first");
+        assert_eq!(p.bookmarks()[&16], "first");
         let page = server.call_tool("get_bookmarks", json!({"limit":1,"offset":1}), json!(2));
         let resource =
             server.read_resource("sleuthre://project/bookmarks?offset=1&limit=1", json!(3));
@@ -655,7 +655,7 @@ mod tests {
             let path = dir.join("handoff.slre");
             let mut reviewer = Project::load(&path).unwrap();
             assert_eq!(reviewer.functions.functions[&16].name, "entry");
-            assert!(reviewer.comments.is_empty());
+            assert!(reviewer.comments().is_empty());
             assert!(reviewer.types.local_variables.is_empty());
             assert_eq!(reviewer.pending_actions().len(), 4);
             for _ in 0..3 {
@@ -689,8 +689,8 @@ mod tests {
                 re_core::project::ProposalOrigin::Mcp
             );
             assert_eq!(saved.functions.functions[&16].name, "main");
-            assert_eq!(saved.comments[&16], "reviewed");
-            assert!(!saved.comments.contains_key(&17));
+            assert_eq!(saved.comments()[&16], "reviewed");
+            assert!(!saved.comments().contains_key(&17));
             assert_eq!(saved.types.local_variables[&16].len(), 1);
         }
         std::fs::remove_dir_all(dir).unwrap();

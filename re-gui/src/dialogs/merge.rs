@@ -309,7 +309,7 @@ mod tests {
                 calling_convention: CallingConvention::default(),
                 stack_frame_size: 0,
             });
-            project.comments.insert(0x1001, "ours".into());
+            project.set_comment(0x1001, Some("ours"));
             let before = project.export_jsonl();
             let mut app = SleuthreApp::default();
             app.project = Some(project);
@@ -349,16 +349,16 @@ mod tests {
             assert!(app.merge_dialog.is_none());
             let project = app.project.as_mut().unwrap();
             assert_eq!(project.functions.functions[&0x1000].name, expected);
-            assert_eq!(project.comments[&0x1001], "ours");
+            assert_eq!(project.comments()[&0x1001], "ours");
             if finish == "Cancel" {
                 assert_eq!(project.export_jsonl(), before);
             } else {
-                assert_eq!(project.comments[&0x1002], "theirs");
+                assert_eq!(project.comments()[&0x1002], "theirs");
                 let saved = dir.path().join(format!("merged-{expected}.slre"));
                 project.save_new(&saved).unwrap();
                 let reopened = Project::load(&saved).unwrap();
                 assert_eq!(reopened.functions.functions[&0x1000].name, expected);
-                assert_eq!(reopened.comments, project.comments);
+                assert_eq!(reopened.comments(), project.comments());
             }
         }
     }

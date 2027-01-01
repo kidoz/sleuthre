@@ -117,13 +117,16 @@ impl FunctionOptions {
                 Category::Unnamed => {
                     f.name.is_empty() || f.name.starts_with("sub_") || f.name.starts_with("fcn_")
                 }
-                Category::Tagged => project.tags.get(&addr).is_some_and(|tags| !tags.is_empty()),
+                Category::Tagged => project
+                    .tags()
+                    .get(&addr)
+                    .is_some_and(|tags| !tags.is_empty()),
             };
             if !category_match
-                || (self.bookmarked && !project.bookmarks.contains_key(&addr))
+                || (self.bookmarked && !project.bookmarks().contains_key(&addr))
                 || self.tag.as_ref().is_some_and(|tag| {
                     !project
-                        .tags
+                        .tags()
                         .get(&addr)
                         .is_some_and(|tags| tags.contains(tag))
                 })
@@ -271,10 +274,10 @@ mod tests {
             name: "io_read".into(),
             address: 0x20,
         });
-        project.tags.insert(0x20, vec!["io".into()]);
-        project.tags.insert(0x30, vec!["io".into()]);
-        project.bookmarks.insert(0x30, String::new());
-        project.bookmarks.insert(0x21, String::new());
+        project.set_tag(0x20, "io", true);
+        project.set_tag(0x30, "io", true);
+        project.set_bookmark(0x30, Some(""));
+        project.set_bookmark(0x21, Some(""));
         let index = AddressIndex::new(&project);
         let mut options = FunctionOptions::default();
         for (category, expected) in [

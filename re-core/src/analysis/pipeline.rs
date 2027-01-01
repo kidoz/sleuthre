@@ -1147,7 +1147,7 @@ mod tests {
     fn reanalysis_cancelled_during_pass_preserves_edits_and_invalidates_cache() {
         let cancel = AnalysisCancellation::new();
         let mut project = Project::new("test".into(), "test.bin".into());
-        project.comments.insert(16, "keep".into());
+        project.set_comment(16, Some("keep"));
         project.cache_decompilation(16, Default::default());
         let result = reanalyze_with_cancellation(
             &mut project,
@@ -1156,7 +1156,7 @@ mod tests {
             |_| cancel.cancel(),
         );
         assert!(result.is_err());
-        assert_eq!(project.comments[&16], "keep");
+        assert_eq!(project.comments()[&16], "keep");
         assert!(project.cached_decompilation(16).is_none());
     }
 
@@ -1179,7 +1179,7 @@ mod tests {
             [AnalysisStage::ExtractingDebugInfo, AnalysisStage::Done]
         );
         let db_path = std::env::temp_dir().join(format!("{}.slre", uuid::Uuid::new_v4()));
-        p.comments.insert(16, "keep".into());
+        p.set_comment(16, Some("keep"));
         p.save_new(&db_path).unwrap();
         drop(p);
         let mut p = Project::load(&db_path).unwrap();
@@ -1195,7 +1195,7 @@ mod tests {
         assert!(p.cached_decompilation(16).is_some());
         reanalyze_with_source(&mut p, &config, Some(&binary), None, |_| {}).unwrap();
         assert_eq!(p.analysis_source(), Some(binary.as_path()));
-        assert_eq!(p.comments[&16], "keep");
+        assert_eq!(p.comments()[&16], "keep");
         assert!(p.cached_decompilation(16).is_none());
         drop(p);
         std::fs::remove_file(db_path).unwrap();

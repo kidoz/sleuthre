@@ -221,7 +221,7 @@ impl AddressIndex {
             };
             ui.weak(format!("{encoding} string"));
         }
-        if let Some(comment) = project.comments.get(&address) {
+        if let Some(comment) = project.comments().get(&address) {
             ui.label(
                 egui::RichText::new(crate::layout::truncate_str(comment, 180))
                     .color(syntax.comment),

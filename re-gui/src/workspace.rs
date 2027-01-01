@@ -460,7 +460,7 @@ mod tests {
             });
         app.autosave_project();
         assert!(app.has_edits());
-        assert_eq!(Project::load(&path).unwrap().bookmarks[&32], "other");
+        assert_eq!(Project::load(&path).unwrap().bookmarks()[&32], "other");
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(app.workspace.recovery, std::slice::from_ref(&recovery));
         app.load_project_from_path(&recovery);
         assert!(!app.workspace.named);
-        assert_eq!(app.project.as_ref().unwrap().bookmarks[&16], "start");
+        assert_eq!(app.project.as_ref().unwrap().bookmarks()[&16], "start");
         let target = dir.path().join("saved.slre");
         assert!(app.save_to(&target));
         assert!(app.workspace.recovery.is_empty());
@@ -511,14 +511,14 @@ mod tests {
             vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         assert!(app.workspace.pending.is_none());
-        assert_eq!(app.project.as_ref().unwrap().bookmarks[&20], "new");
+        assert_eq!(app.project.as_ref().unwrap().bookmarks()[&20], "new");
         draw(
             &mut app,
             &ctx,
             vec![key(egui::Key::S, egui::Modifiers::COMMAND)],
         );
         assert!(!app.has_edits());
-        assert_eq!(Project::load(&target).unwrap().bookmarks[&20], "new");
+        assert_eq!(Project::load(&target).unwrap().bookmarks()[&20], "new");
         app.project.as_mut().unwrap().undo();
         assert!(app.has_edits());
         app.request_transition(Transition::Quit);
@@ -553,6 +553,6 @@ mod tests {
         }
         assert!(app.workspace.closing);
         assert!(app.workspace.pending.is_none());
-        assert_eq!(Project::load(&target).unwrap().bookmarks[&20], "new");
+        assert_eq!(Project::load(&target).unwrap().bookmarks()[&20], "new");
     }
 }
