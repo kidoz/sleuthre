@@ -104,7 +104,7 @@ impl Project {
         let (message, applied_value) = match decision {
             ReviewDecision::Accepted => {
                 let command = self.proposal_command(kind)?;
-                let message = self.execute(command);
+                let message = self.try_execute(command)?;
                 (
                     message,
                     self.proposal_current_value(&self.pending_actions[index].kind),
@@ -174,25 +174,14 @@ impl Project {
                 .ok_or_else(|| Error::Analysis("Candidate unavailable or unchanged".into()))?,
             ActionKind::Rename {
                 address, new_name, ..
-            } => {
-                let func = self
-                    .functions
-                    .get_function(*address)
-                    .ok_or_else(|| Error::Analysis("Unknown function".into()))?;
-                UndoCommand::Rename {
-                    address: *address,
-                    old_name: func.name.clone(),
-                    new_name: new_name.clone(),
-                }
-            }
+            } => self.rename_command(*address, new_name)?,
             ActionKind::Comment {
                 address,
                 new_comment,
-            } => UndoCommand::Comment {
-                address: *address,
-                old_comment: self.comments.get(address).cloned(),
-                new_comment: (!new_comment.is_empty()).then(|| new_comment.clone()),
-            },
+            } => self.comment_command(
+                *address,
+                (!new_comment.is_empty()).then_some(new_comment.as_str()),
+            ),
             ActionKind::SetLocalType {
                 function,
                 variable,

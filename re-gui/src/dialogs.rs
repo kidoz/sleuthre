@@ -422,14 +422,10 @@ impl SleuthreApp {
                     && !name.is_empty()
                 {
                     if let Some(p) = &mut self.project
-                        && let Some(f) = p.functions.functions.get(&addr)
-                        && f.name != name
+                        && let Err(error) = p.rename_function(addr, name)
                     {
-                        p.execute(UndoCommand::Rename {
-                            address: addr,
-                            old_name: f.name.clone(),
-                            new_name: name.to_owned(),
-                        });
+                        self.output.push_str(&format!("Rename failed: {error}\n"));
+                        return;
                     }
                     ui.close();
                 }
@@ -464,16 +460,10 @@ impl SleuthreApp {
                 || enter
             {
                 if let Some(p) = &mut self.project {
-                    let old_comment = p.comments.get(&addr).cloned();
-                    let new_comment =
-                        (!self.comment_input.is_empty()).then(|| self.comment_input.clone());
-                    if old_comment != new_comment {
-                        p.execute(UndoCommand::Comment {
-                            address: addr,
-                            old_comment,
-                            new_comment,
-                        });
-                    }
+                    p.set_comment(
+                        addr,
+                        (!self.comment_input.is_empty()).then_some(self.comment_input.as_str()),
+                    );
                 }
                 self.comment_address = None;
             }
